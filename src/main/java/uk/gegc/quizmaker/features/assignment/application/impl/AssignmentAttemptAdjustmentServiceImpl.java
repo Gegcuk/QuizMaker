@@ -8,6 +8,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -67,24 +69,45 @@ public class AssignmentAttemptAdjustmentServiceImpl implements AssignmentAttempt
     }
 
     @Override public Result adjust(Command command) {
-        validate(command);
+        var observation = new Observation(command == null ? "unknown" : command.restoration() ? "restore" : "grant");
         try {
+            validate(command);
             AttemptTransactions.requireCompatible(transaction.getTransactionManager(), true);
             return transaction.execute(status -> {
-                try { return apply(command); }
-                catch (AssignmentPublicationException failure) { throw failure.sanitized(); }
-                catch (RuntimeException failure) { throw new AssignmentPublicationException(PERSISTENCE_UNAVAILABLE); }
+                try {
+                    var applied = apply(command);
+                    TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                        @Override public void afterCompletion(int status) {
+                            observation.finish(switch (status) {
+                                case STATUS_COMMITTED -> applied.replayed() ? "replayed" : "applied";
+                                case STATUS_ROLLED_BACK -> "rolled_back";
+                                default -> "unavailable";
+                            });
+                        }
+                    });
+                    return applied.result();
+                } catch (AssignmentPublicationException failure) {
+                    throw failure.sanitized();
+                } catch (RuntimeException failure) {
+                    throw new AssignmentPublicationException(PERSISTENCE_UNAVAILABLE);
+                }
             });
         } catch (AttemptTransactionException failure) {
+            observation.finish("unavailable");
             throw new AssignmentPublicationException(UNSUPPORTED_TRANSACTION);
         } catch (AssignmentPublicationException failure) {
+            observation.finish(switch (failure.reason()) {
+                case CORRUPT, PERSISTENCE_UNAVAILABLE, UNSUPPORTED_TRANSACTION -> "unavailable";
+                default -> "rejected";
+            });
             throw failure.sanitized();
         } catch (RuntimeException failure) {
+            observation.finish("unavailable");
             throw new AssignmentPublicationException(PERSISTENCE_UNAVAILABLE);
         }
     }
 
-    private Result apply(Command command) {
+    private Applied apply(Command command) {
         UUID actor = AssignmentActors.lockActor(users);
         var assignment = command.assignmentId();
         var learner = command.learnerId();
@@ -110,6 +133,7 @@ public class AssignmentAttemptAdjustmentServiceImpl implements AssignmentAttempt
         allowances.lockAssignment(scope);
         var replay = adjustments.receipt(assignment, actor, command.commandId());
         if (replay.isPresent()) return replay(command, replay.get());
+        if (command.restoration()) require(!UncommittedAssignmentStarts.contains(command.restoredAttemptId()), UNAVAILABLE);
 
         require(head.version() == command.expectedVersion(), STALE);
         var formal = definition.policy().formalExam();
@@ -131,7 +155,7 @@ public class AssignmentAttemptAdjustmentServiceImpl implements AssignmentAttempt
         UUID restoredPublication = null;
         if (command.restoration()) {
             var attempt = command.restoredAttemptId();
-            restoredPublication = adjustments.committedStartPublication(assignment, learner, attempt)
+            restoredPublication = adjustments.boundStartPublication(assignment, learner, attempt)
                     .orElseThrow(() -> new AssignmentPublicationException(UNAVAILABLE));
             require(facts.adjustments().stream().noneMatch(fact -> attempt.equals(fact.restoredStartId())), CONFLICT);
         }
@@ -158,8 +182,7 @@ public class AssignmentAttemptAdjustmentServiceImpl implements AssignmentAttempt
                 command.restoration() ? command.restoredAttemptId() : assignment,
                 command.restoration() ? ExecutionAudit.Operation.RESTORE_EXAM_ATTEMPT : ExecutionAudit.Operation.GRANT_EXAM_ATTEMPTS,
                 ExecutionAudit.Outcome.APPLIED, command.commandId(), auditPolicy.version(), auditPolicy.retainedUntil()));
-        observeCommit(command.restoration());
-        return result;
+        return new Applied(result, false);
     }
 
     private static Assessment assess(Scope scope, AttemptLimitPolicy policy, Facts facts, Instant now) {
@@ -167,10 +190,12 @@ public class AssignmentAttemptAdjustmentServiceImpl implements AssignmentAttempt
                 new Policy(1, policy.maximumAttempts(), policy.cooldown()), facts), now);
     }
 
-    private static Result replay(Command command, Saved saved) {
+    private static Applied replay(Command command, Saved saved) {
         require(saved.command().equals(command), CONFLICT);
-        return saved.result();
+        return new Applied(saved.result(), true);
     }
+
+    private record Applied(Result result, boolean replayed) { }
 
     private static void validate(Command command) {
         require(command != null && command.assignmentId() != null && command.learnerId() != null
@@ -185,12 +210,21 @@ public class AssignmentAttemptAdjustmentServiceImpl implements AssignmentAttempt
                 && value.codePoints().noneMatch(Character::isISOControl);
     }
 
-    private void observeCommit(boolean restoration) {
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override public void afterCommit() {
-                try { metrics.counter("quizmaker.assignment.attempt.adjustment", "kind", restoration ? "restore" : "grant").increment(); }
-                catch (RuntimeException ignored) { /* Telemetry cannot change the committed decision. */ }
-            }
-        });
+    private final class Observation {
+        private final String kind;
+        private final long started = System.nanoTime();
+        private final AtomicBoolean recorded = new AtomicBoolean();
+
+        private Observation(String kind) { this.kind = kind; }
+
+        private void finish(String outcome) {
+            // A commit acknowledgement failure can reach both the completion callback and the caller.
+            if (!recorded.compareAndSet(false, true)) return;
+            try {
+                metrics.timer("quizmaker.assignment.attempt.adjustment.duration", "kind", kind, "outcome", outcome)
+                        .record(System.nanoTime() - started, TimeUnit.NANOSECONDS);
+                if ("applied".equals(outcome)) metrics.counter("quizmaker.assignment.attempt.adjustment", "kind", kind).increment();
+            } catch (RuntimeException ignored) { /* Telemetry cannot change the command outcome. */ }
+        }
     }
 }

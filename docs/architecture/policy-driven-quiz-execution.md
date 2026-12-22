@@ -6085,11 +6085,30 @@ Both operations join supported `READ_COMMITTED` transactions. The assignment
 head and learner guard use the same lock order as #1070. The append-only V212
 adjustment doubles as the command receipt. It commits with the #698 audit fact
 and the V192 policy freeze marker before any new start can use the credit.
-The receipt retains the amount at commit. Admission loads the learner's indexed
-start bindings and adjustments separately, with a fixed query count and no JPA
-collection traversal. For a finite limit, the balance is base plus grants plus
-unique restorations minus committed starts. Cooldown, active attempts, entry,
-capacity and result release remain independently enforced.
+The receipt retains the amount at commit. A start written by the current
+transaction remains provisional. Restoration rejects that start even though
+the caller can read its own binding. An independently committed binding is
+eligible when the other restoration conditions pass.
+
+V213 protects adjustment rows from ordinary deletion. Its trigger writes a
+second immutable record of the command identity in the same transaction,
+including when a V212 writer inserts a correction. The migration backfills
+the identities of existing V212 rows. A retained key with missing detail
+blocks replay even if the caller changes the learner. Fresh commands and starts
+compare the learner's two indexed row sets and reject incomplete evidence.
+The check uses scalar SQL with a fixed query count. Recovery reconciles both
+stores before serving the affected allowance. If an installation had already
+lost V212 records, reconcile its retained audit and backups before upgrading.
+The guard implements no independent deletion or retention schedule. Any later
+retirement of this formal evidence must preserve the #664 classification and
+coordinate allowance consumption and replay across both stores.
+
+For a finite limit, the balance is base plus grants plus unique restorations
+minus committed starts. Cooldown, active attempts, entry, capacity and result
+release remain independently enforced. The adjustment duration timer records
+bounded operation and outcome tags for applied commands, replays, rejections,
+unavailable decisions and rolled-back transactions. Applied and replayed
+outcomes are recorded at the transaction boundary.
 
 For example, Anna uses her only start before a verified platform fault. Restoring
 that exact start leaves one start available. A teacher can separately grant one
@@ -6100,7 +6119,7 @@ does not authorize a start.
 The operations default to disabled. Enable `quizmaker.assignments.attempt-adjustments-enabled`
 on an installation with assignment authoring enabled and a scoped administration
 authority that implements the dedicated permissions. No role receives these
-permissions by migration. Keep V212 and its evidence on forward rollback. Once
+permissions by migration. Keep V212, V213 and their evidence on forward rollback. Once
 an adjustment exists, an older start writer would ignore the credit, so pause
 affected starts before rolling back to a binary without the V212 reader.
 

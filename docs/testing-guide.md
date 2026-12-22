@@ -5336,6 +5336,22 @@ checks rollback. A concurrent start waits on the learner guard while an independ
 learner on the same examination commits. A grant before any start fixes the base
 policy, and the resulting credit survives a compatible republication.
 
+The review regressions start with an exhausted learner and assert two actual
+lock waiters. After the restoration commits, exactly one contender starts.
+When audit failure rolls it back, both are denied and the original command
+can be retried. An independent learner starts on the same exam before the
+restoration transaction closes. A separate test sees a provisional start
+inside its caller transaction and verifies from an independent connection
+that restoration cannot credit it. The fixture also verifies an authorized
+platform operator can restore without a grant and records bounded outcome
+metrics for apply, replay, rejection and rollback.
+
+`AssignmentSchemaMySqlIntegrationTest#formalCommandMigrationsKeepExistingReceiptsAndAcceptPriorWriters`
+upgrades a V212 receipt and inserts through the previous writer on V213.
+The HTTP regression first proves deletion is blocked, then simulates a missing
+detail row in its disposable catalog. Replay, a fresh grant and a fresh start
+fail closed while the command key and single audit fact survive.
+
 The [local Postman scenario](../postman/README.md#formal-exam-attempt-adjustments-1071)
 verifies documented HTTP behavior against the verified JAR, with an isolated
 catalog and a fixture-only scoped authority.

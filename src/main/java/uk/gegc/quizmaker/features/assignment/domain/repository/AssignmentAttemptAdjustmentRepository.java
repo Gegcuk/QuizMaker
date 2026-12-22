@@ -9,7 +9,8 @@ import uk.gegc.quizmaker.features.assignment.application.AssignmentAttemptAdjust
 /** Scalar persistence joining the adjustment transaction. */
 public interface AssignmentAttemptAdjustmentRepository {
     Optional<Saved> receipt(UUID assignment, UUID actor, UUID commandId);
-    Optional<UUID> committedStartPublication(UUID assignment, UUID learner, UUID attempt);
+    /** Binding visible to the caller transaction. The caller must rule out a provisional start. */
+    Optional<UUID> boundStartPublication(UUID assignment, UUID learner, UUID attempt);
     void record(Saved saved, UUID actor, UUID publication, UUID restoredPublication, Instant recordedAt);
     void freezeTerms(UUID assignment, UUID publication);
 

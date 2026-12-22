@@ -22,12 +22,15 @@ public class JdbcAssignmentAttemptAdjustmentRepository implements AssignmentAtte
 
     @Override public Optional<Saved> receipt(UUID assignment, UUID actor, UUID commandId) {
         return sql.query("""
-                SELECT BIN_TO_UUID(id) id,BIN_TO_UUID(learner_id) learner,expected_version,amount,
-                       BIN_TO_UUID(restored_attempt_id) restored,incident_reference,reason,remaining_attempts,schema_version
-                FROM formal_attempt_adjustments
-                WHERE assignment_id=UUID_TO_BIN(?) AND actor_id=UUID_TO_BIN(?) AND command_id=UUID_TO_BIN(?)
+                SELECT BIN_TO_UUID(a.id) id,BIN_TO_UUID(a.learner_id) learner,a.expected_version,a.amount,
+                       BIN_TO_UUID(a.restored_attempt_id) restored,a.incident_reference,a.reason,
+                       a.remaining_attempts,a.schema_version
+                FROM formal_attempt_adjustment_keys k
+                LEFT JOIN formal_attempt_adjustments a ON a.id=k.id AND a.assignment_id=k.assignment_id
+                    AND a.learner_id=k.learner_id AND a.actor_id=k.actor_id AND a.command_id=k.command_id
+                WHERE k.assignment_id=UUID_TO_BIN(?) AND k.actor_id=UUID_TO_BIN(?) AND k.command_id=UUID_TO_BIN(?)
                 """, (row, index) -> {
-            require(row.getInt("schema_version") == 1, CORRUPT);
+            require(row.getString("id") != null && row.getInt("schema_version") == 1, CORRUPT);
             return new Saved(new Command(assignment, uuid(row.getString("learner")), commandId,
                     row.getLong("expected_version"), row.getLong("amount"), uuid(row.getString("restored")),
                     row.getString("incident_reference"), row.getString("reason"), true),
@@ -35,7 +38,7 @@ public class JdbcAssignmentAttemptAdjustmentRepository implements AssignmentAtte
         }, assignment.toString(), actor.toString(), commandId.toString()).stream().findFirst();
     }
 
-    @Override public Optional<UUID> committedStartPublication(UUID assignment, UUID learner, UUID attempt) {
+    @Override public Optional<UUID> boundStartPublication(UUID assignment, UUID learner, UUID attempt) {
         return sql.query("""
                 SELECT BIN_TO_UUID(assignment_version_id) FROM attempt_assignment_start_binding
                 WHERE attempt_id=UUID_TO_BIN(?) AND assignment_id=UUID_TO_BIN(?) AND formal_participant_id=UUID_TO_BIN(?)

@@ -1831,6 +1831,12 @@ class QuizPublicationHttpMySqlIntegrationTest {
                     current_access BOOLEAN NOT NULL, PRIMARY KEY (assignment_id, member_id)
                 ) ENGINE=InnoDB
                 """);
+        sql.execute("""
+                CREATE TABLE IF NOT EXISTS fixture_formal_restore_operator (
+                    assignment_id BINARY(16) NOT NULL, operator_id BINARY(16) NOT NULL,
+                    PRIMARY KEY (assignment_id,operator_id)
+                ) ENGINE=InnoDB
+                """);
         sql.update("""
                 INSERT INTO fixture_scenario_assignment VALUES
                 (UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),TRUE)
@@ -5116,54 +5122,249 @@ class QuizPublicationHttpMySqlIntegrationTest {
         }
     }
 
-    @Test
-    void formalAttemptAdjustmentsOrderSameLearnerAndAllowIndependentStartOnTheSameExam() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void formalAttemptAdjustmentsSerializeExhaustedStartsAndAllowIndependentPeer(boolean rollback) throws Exception {
         var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH", "ASSIGNMENT_MANAGE_ATTEMPTS");
         var anna = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
         var boris = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
         var exam = publishFormalExam(teacher, List.of(anna, boris), 0);
-        var path = "/api/v1/assignments/" + exam.assignment() + "/extra-attempt-grants";
-        var grant = json.createObjectNode().put("expectedVersion", exam.version())
-                .put("learnerId", anna.id().toString()).put("amount", 1)
-                .put("reason", "Additional assessment opportunity").put("confirmed", true);
+        var path = "/api/v1/assignments/" + exam.assignment() + "/attempt-restorations";
         var key = UUID.randomUUID();
         var written = new CountDownLatch(1);
         var release = new CountDownLatch(1);
-        var workers = Executors.newFixedThreadPool(3);
+        var workers = Executors.newFixedThreadPool(4);
         doAnswer(invocation -> {
             assertThat(allowanceAdjustmentCount(exam)).isOne();
+            assertThat(allowanceKeyCount(exam)).isOne();
             written.countDown();
-            assertThat(release.await(30, TimeUnit.SECONDS)).isTrue();
+            assertThat(release.await(50, TimeUnit.SECONDS)).isTrue();
+            if (rollback) throw new ExecutionAuditException(ExecutionAuditException.Reason.UNAVAILABLE);
             return invocation.callRealMethod();
         }).when(executionAudit).record(argThat(fact -> fact != null && key.equals(fact.correlationId())));
         try {
-            var adjustment = workers.submit(() -> command(teacher, path, key, grant));
-            assertThat(written.await(10, TimeUnit.SECONDS)).isTrue();
-            var annaStart = workers.submit(() -> command(anna, exam.startPath(), UUID.randomUUID(), exam.launch()));
-            var borisStart = workers.submit(() -> command(boris, exam.startPath(), UUID.randomUUID(), exam.launch()));
-            var peer = uuid(body(borisStart.get(10, TimeUnit.SECONDS), 200), "attemptId");
-            // Boris has finished. Anna is the only contender for an allowance row in this catalog.
-            org.awaitility.Awaitility.await().atMost(8, TimeUnit.SECONDS).until(() -> !annaStart.isDone()
+            CLOCK.at(exam.close().minusSeconds(7200));
+            var lost = startFormal(anna, exam);
+            CLOCK.at(exam.close().minusSeconds(5400));
+            assertThat(beans.getBean(AttemptExpiryService.class).expire(lost).outcome())
+                    .isEqualTo(AttemptExpiryService.Outcome.EXPIRED);
+            assertThat(body(command(anna, exam.startPath(), UUID.randomUUID(), exam.launch()), 409)
+                    .path("code").asText()).isEqualTo("START_LIMIT_EXHAUSTED");
+            var restoration = formalRestoration(exam, anna, lost);
+            var adjustment = workers.submit(() -> command(teacher, path, key, restoration));
+            assertThat(written.await(15, TimeUnit.SECONDS)).isTrue();
+            var first = workers.submit(() -> command(anna, exam.startPath(), UUID.randomUUID(), exam.launch()));
+            var second = workers.submit(() -> command(anna, exam.startPath(), UUID.randomUUID(), exam.launch()));
+            var peerStart = workers.submit(() -> startFormal(boris, exam));
+            var peer = peerStart.get(15, TimeUnit.SECONDS);
+            // Boris has committed. Both remaining contenders must reach Anna's allowance guard.
+            org.awaitility.Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> !first.isDone() && !second.isDone()
                     && sql.queryForObject("""
-                            SELECT COUNT(*) FROM performance_schema.data_lock_waits w
+                            SELECT COUNT(DISTINCT w.REQUESTING_THREAD_ID) FROM performance_schema.data_lock_waits w
                             JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
                             WHERE l.OBJECT_SCHEMA=DATABASE() AND l.OBJECT_NAME='attempt_formal_assignment_allowance_guard'
                               AND l.INDEX_NAME='PRIMARY'
-                            """, Integer.class) == 1);
+                            """, Integer.class) == 2);
             assertThat(fresh(() -> sql.queryForObject("""
                     SELECT COUNT(*) FROM attempt_assignment_start_binding WHERE attempt_id=UUID_TO_BIN(?)
                     """, Long.class, peer.toString()))).isOne();
             assertThat(fresh(() -> allowanceAdjustmentCount(exam))).isZero();
+            assertThat(fresh(() -> allowanceKeyCount(exam))).isZero();
+
             release.countDown();
-            assertThat(body(adjustment.get(10, TimeUnit.SECONDS), 200).path("remainingAttempts").asLong()).isEqualTo(2);
-            assertThat(uuid(body(annaStart.get(10, TimeUnit.SECONDS), 200), "attemptId")).isNotEqualTo(peer);
-            assertThat(body(command(teacher, path, key, grant), 200).path("remainingAttempts").asLong()).isEqualTo(2);
-            assertThat(fresh(() -> allowanceAdjustmentCount(exam))).isOne();
+            var response = adjustment.get(15, TimeUnit.SECONDS);
+            var starts = List.of(first.get(15, TimeUnit.SECONDS), second.get(15, TimeUnit.SECONDS));
+            assertThat(starts.stream().map(r -> r.getResponse().getStatus()).toList())
+                    .containsExactlyInAnyOrder(rollback ? 409 : 200, 409);
+            for (var start : starts) {
+                if (start.getResponse().getStatus() == 409) {
+                    assertThat(body(start, 409).path("code").asText())
+                            .isEqualTo(rollback ? "START_LIMIT_EXHAUSTED" : "START_ACTIVE_ATTEMPT");
+                } else {
+                    assertThat(uuid(body(start, 200), "attemptId")).isNotIn(peer, lost);
+                }
+            }
+            assertThat(fresh(() -> formalLearnerBindings(exam, anna))).isEqualTo(rollback ? 1 : 2);
+            assertThat(fresh(() -> allowanceAdjustmentCount(exam))).isEqualTo(rollback ? 0 : 1);
+            assertThat(fresh(() -> allowanceKeyCount(exam))).isEqualTo(rollback ? 0 : 1);
+            assertThat(fresh(() -> adjustmentAuditCount(key))).isEqualTo(rollback ? 0 : 1);
+            if (rollback) {
+                expect(response, 503);
+                doCallRealMethod().when(executionAudit).record(argThat(fact -> fact != null && key.equals(fact.correlationId())));
+                assertThat(body(command(teacher, path, key, restoration), 200).path("remainingAttempts").asLong()).isOne();
+                assertThat(fresh(() -> adjustmentAuditCount(key))).isOne();
+            } else {
+                var granted = body(response, 200);
+                assertThat(granted.path("remainingAttempts").asLong()).isOne();
+                assertThat(body(command(teacher, path, key, restoration), 200)).isEqualTo(granted);
+            }
         } finally {
             release.countDown();
             workers.shutdownNow();
-            assertThat(workers.awaitTermination(15, TimeUnit.SECONDS)).isTrue();
+            try { assertThat(workers.awaitTermination(20, TimeUnit.SECONDS)).isTrue(); }
+            finally { CLOCK.at(null); }
         }
+    }
+
+    @Test
+    void formalAttemptAdjustmentsRejectAStartInTheCallerTransactionUntilItCommits() throws Exception {
+        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH", "ASSIGNMENT_MANAGE_ATTEMPTS");
+        var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var exam = publishFormalExam(teacher, List.of(learner), 0);
+        var path = "/api/v1/assignments/" + exam.assignment() + "/attempt-restorations";
+        var caller = new TransactionTemplate(transactions);
+        caller.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        var observer = new TransactionTemplate(transactions);
+        observer.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        var key = UUID.randomUUID();
+        try {
+            CLOCK.at(exam.close().minusSeconds(7200));
+            assertThatThrownBy(() -> caller.executeWithoutResult(status -> {
+                try {
+                    var provisional = startFormal(learner, exam);
+                    assertThat(formalLearnerBindings(exam, learner)).isOne();
+                    assertThat(observer.<Long>execute(outside -> formalLearnerBindings(exam, learner))).isZero();
+                    expect(command(teacher, path, key, formalRestoration(exam, learner, provisional)), 404);
+                    assertThat(allowanceAdjustmentCount(exam)).isZero();
+                    assertThat(allowanceKeyCount(exam)).isZero();
+                } catch (Exception failure) {
+                    throw new AssertionError(failure);
+                }
+            })).isInstanceOf(org.springframework.transaction.UnexpectedRollbackException.class);
+            assertThat(observer.<Long>execute(outside -> formalLearnerBindings(exam, learner))).isZero();
+            assertThat(fresh(() -> adjustmentAuditCount(key))).isZero();
+
+            var committed = startFormal(learner, exam);
+            var restoration = formalRestoration(exam, learner, committed);
+            long before = adjustmentObservations("restore", "rolled_back");
+            caller.executeWithoutResult(status -> {
+                try {
+                    assertThat(body(command(teacher, path, key, restoration), 200).path("remainingAttempts").asLong()).isOne();
+                    assertThat(allowanceKeyCount(exam)).isOne();
+                    assertThat(observer.<Long>execute(outside -> allowanceAdjustmentCount(exam))).isZero();
+                    status.setRollbackOnly();
+                } catch (Exception failure) {
+                    throw new AssertionError(failure);
+                }
+            });
+            assertThat(adjustmentObservations("restore", "rolled_back")).isEqualTo(before + 1);
+            assertThat(fresh(() -> allowanceKeyCount(exam))).isZero();
+            assertThat(fresh(() -> adjustmentAuditCount(key))).isZero();
+            assertThat(body(command(teacher, path, key, restoration), 200).path("remainingAttempts").asLong()).isOne();
+            assertThat(fresh(() -> adjustmentAuditCount(key))).isOne();
+        } finally {
+            CLOCK.at(null);
+        }
+    }
+
+    @Test
+    void formalAttemptAdjustmentsFailClosedWhenAnAdjustmentReceiptIsLost() throws Exception {
+        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH", "ASSIGNMENT_MANAGE_ATTEMPTS");
+        var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var peer = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var exam = publishFormalExam(teacher, List.of(learner, peer), 0);
+        var path = "/api/v1/assignments/" + exam.assignment() + "/extra-attempt-grants";
+        var key = UUID.randomUUID();
+        var input = formalAdjustment(exam, learner).put("amount", 1);
+        var receipt = body(command(teacher, path, key, input), 200);
+        var id = uuid(receipt, "adjustmentId").toString();
+        var sqlDelete = "DELETE FROM formal_attempt_adjustments WHERE id=UUID_TO_BIN(?)";
+        assertThatThrownBy(() -> sql.update(sqlDelete, id))
+                .hasRootCauseInstanceOf(java.sql.SQLException.class)
+                .hasStackTraceContaining("Attempt adjustment evidence is immutable");
+        assertThat(fresh(() -> allowanceAdjustmentCount(exam))).isOne();
+
+        // Simulate loss beyond the normal DML guard, in this disposable Flyway catalog only.
+        sql.execute("DROP TRIGGER formal_attempt_adjustment_no_delete");
+        try {
+            assertThat(sql.update(sqlDelete, id)).isOne();
+        } finally {
+            sql.execute("""
+                    CREATE TRIGGER formal_attempt_adjustment_no_delete BEFORE DELETE ON formal_attempt_adjustments
+                    FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Attempt adjustment evidence is immutable'
+                    """);
+        }
+        assertThat(fresh(() -> allowanceKeyCount(exam))).isOne();
+        expect(command(teacher, path, key, input), 503);
+        expect(command(teacher, path, key, input.deepCopy().put("learnerId", peer.id().toString())), 503);
+        expect(command(teacher, path, UUID.randomUUID(), input), 503);
+        assertThat(body(command(learner, exam.startPath(), UUID.randomUUID(), exam.launch()), 503)
+                .path("code").asText()).isEqualTo("START_ELIGIBILITY_UNAVAILABLE");
+        assertThat(fresh(() -> formalStartCounts(exam, learner))).containsEntry("bindings", 0L);
+        assertThat(fresh(() -> allowanceAdjustmentCount(exam))).isZero();
+        assertThat(fresh(() -> allowanceKeyCount(exam))).isOne();
+        assertThat(fresh(() -> adjustmentAuditCount(key))).isOne();
+        assertThat(startFormal(peer, exam)).isNotNull();
+    }
+
+    @Test
+    void formalAttemptAdjustmentsRestoreWithoutGrantUnderScopedPlatformAuthority() throws Exception {
+        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH");
+        var operator = persona("ATTEMPT_RESTORE_PLATFORM_FAULT");
+        var foreign = persona("ATTEMPT_RESTORE_PLATFORM_FAULT");
+        var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var exam = publishFormalExam(teacher, List.of(learner), 0);
+        sql.update("INSERT INTO fixture_formal_restore_operator VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?))",
+                exam.assignment().toString(), operator.id().toString());
+        var root = "/api/v1/assignments/" + exam.assignment();
+        var key = UUID.randomUUID();
+        try {
+            CLOCK.at(exam.close().minusSeconds(7200));
+            var lost = startFormal(learner, exam);
+            CLOCK.at(exam.close().minusSeconds(5400));
+            assertThat(beans.getBean(AttemptExpiryService.class).expire(lost).outcome())
+                    .isEqualTo(AttemptExpiryService.Outcome.EXPIRED);
+            assertThat(body(command(learner, exam.startPath(), UUID.randomUUID(), exam.launch()), 409)
+                    .path("code").asText()).isEqualTo("START_LIMIT_EXHAUSTED");
+            var input = formalRestoration(exam, learner, lost);
+            long applied = adjustmentObservations("restore", "applied");
+            long replayed = adjustmentObservations("restore", "replayed");
+            long rejected = adjustmentObservations("grant", "rejected");
+            expect(command(foreign, root + "/attempt-restorations", key, input), 404);
+            expect(command(operator, root + "/extra-attempt-grants", key, formalAdjustment(exam, learner).put("amount", 1)), 404);
+            var receipt = body(command(operator, root + "/attempt-restorations", key, input), 200);
+            assertThat(receipt.path("remainingAttempts").asLong()).isOne();
+            assertThat(body(command(operator, root + "/attempt-restorations", key, input), 200)).isEqualTo(receipt);
+            assertThat(startFormal(learner, exam)).isNotEqualTo(lost);
+            assertThat(fresh(() -> allowanceAdjustmentCount(exam))).isOne();
+            assertThat(fresh(() -> adjustmentAuditCount(key))).isOne();
+            assertThat(adjustmentObservations("restore", "applied")).isEqualTo(applied + 1);
+            assertThat(adjustmentObservations("restore", "replayed")).isEqualTo(replayed + 1);
+            assertThat(adjustmentObservations("grant", "rejected")).isEqualTo(rejected + 1);
+        } finally {
+            CLOCK.at(null);
+        }
+    }
+
+    private ObjectNode formalAdjustment(FormalExam exam, Persona learner) {
+        return json.createObjectNode().put("expectedVersion", exam.version()).put("learnerId", learner.id().toString())
+                .put("confirmed", true).put("reason", "Documented exam interruption");
+    }
+
+    private ObjectNode formalRestoration(FormalExam exam, Persona learner, UUID attempt) {
+        return formalAdjustment(exam, learner).put("attemptId", attempt.toString()).put("incidentReference", "INC-1071");
+    }
+
+    private long formalLearnerBindings(FormalExam exam, Persona learner) {
+        return sql.queryForObject("""
+                SELECT COUNT(*) FROM attempt_assignment_start_binding
+                WHERE assignment_id=UUID_TO_BIN(?) AND formal_participant_id=UUID_TO_BIN(?)
+                """, Long.class, exam.assignment().toString(), learner.id().toString());
+    }
+
+    private long allowanceKeyCount(FormalExam exam) {
+        return sql.queryForObject("SELECT COUNT(*) FROM formal_attempt_adjustment_keys WHERE assignment_id=UUID_TO_BIN(?)",
+                Long.class, exam.assignment().toString());
+    }
+
+    private long adjustmentAuditCount(UUID key) {
+        return sql.queryForObject("SELECT COUNT(*) FROM execution_audit_fact WHERE correlation_id=UUID_TO_BIN(?)",
+                Long.class, key.toString());
+    }
+
+    private long adjustmentObservations(String kind, String outcome) {
+        var timer = metrics.find("quizmaker.assignment.attempt.adjustment.duration").tags("kind", kind, "outcome", outcome).timer();
+        return timer == null ? 0 : timer.count();
     }
 
     @Test
@@ -6379,7 +6580,9 @@ class QuizPublicationHttpMySqlIntegrationTest {
         @Bean AssignmentAdministrationAuthority deadlineAuthority(JdbcTemplate sql, QuizPracticeSourceRepository permissions) {
             return new AssignmentAdministrationAuthority() {
                 @Override public boolean allows(Head head, UUID actor, PermissionName permission) {
-                    return head.ownerId().equals(actor) && permissions.lockPermissions(actor).contains(permission.name());
+                    return (head.ownerId().equals(actor)
+                            || permission == PermissionName.ATTEMPT_RESTORE_PLATFORM_FAULT && platformRestorer(head, actor))
+                            && permissions.lockPermissions(actor).contains(permission.name());
                 }
 
                 @Override public Set<UUID> lockEligibleUsers(Head head, Set<UUID> candidates) {
@@ -6395,7 +6598,16 @@ class QuizPublicationHttpMySqlIntegrationTest {
                             Objects.toString(head.scope().organizationId(), null));
                     if (!members.isEmpty()) eligible.add(head.ownerId());
                     eligible.retainAll(candidates);
+                    candidates.stream().filter(candidate -> !eligible.contains(candidate) && platformRestorer(head, candidate))
+                            .toList().forEach(eligible::add);
                     return eligible;
+                }
+
+                private boolean platformRestorer(Head head, UUID actor) {
+                    return !sql.query("""
+                            SELECT 1 FROM fixture_formal_restore_operator
+                            WHERE assignment_id=UUID_TO_BIN(?) AND operator_id=UUID_TO_BIN(?) FOR SHARE
+                            """, (row, index) -> true, head.assignmentId().toString(), actor.toString()).isEmpty();
                 }
 
                 @Override public List<AccessEntry> independentGrants(Head head, UUID after, int limit) {
