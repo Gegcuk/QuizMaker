@@ -4682,6 +4682,116 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         assertThat(count("result_notice_suppression")).isZero();
     }
 
+    @ParameterizedTest
+    @CsvSource({"CLAIM_DETAIL,false", "MAIL_DETAIL,false", "CLAIM_DETAIL,true", "MAIL_DETAIL,true"})
+    void noticesRetentionRestoresDiagnosticsWithoutReopeningAutomaticOrUsedManualAttempts(
+            ResultNoticeRetention.Kind kind, boolean manualUsed) {
+        var attempt = fixture(3, 3, 2);
+        results.finalizeSubmission(attempt.submission());
+        var release = releases.release(attempt.submission()).release();
+        var live = new NoticeRetentionFixture(ownerId);
+        var work = new NoticeMailFixture(attempt.attempt(), live.guard);
+        assertThat(work.consumer.consume(release.id())).isEqualTo(ResultNoticeService.Receipt.CREATED);
+        work.mail.setPreference(ResultNoticeMail.Channel.SCORE, true);
+        work.forwardDays(1);
+        var event = work.score(1, 80, true);
+        assertThat(work.consumer.consume(event)).isEqualTo(ResultNoticeService.Receipt.CREATED);
+        for (int day = 0; day < 8; day++) {
+            assertThat(work.mail.runDue(1)).containsExactly(day == 7
+                    ? ResultNoticeMail.State.EXHAUSTED : ResultNoticeMail.State.PENDING);
+            if (day < 7) work.forwardDays(1);
+        }
+        assertThat(work.sent).hasSize(8);
+        assertThat(work.store.manualActor(event)).isEmpty();
+        grant(ownerId, "RESULT_NOTICE_MAIL_RETRY");
+        sql.update("INSERT INTO result_notice_operator_quiz VALUES (UUID_TO_BIN(?),UUID_TO_BIN(?))",
+                ownerId.toString(), quizId.toString());
+        if (manualUsed) {
+            assertThat(work.mail.manualRetry(event)).isEqualTo(ResultNoticeMail.State.MANUAL_FAILED);
+            assertThat(work.sent).hasSize(9);
+        }
+        var manualReceipt = work.store.manualActor(event);
+        assertThat(manualReceipt).isEqualTo(manualUsed ? Optional.of(ownerId) : Optional.empty());
+        var snapshot = work.store.find(event).orElseThrow();
+        var cleanup = live.service(work.clock);
+        work.forwardDays(90);
+        if (kind == ResultNoticeRetention.Kind.MAIL_DETAIL) {
+            for (int claim = 0; claim < work.sent.size(); claim++) {
+                var detail = cleanup.preview(live.scope, null, 1).eligible().get(0);
+                assertThat(detail.kind()).isEqualTo(ResultNoticeRetention.Kind.CLAIM_DETAIL);
+                assertThat(cleanup.remove(live.command(detail))).isEqualTo(ResultNoticeRetention.Outcome.APPLIED);
+            }
+        }
+        var target = cleanup.preview(live.scope, null, 1).eligible().get(0);
+        assertThat(target.kind()).isEqualTo(kind);
+        var command = live.command(target);
+
+        String backup = "notice_exhausted_" + UUID.randomUUID().toString().replace("-", "");
+        admin.execute("CREATE DATABASE " + backup);
+        ResultNoticeRetention.Change committed;
+        try {
+            sql.execute("CREATE TABLE " + backup + ".mail_attempt AS SELECT * FROM result_notice_mail_attempt");
+            assertThat(cleanup.remove(command)).isEqualTo(ResultNoticeRetention.Outcome.APPLIED);
+            committed = live.store.change(command.id()).orElseThrow();
+            assertThat(live.store.absent(command)).isTrue();
+            rc(() -> {
+                work.store.update(snapshot);
+                sql.update("DELETE FROM result_notice_erasure WHERE command_id=UUID_TO_BIN(?)", command.id().toString());
+                if (kind == ResultNoticeRetention.Kind.CLAIM_DETAIL) {
+                    assertThat(sql.update("INSERT INTO result_notice_mail_attempt SELECT * FROM " + backup
+                            + ".mail_attempt WHERE claim_id=UUID_TO_BIN(?)", target.id().toString())).isOne();
+                }
+                return null;
+            });
+        } finally { admin.execute("DROP DATABASE " + backup); }
+
+        var restored = new NoticeRetentionFixture(live.scope);
+        var window = new ResultNoticeRestoreControl.Window(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
+                UUID.randomUUID(), restored.scope, 10, 11);
+        restored.window = window;
+        restored.history = List.of(committed);
+        var restarted = new NoticeMailFixture(attempt.attempt(), restored.guard, false);
+        restarted.time.set(work.clock.instant());
+        var recovery = restored.service(restarted.clock);
+        assertThat(restored.store.matches(command)).isTrue();
+        if (!manualUsed) {
+            assertThat(recovery.replay(restored.scope, window.restoreId(), 1)).isFalse();
+            assertThat(recovery.progress(command).replay()).isEqualTo(ResultNoticeRetention.Stage.PENDING);
+            assertThat(restored.store.checkpoint(window.restoreId())).isEmpty();
+            assertThat(restored.store.change(command.id())).isEmpty();
+            assertThat(restored.store.matches(command)).isTrue();
+            assertThatThrownBy(() -> restarted.consumer.read(release.id()))
+                    .isInstanceOfSatisfying(ResultEventException.class,
+                            ex -> assertThat(ex.reason()).isEqualTo(ResultEventException.Reason.UNAVAILABLE));
+            assertThatThrownBy(() -> restarted.mail.manualRetry(event))
+                    .isInstanceOfSatisfying(ResultEventException.class,
+                            ex -> assertThat(ex.reason()).isEqualTo(ResultEventException.Reason.UNAVAILABLE));
+        }
+        assertThat(restarted.mail.runDue(1)).isEmpty();
+        assertThat(restarted.sent).isEmpty();
+
+        // Reconciliation certifies the restored delivery and the original single-use receipt (or its absence).
+        restored.reconciledWindows = Set.of(window);
+        assertThat(recovery.replay(restored.scope, window.restoreId(), 1)).isTrue();
+        assertThat(recovery.replay(restored.scope, window.restoreId(), 1)).isTrue();
+        assertThat(restored.store.change(command.id())).contains(committed);
+        assertThat(restored.store.absent(command)).isTrue();
+        assertThat(restarted.consumer.read(release.id())).isPresent();
+        assertThat(restarted.store.find(event).orElseThrow()).satisfies(delivery -> {
+            assertThat(delivery.state()).isEqualTo(snapshot.state());
+            assertThat(delivery.endedAt()).isEqualTo(snapshot.endedAt());
+            assertThat(delivery.nextDue()).isNull();
+        });
+        assertThat(restarted.store.manualActor(event)).isEqualTo(manualReceipt);
+        assertThat(restarted.mail.runDue(1)).isEmpty();
+        assertThat(restarted.sent).isEmpty();
+        assertThat(restarted.mail.manualRetry(event)).isEqualTo(ResultNoticeMail.State.MANUAL_FAILED);
+        assertThat(restarted.restartedMail().manualRetry(event)).isEqualTo(ResultNoticeMail.State.MANUAL_FAILED);
+        assertThat(restarted.sent).hasSize(manualUsed ? 0 : 1);
+        assertThat(restarted.store.manualActor(event)).contains(ownerId);
+        assertThat(count("result_notice_manual_mail")).isOne();
+    }
+
     @Test void noticesRetentionTemporaryRestrictionsLetReadyMailProgressAcrossRestart() {
         var attempt = fixture(3, 3, 2);
         results.finalizeSubmission(attempt.submission());

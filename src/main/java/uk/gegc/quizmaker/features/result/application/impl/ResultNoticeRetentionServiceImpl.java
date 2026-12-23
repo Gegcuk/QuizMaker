@@ -18,6 +18,7 @@ import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransac
 import uk.gegc.quizmaker.features.attempt.audit.application.ExecutionAuditService;
 import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAudit;
 import uk.gegc.quizmaker.features.result.application.ResultNoticeRestoreControl;
+import uk.gegc.quizmaker.features.result.application.ResultNoticeRestoreControl.Window;
 import uk.gegc.quizmaker.features.result.application.ResultNoticeRetention;
 import uk.gegc.quizmaker.features.result.application.ResultNoticeRetentionAuthority;
 import uk.gegc.quizmaker.features.result.application.ResultNoticeRetentionAuthority.Action;
@@ -29,6 +30,7 @@ import uk.gegc.quizmaker.features.result.domain.repository.ResultNoticeMailRepos
 import uk.gegc.quizmaker.features.result.domain.repository.ResultNoticeRepository;
 import uk.gegc.quizmaker.features.result.domain.repository.ResultNoticeRetentionRepository;
 import uk.gegc.quizmaker.features.result.domain.repository.ResultNoticeRetentionRepository.Checkpoint;
+import uk.gegc.quizmaker.features.result.domain.repository.ResultNoticeRetentionRepository.ReplayDelivery;
 
 import static uk.gegc.quizmaker.features.result.domain.model.notification.ResultEventException.Reason.*;
 
@@ -188,9 +190,8 @@ public class ResultNoticeRetentionServiceImpl implements ResultNoticeRetention {
                         MAX_PAGE).nextDelivery();
             }
         } else {
-            if (target.diagnostic() && !store.replayDeliveryIsClosed(command)) {
-                if (!store.closeSuppressedReplayDelivery(command)) return ReplayStep.WAITING;
-                ResultEventException.require(store.replayDeliveryIsClosed(command), CORRUPT);
+            if (target.diagnostic() && !canReplayDiagnostic(command, window)) {
+                return ReplayStep.WAITING;
             }
             // Verified absence describes the original snapshot. Independent delivery
             // reconciliation can materialize the exact diagnostic record before replay.
@@ -202,6 +203,18 @@ public class ResultNoticeRetentionServiceImpl implements ResultNoticeRetention {
                 : new Checkpoint(binding, position, command.id(), afterDelivery);
         store.saveCheckpoint(restoreId, checkpoint, updated);
         return updated.position() == window.through() ? ReplayStep.COMPLETE : ReplayStep.ADVANCED;
+    }
+
+    private boolean canReplayDiagnostic(Command command, Window window) {
+        return switch (store.replayDelivery(command)) {
+            case CLOSED -> true;
+            case NEEDS_MANUAL_RETRY_RECONCILIATION -> restore.orElseThrow().deliveryReconciled(window);
+            case UNRESOLVED -> {
+                if (!store.closeSuppressedReplayDelivery(command)) yield false;
+                ResultEventException.require(store.replayDelivery(command) == ReplayDelivery.CLOSED, CORRUPT);
+                yield true;
+            }
+        };
     }
 
     @Override public Progress progress(Command command) {

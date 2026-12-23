@@ -10,6 +10,8 @@ import uk.gegc.quizmaker.features.result.application.ResultNoticeRetention.Targe
 
 public interface ResultNoticeRetentionRepository {
     record Candidate(UUID deliveryId, Target target) {}
+    enum ReplayDelivery { CLOSED, NEEDS_MANUAL_RETRY_RECONCILIATION, UNRESOLVED }
+
     record Checkpoint(String binding, long position, UUID cancellationCommand, UUID afterDelivery) {
         public Checkpoint {
             if ((cancellationCommand == null) != (afterDelivery == null)) {
@@ -24,7 +26,7 @@ public interface ResultNoticeRetentionRepository {
     List<Candidate> scan(UUID recipient, UUID after, int limit);
     boolean matches(Command command);
     boolean absent(Command command);
-    boolean replayDeliveryIsClosed(Command command);
+    ReplayDelivery replayDelivery(Command command);
     boolean closeSuppressedReplayDelivery(Command command);
     Optional<UUID> deliveryForNotice(UUID recipient, UUID eventId);
     List<UUID> deliveryPage(UUID recipient, UUID after, int limit);

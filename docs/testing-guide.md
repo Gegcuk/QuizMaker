@@ -3643,6 +3643,13 @@ pending snapshot whose diagnostics were absent, apply its confirmed terminal del
 facts, and verify that both claim and delivery detail replay succeed when the current
 version matches. A changed completion time keeps replay pending.
 
+Exhaust automatic score-mail delivery using eight temporary provider failures. For both
+`CLAIM_DETAIL` and `MAIL_DETAIL`, restore the committed pre-cleanup data and verify that
+missing independent evidence keeps replay pending when the manual retry is unused. After
+certifying the exact window and its manual retry receipts, replay the erasure twice and
+read an unrelated notice. Verify that automatic dispatch stays idle, an authorized
+operator can use the remaining retry once, and an already spent retry stays spent.
+
 ## Durable first-release events (#837)
 
 On JDK 17, run `ResultNotificationEventTest` first, then

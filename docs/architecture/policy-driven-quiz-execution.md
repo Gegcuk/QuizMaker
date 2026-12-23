@@ -441,16 +441,20 @@ commit history. Missing context or a gap keeps notification reads, intake and pr
 handoff closed for that scope. A verified empty window still needs a committed checkpoint.
 A completed erasure window allows permitted in-app reads and provider status lookups for
 existing handoffs. Mail intake, reservation and handoff also require independent evidence
-that delivery and intake facts for that same restore window have been reconciled. A mail item pending in the
-snapshot can already have been accepted by the provider. Empty or unrelated erasure
-history does not verify that outcome. Fence changes to delivery evidence against handoff.
+that delivery, intake and single-use manual retry receipts for that same restore window
+have been reconciled. A mail item pending in the snapshot can already have been accepted
+by the provider. Empty or unrelated erasure history does not verify that outcome. Fence
+changes to delivery evidence against handoff.
 
 Replay checks the exact stored reference and version. Positive evidence of absence
 describes the original snapshot. If delivery reconciliation reconstructs the precise
 diagnostic record, replay can remove it after checking the current binding and completion
 time. A missing claim can belong to a delivery that was still pending in the snapshot.
-Diagnostic replay requires a closed parent at the captured version and completion time,
-with any manual send opportunity resolved. A mismatch leaves the scope closed.
+Diagnostic replay requires a terminal parent at the captured version and completion time.
+An `EXHAUSTED` delivery with an unused manual retry requires independent confirmation of
+the exact window's delivery state and retry receipts before replay can proceed. Replay
+preserves the terminal state and any existing retry receipt. An authorized operator may
+use the remaining attempt after recovery. A mismatch leaves the scope closed.
 
 V216 records the recipient cancellation cursor with the restore checkpoint. Each page
 commits with its cursor, and the history position advances after the last page. An older

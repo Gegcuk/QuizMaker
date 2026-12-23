@@ -140,18 +140,19 @@ public class JdbcResultNoticeRetentionRepository implements ResultNoticeRetentio
                 && !exists("SELECT EXISTS(" + lookup + ")", parameters(command));
     }
 
-    @Override public boolean replayDeliveryIsClosed(Command command) {
+    @Override public ReplayDelivery replayDelivery(Command command) {
         boolean claim = command.target().kind() == Kind.CLAIM_DETAIL;
         String delivery = claim ? ":reference" : ":id";
         String eventMatch = claim ? "" : " AND m.event_id=UUID_TO_BIN(:reference)";
-        return exists("""
-                SELECT EXISTS(SELECT 1 FROM result_notice_mail m
-                    WHERE m.id=UUID_TO_BIN(%s) AND m.recipient_id=UUID_TO_BIN(:recipient)
-                        AND m.source_version=:version AND m.ended_at=:at
-                        %s AND %s
-                        AND (m.state<>'EXHAUSTED' OR EXISTS (
-                            SELECT 1 FROM result_notice_manual_mail manual WHERE manual.mail_id=m.id)))
-                """.formatted(delivery, eventMatch, TERMINAL), parameters(command));
+        return jdbc.query("""
+                SELECT CASE WHEN m.state='EXHAUSTED' AND NOT EXISTS (
+                            SELECT 1 FROM result_notice_manual_mail manual WHERE manual.mail_id=m.id)
+                        THEN 'NEEDS_MANUAL_RETRY_RECONCILIATION' ELSE 'CLOSED' END AS readiness
+                FROM result_notice_mail m
+                WHERE m.id=UUID_TO_BIN(%s) AND m.recipient_id=UUID_TO_BIN(:recipient)
+                    AND m.source_version=:version AND m.ended_at=:at %s AND %s
+                """.formatted(delivery, eventMatch, TERMINAL), parameters(command), rows ->
+                rows.next() ? ReplayDelivery.valueOf(rows.getString("readiness")) : ReplayDelivery.UNRESOLVED);
     }
 
     @Override public boolean closeSuppressedReplayDelivery(Command command) {
