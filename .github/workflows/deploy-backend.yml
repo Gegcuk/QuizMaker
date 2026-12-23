@@ -29,16 +29,33 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 1
 
+      - name: Verify source CI artifact
+        id: source-artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/scripts/deploy_artifact.py select
+
       - name: Download CI-tested backend artifact
+        id: artifact-download
+        if: steps.source-artifact.outputs.artifact_id != ''
         uses: actions/download-artifact@v4
         with:
-          name: quizmaker-backend-jar
+          artifact-ids: ${{ steps.source-artifact.outputs.artifact_id }}
           path: deployment-artifact
+          # ID-based downloads otherwise extract into an artifact-name subdirectory.
+          merge-multiple: true
+          repository: ${{ github.repository }}
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
 
       - name: Prepare deployment bundle
+        env:
+          DOWNLOAD_OUTCOME: ${{ steps.artifact-download.outcome }}
         run: |
+          if [ "$DOWNLOAD_OUTCOME" != success ]; then
+            echo '::error::Verified backend artifact download did not complete.'
+            exit 1
+          fi
           rm -rf deployment
           mkdir -p deployment/mysql-init image-build
           cp server/backend/docker-compose.yml deployment/
@@ -68,6 +85,7 @@ jobs:
           overwrite: true
 
       - name: Roll out CI-verified backend
+        id: rollout
         uses: appleboy/ssh-action@v1.0.3
         env:
           RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
@@ -338,36 +356,27 @@ jobs:
             echo "Deployed CI-verified release ${RELEASE_SHA}"
 
       - name: Delete consumed CI artifact
-        if: success()
+        id: artifact-cleanup
+        if: success() && steps.artifact-download.outcome == 'success' && steps.rollout.outcome == 'success'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_WORKFLOW_RUN_ID: ${{ github.event.workflow_run.id }}
+          CONSUMED_ARTIFACT_ID: ${{ steps.source-artifact.outputs.artifact_id }}
+        run: python3 -B .github/scripts/deploy_artifact.py cleanup
+
+      - name: Summarize backend artifact and rollout
+        if: always()
+        continue-on-error: true
+        env:
+          SOURCE_RUN: ${{ github.event.workflow_run.id }}
+          SOURCE_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+          ARTIFACT_ID: ${{ steps.source-artifact.outputs.artifact_id }}
+          DOWNLOAD_OUTCOME: ${{ steps.artifact-download.outcome || 'skipped' }}
+          ROLLOUT_OUTCOME: ${{ steps.rollout.outcome || 'skipped' }}
+          CLEANUP_OUTCOME: ${{ steps.artifact-cleanup.outputs.outcome || (steps.artifact-cleanup.outcome == 'failure' && 'warning' || 'skipped') }}
         run: |
-          artifact_ids="$(
-            gh api --paginate \
-              "/repos/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_WORKFLOW_RUN_ID}/artifacts?name=quizmaker-backend-jar&per_page=100" \
-              --jq '.artifacts[] | select(.name == "quizmaker-backend-jar") | .id'
-          )" || {
-            echo "::warning::Could not look up quizmaker-backend-jar for source workflow run ${SOURCE_WORKFLOW_RUN_ID}; retaining it for normal artifact expiration."
-            exit 0
-          }
-
-          if [ -z "$artifact_ids" ]; then
-            echo "::warning::No quizmaker-backend-jar artifact was found for source workflow run ${SOURCE_WORKFLOW_RUN_ID}; retaining normal artifact expiration behavior."
-            exit 0
-          fi
-
-          artifact_count="$(printf '%s\n' "$artifact_ids" | wc -l | tr -d '[:space:]')"
-          if [ "$artifact_count" -ne 1 ]; then
-            echo "::warning::Expected one quizmaker-backend-jar artifact for source workflow run ${SOURCE_WORKFLOW_RUN_ID}, found ${artifact_count}; skipping cleanup."
-            exit 0
-          fi
-
-          if ! gh api --method DELETE \
-            "/repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_ids}"; then
-            echo "::warning::Could not delete quizmaker-backend-jar artifact ${artifact_ids}; retaining it for normal artifact expiration."
-            exit 0
-          fi
-
-          echo "Deleted quizmaker-backend-jar artifact ${artifact_ids} from source workflow run ${SOURCE_WORKFLOW_RUN_ID}."
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_RUN}/attempts/${SOURCE_ATTEMPT}"
+          printf '### Backend deployment\n\n- Source CI run [%s, attempt %s](%s)\n- Release SHA `%s`\n- Verified artifact ID `%s`\n- Download `%s`\n- Rollout `%s`\n- Artifact cleanup `%s`\n' \
+            "$SOURCE_RUN" "$SOURCE_ATTEMPT" "$run_url" "$RELEASE_SHA" "${ARTIFACT_ID:-unavailable}" \
+            "$DOWNLOAD_OUTCOME" "$ROLLOUT_OUTCOME" "$CLEANUP_OUTCOME" >> "$GITHUB_STEP_SUMMARY"

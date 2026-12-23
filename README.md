@@ -186,6 +186,8 @@ Feature flags (e.g. billing) can be set in properties or env.
 
 - **Docker:** see [server/backend/](server/backend/) for `Dockerfile` and `docker-compose.yml`.
 - **CI/CD:** GitHub Actions build and test on push/PR ([.github/workflows/ci.yml](.github/workflows/ci.yml)); optional deploy workflow in [deploy-backend.yml](.github/workflows/deploy-backend.yml).
+- **Backend release artifact:** A successful `master` push build publishes a JAR for its exact CI run, attempt and commit. The deployment verifies that provenance before downloading by artifact ID. For a missing, expired, or ambiguous JAR, rerun all jobs of the intended CI run if its commit contains the artifact verification workflow. Older commits require a new eligible `master` build with the updated workflow. Rerunning the deployment alone still refers to its original CI attempt.
+- **Release evidence:** After a successful rollout and health check, cleanup targets the downloaded ID. Unremoved JARs expire after one day. Check the deployment summary for the source run link, producing attempt, release SHA, artifact ID, and separate rollout and cleanup outcomes. That summary remains available after the JAR is removed.
 
 ## License
 
