@@ -61,7 +61,11 @@ public class ResultNoticeRetentionGuard {
             ResultEventException.require(authority.isPresent()
                     && authority.orElseThrow().displayAllowed(recipient, eventId), UNAVAILABLE);
         }
-        return !store.suppressed(recipient, eventId);
+        return !suppressed(recipient, eventId);
+    }
+
+    boolean suppressed(UUID recipient, UUID eventId) {
+        return store.suppressed(recipient, eventId);
     }
 
     void requireUnmanagedCleanup() {

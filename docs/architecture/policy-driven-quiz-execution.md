@@ -322,8 +322,9 @@ fallback and queues its own email under the current opt-in. Both in-app notices 
 original read state are preserved. An unavailable clarification read leaves the reservation
 due without sending the fallback. A temporarily unavailable delivery before provider handoff
 yields its persisted queue position to work already due, including work in the same channel.
-Its original claim, retry time and deadline are preserved across restart. Each sweep makes at
-most one bounded refill for unused slots and excludes rows already visited. A provider call
+Its original claim, retry time and deadline are preserved across restart. A temporary retention
+or restore restriction may defer queue position without granting permission to reserve or send.
+Each sweep makes at most one bounded refill for unused slots and excludes rows already visited. A provider call
 still consumes its slot if recording the outcome fails.
 Both queue selections skip mail, preference and handoff rows locked by another transaction.
 Automatic dispatch rechecks those locks without waiting at reservation and handoff. An
@@ -410,7 +411,15 @@ diagnostics and then clear disposable timestamps. It retains the notice while it
 permits access, along with receipts, manual-attempt evidence, and unresolved provider
 claims. Retiring a notice removes its read timestamp and suppresses its display, intake
 and dispatch. The remaining references support deduplication and delivery reconciliation.
-Recipient suppression applies across the notification subsystem. Notification storage
+A permanently suppressed delivery with no handoff in progress closes as cancelled. A
+committed reservation can close with its claim only when durable facts prove handoff
+has not started. A delivery already sending or with an unknown outcome stays protected
+until reconciliation. Cancellation uses the original suppression time for an open delivery
+and preserves an existing completion time. A recipient command closes the first bounded
+delivery page with the suppression. Reuse that committed removal command with
+`closeSuppressed` from a null cursor and follow the returned delivery cursor to finish
+the recipient's remaining pages. Each page rechecks authority and uses the persisted
+suppression to decide eligibility. Notification storage
 has no copied contact address to erase. Account/profile erasure obtains and supplies the
 confirmed scope under #851. An unresolved handoff may still be reconciled by claim ID;
 it cannot cause a new send to a suppressed recipient.
@@ -431,7 +440,12 @@ the installation, exact scope, snapshot, lineage, restore identity and authentic
 commit history. Missing context or a gap keeps notification reads, intake and provider
 handoff closed for that scope. A verified empty window still needs a committed checkpoint.
 Replay checks the exact stored reference and version or independently verified snapshot
-absence. It commits the action and checkpoint together and retains the original erasure time.
+absence. A missing diagnostic claim can belong to a delivery that was still pending in
+the snapshot. Diagnostic replay requires a closed parent at the captured version and
+completion time, with any manual send opportunity resolved. It leaves the checkpoint
+pending while the original delivery outcome needs reconciliation. It commits the action
+and checkpoint together and retains the original erasure time. Command timestamps
+must already have the microsecond precision used by the stored evidence.
 See [deletion coverage](durability-and-recovery.md#deletion-coverage).
 
 The default application has no managed retention or production restore adapter. Activation

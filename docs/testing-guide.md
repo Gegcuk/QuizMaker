@@ -3619,6 +3619,16 @@ with a bounded checkpoint and repeat it. Verify the same identities and original
 erasure time from fresh transactions. Local coverage does not certify installation
 backup removal or activate a production provider. The changed boundary is internal.
 
+For review regressions, restore a committed pending delivery from before an accepted
+provider handoff. Verify that even confirmed absence of the later claim leaves replay
+pending until the original delivery outcome is reconciled. Put an allowed delivery
+behind two temporarily restricted ones and restart the worker. Verify that the allowed
+delivery commits while the original claim and retry schedule survive. Exercise permanent
+suppression by notice and by recipient, including continuation beyond the first page.
+Known pending deliveries must close on the original suppression clock and become
+eligible for diagnostics cleanup after 90 days. Uncertain handoffs remain protected.
+Reject sub-microsecond notice and claim targets before repository work.
+
 ## Durable first-release events (#837)
 
 On JDK 17, run `ResultNotificationEventTest` first, then

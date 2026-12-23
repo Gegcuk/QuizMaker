@@ -25,6 +25,24 @@ public class JdbcResultNoticeRetentionRepository implements ResultNoticeRetentio
             a.outcome IN ('ACCEPTED','TEMPORARY_FAILURE','PERMANENT_FAILURE','INVALID_CONTENT',
                           'CANCELLED','EXHAUSTED','MANUAL_FAILED')
             """;
+    private static final String SUPPRESSION_JOINS = """
+            LEFT JOIN result_notice_suppression recipient_suppression
+                ON recipient_suppression.target_kind='RECIPIENT' AND recipient_suppression.target_id=m.recipient_id
+            LEFT JOIN result_notice_suppression notice_suppression
+                ON notice_suppression.target_kind='NOTICE' AND notice_suppression.target_id=m.event_id
+                AND notice_suppression.recipient_id=m.recipient_id
+            """;
+    private static final String SUPPRESSED = """
+            (recipient_suppression.target_id IS NOT NULL OR notice_suppression.target_id IS NOT NULL)
+            """;
+    private static final String SUPPRESSED_AT = """
+            COALESCE(LEAST(recipient_suppression.erased_at,notice_suppression.erased_at),
+                recipient_suppression.erased_at,notice_suppression.erased_at)
+            """;
+    private static final String CURRENT_RESERVATION = """
+            a.claim_id=m.claim_id AND a.mail_id=m.id AND a.event_id=m.event_id
+            AND a.source_version=m.source_version AND a.handoff_at IS NULL
+            """;
     private final NamedParameterJdbcTemplate jdbc;
 
     public JdbcResultNoticeRetentionRepository(NamedParameterJdbcTemplate jdbc) {
@@ -110,12 +128,73 @@ public class JdbcResultNoticeRetentionRepository implements ResultNoticeRetentio
     @Override public boolean absent(Command command) {
         String lookup = switch (command.target().kind()) {
             case CLAIM_DETAIL -> "SELECT 1 FROM result_notice_mail_attempt WHERE claim_id=UUID_TO_BIN(:id)";
-            case MAIL_DETAIL -> "SELECT 1 FROM result_notice_mail WHERE id=UUID_TO_BIN(:id)";
+            case MAIL_DETAIL -> """
+                    SELECT 1 FROM result_notice_mail WHERE id=UUID_TO_BIN(:id)
+                        AND (last_attempt_at IS NOT NULL OR retry_until IS NOT NULL)
+                    """;
             case NOTICE -> "SELECT 1 FROM result_notice WHERE event_id=UUID_TO_BIN(:id)";
             case RECIPIENT -> "SELECT 1 FROM users WHERE user_id=UUID_TO_BIN(:id)";
         };
         return (command.target().diagnostic() || !exactSuppression(command))
                 && !exists("SELECT EXISTS(" + lookup + ")", parameters(command));
+    }
+
+    @Override public boolean replayDeliveryIsClosed(Command command) {
+        boolean claim = command.target().kind() == Kind.CLAIM_DETAIL;
+        String delivery = claim ? ":reference" : ":id";
+        String eventMatch = claim ? "" : " AND m.event_id=UUID_TO_BIN(:reference)";
+        return exists("""
+                SELECT EXISTS(SELECT 1 FROM result_notice_mail m
+                    WHERE m.id=UUID_TO_BIN(%s) AND m.recipient_id=UUID_TO_BIN(:recipient)
+                        AND m.source_version=:version AND m.ended_at=:at
+                        %s AND %s
+                        AND (m.state<>'EXHAUSTED' OR EXISTS (
+                            SELECT 1 FROM result_notice_manual_mail manual WHERE manual.mail_id=m.id)))
+                """.formatted(delivery, eventMatch, TERMINAL), parameters(command));
+    }
+
+    @Override public Optional<UUID> deliveryForNotice(UUID recipient, UUID eventId) {
+        return jdbc.query("""
+                SELECT BIN_TO_UUID(id) delivery FROM result_notice_mail
+                WHERE event_id=UUID_TO_BIN(:event) AND recipient_id=UUID_TO_BIN(:recipient)
+                """, Map.of("event", eventId.toString(), "recipient", recipient.toString()),
+                (row, index) -> uuid(row, "delivery")).stream().findFirst();
+    }
+
+    @Override public List<UUID> deliveryPage(UUID recipient, UUID after, int limit) {
+        var parameters = new MapSqlParameterSource("recipient", recipient.toString()).addValue("limit", limit);
+        if (after != null) parameters.addValue("after", after.toString());
+        return jdbc.query("""
+                SELECT BIN_TO_UUID(id) delivery FROM result_notice_mail
+                WHERE recipient_id=UUID_TO_BIN(:recipient)
+                """ + (after == null ? "" : " AND id>UUID_TO_BIN(:after)") + """
+                ORDER BY id LIMIT :limit
+                """, parameters, (row, index) -> uuid(row, "delivery"));
+    }
+
+    @Override public int cancelSuppressed(UUID recipient, List<UUID> deliveries) {
+        if (deliveries.isEmpty()) return 0;
+        var parameters = new MapSqlParameterSource("recipient", recipient.toString());
+        String ids = binaryKeys("delivery", deliveries, parameters);
+        String withinPage = "m.recipient_id=UUID_TO_BIN(:recipient) AND m.id IN (" + ids + ") AND " + SUPPRESSED;
+        // Resolve only reservations known to be before handoff. Legacy or uncertain claims
+        // remain available for reconciliation and never become eligible for a fresh send.
+        jdbc.update("""
+                UPDATE result_notice_mail m
+                JOIN result_notice_mail_attempt a ON %s
+                %s
+                SET a.outcome='CANCELLED',a.outcome_at=%s
+                WHERE %s AND m.state='CLAIMED' AND a.outcome='CLAIMED'
+                """.formatted(CURRENT_RESERVATION, SUPPRESSION_JOINS, SUPPRESSED_AT, withinPage), parameters);
+        return jdbc.update("""
+                UPDATE result_notice_mail m
+                LEFT JOIN result_notice_mail_attempt a ON %s
+                %s
+                SET m.state='CANCELLED',m.suppressed=TRUE,m.next_due=NULL,m.claim_id=NULL,
+                    m.ended_at=COALESCE(m.ended_at,%s),m.queue_deferred_at=NULL,m.queue_turn=0
+                WHERE %s AND ((m.state IN ('PENDING','EXHAUSTED') AND m.claim_id IS NULL)
+                    OR (m.state='CLAIMED' AND a.outcome='CANCELLED'))
+                """.formatted(CURRENT_RESERVATION, SUPPRESSION_JOINS, SUPPRESSED_AT, withinPage), parameters);
     }
 
     @Override public void erase(Change change) {
@@ -194,11 +273,7 @@ public class JdbcResultNoticeRetentionRepository implements ResultNoticeRetentio
     @Override public Map<UUID, Checkpoint> checkpoints(List<UUID> restoreIds) {
         if (restoreIds.isEmpty()) return Map.of();
         var parameters = new MapSqlParameterSource();
-        var keys = IntStream.range(0, restoreIds.size()).mapToObj(index -> {
-            String key = "restore" + index;
-            parameters.addValue(key, restoreIds.get(index).toString());
-            return "UUID_TO_BIN(:" + key + ")";
-        }).collect(Collectors.joining(","));
+        var keys = binaryKeys("restore", restoreIds, parameters);
         return jdbc.query("""
                 SELECT BIN_TO_UUID(restore_id) restore_id,window_binding,applied_position
                 FROM result_notice_restore_checkpoint WHERE restore_id IN (
@@ -225,6 +300,14 @@ public class JdbcResultNoticeRetentionRepository implements ResultNoticeRetentio
         if (checkpoint(restoreId).filter(checkpoint::equals).isEmpty()) {
             throw new IllegalStateException("Notification recovery checkpoint binding changed");
         }
+    }
+
+    private static String binaryKeys(String prefix, List<UUID> ids, MapSqlParameterSource parameters) {
+        return IntStream.range(0, ids.size()).mapToObj(index -> {
+            String key = prefix + index;
+            parameters.addValue(key, ids.get(index).toString());
+            return "UUID_TO_BIN(:" + key + ")";
+        }).collect(Collectors.joining(","));
     }
 
     private boolean exists(String sql, MapSqlParameterSource parameters) {

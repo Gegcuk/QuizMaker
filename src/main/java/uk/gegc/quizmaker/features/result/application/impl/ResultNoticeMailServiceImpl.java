@@ -122,7 +122,9 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
                 try {
                     execute(() -> {
                         var current = find(candidate.id());
-                        if (retention.available(current.recipientId(), current.eventId())) {
+                        // Defer only the scan position. The restore and display checks still
+                        // guard reservation and handoff without changing the saved retry.
+                        if (!retention.suppressed(current.recipientId(), current.eventId())) {
                             mail.yieldPosition(candidate, clock.instant());
                         }
                         return null;
@@ -379,7 +381,7 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
             if (!current.unresolved() || !current.claimId().equals(submitted.claimId())) return current.state();
             var now = clock.instant();
             var eligible = outcome == Outcome.TEMPORARY_FAILURE
-                    && (!retention.available(current.recipientId(), current.eventId()) || superseded(current))
+                    && (retention.suppressed(current.recipientId(), current.eventId()) || superseded(current))
                     ? current.cancel(now) : current;
             var changed = eligible.complete(outcome, mail.manualActor(current.id()).isPresent(), now);
             if (!current.equals(changed)) {

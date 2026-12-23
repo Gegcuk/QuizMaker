@@ -9,6 +9,7 @@ public interface ResultNoticeRetention {
     Page preview(Scope scope, UUID afterDelivery, int limit);
     boolean eligible(Scope scope, Target target);
     Outcome remove(Command command);
+    CancellationPage closeSuppressed(Command removal, UUID afterDelivery, int limit);
     boolean replay(Scope scope, UUID restoreId, int limit);
     Progress progress(Command command);
 
@@ -27,7 +28,8 @@ public interface ResultNoticeRetention {
     /**
      * Exact stored identity. For diagnostics the reference is the parent delivery or its event,
      * with the delivery's source version and completion time. For an in-app notice it is the
-     * related result/certificate and occurrence time. A recipient uses its immutable account ID.
+     * related result/certificate and occurrence time. Timestamps use the stored microsecond
+     * precision. A recipient uses its immutable account ID.
      */
     record Target(Kind kind, UUID id, UUID reference, long version, Instant at) {
         public Target {
@@ -36,7 +38,8 @@ public interface ResultNoticeRetention {
             Objects.requireNonNull(reference);
             if (version < 1 || (kind == Kind.RECIPIENT) != (at == null)
                     || (kind == Kind.RECIPIENT && (!id.equals(reference) || version != 1))
-                    || (kind == Kind.NOTICE && version != 1)) {
+                    || (kind == Kind.NOTICE && version != 1)
+                    || (at != null && at.getNano() % 1_000 != 0)) {
                 throw new IllegalArgumentException("Invalid notification retention target");
             }
         }
@@ -57,6 +60,7 @@ public interface ResultNoticeRetention {
         public Change {
             Objects.requireNonNull(command);
             Objects.requireNonNull(erasedAt);
+            if (erasedAt.getNano() % 1_000 != 0) throw new IllegalArgumentException("Invalid notification erasure time");
         }
         @Override public String toString() { return "ResultNoticeRetentionChange[redacted]"; }
     }
@@ -64,6 +68,10 @@ public interface ResultNoticeRetention {
     record Page(List<Target> eligible, UUID nextDelivery) {
         public Page { eligible = List.copyOf(eligible); }
         @Override public String toString() { return "ResultNoticeRetentionPage[redacted]"; }
+    }
+
+    record CancellationPage(int cancelled, UUID nextDelivery) {
+        @Override public String toString() { return "ResultNoticeCancellationPage[redacted]"; }
     }
 
     record Progress(Stage working, Stage replay, Stage backup, Instant erasedAt, Instant backupDeadline) { }

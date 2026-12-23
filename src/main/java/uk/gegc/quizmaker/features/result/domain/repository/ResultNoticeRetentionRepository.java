@@ -19,6 +19,10 @@ public interface ResultNoticeRetentionRepository {
     List<Candidate> scan(UUID recipient, UUID after, int limit);
     boolean matches(Command command);
     boolean absent(Command command);
+    boolean replayDeliveryIsClosed(Command command);
+    Optional<UUID> deliveryForNotice(UUID recipient, UUID eventId);
+    List<UUID> deliveryPage(UUID recipient, UUID after, int limit);
+    int cancelSuppressed(UUID recipient, List<UUID> deliveries);
     void erase(Change change);
     boolean suppressed(UUID recipient, UUID eventId);
     Optional<Change> change(UUID commandId);

@@ -6,6 +6,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Supplier;
@@ -112,18 +113,42 @@ public class ResultNoticeRetentionServiceImpl implements ResultNoticeRetention {
                 prior.command().equals(command) ? Outcome.APPLIED : Outcome.CONFLICT);
     }
 
+    @Override public CancellationPage closeSuppressed(Command removal, UUID afterDelivery, int limit) {
+        ResultEventException.require(removal != null && removal.target().kind() == Kind.RECIPIENT, INVALID_INPUT);
+        var scope = removal.scope();
+        validatePage(scope, limit);
+        return execute(() -> {
+            requireClear(grant(scope, Action.REMOVE, removal.target()));
+            guard.requireReady(scope.recipient());
+            lock(scope.recipient());
+            ResultEventException.require(priorOutcome(removal).filter(Outcome.APPLIED::equals).isPresent(), UNAVAILABLE);
+            return closePage(scope.recipient(), afterDelivery, limit);
+        });
+    }
+
+    private CancellationPage closePage(UUID recipient, UUID afterDelivery, int limit) {
+        var deliveries = store.deliveryPage(recipient, afterDelivery, limit + 1);
+        int count = Math.min(limit, deliveries.size());
+        int cancelled = store.cancelSuppressed(recipient, deliveries.subList(0, count));
+        return new CancellationPage(cancelled, deliveries.size() > limit ? deliveries.get(count - 1) : null);
+    }
+
+    private enum ReplayStep { COMPLETE, ADVANCED, WAITING }
+
     @Override public boolean replay(Scope scope, UUID restoreId, int limit) {
         validatePage(scope, limit);
         ResultEventException.require(restoreId != null, INVALID_INPUT);
         return observed("replay", () -> {
             for (int i = 0; i < limit; i++) {
-                if (execute(() -> replayStep(scope, restoreId))) return Outcome.APPLIED;
+                var step = execute(() -> replayStep(scope, restoreId));
+                if (step == ReplayStep.COMPLETE) return Outcome.APPLIED;
+                if (step == ReplayStep.WAITING) break;
             }
             return Outcome.PENDING;
         }) == Outcome.APPLIED;
     }
 
-    private boolean replayStep(Scope scope, UUID restoreId) {
+    private ReplayStep replayStep(Scope scope, UUID restoreId) {
         requireReplayGrant(grant(scope, Action.REPLAY, null));
         var window = guard.windows(scope.recipient()).stream().filter(current -> current.restoreId().equals(restoreId)
                 && current.scope().equals(scope)).findFirst().orElseThrow(() -> new ResultEventException(UNAVAILABLE));
@@ -135,7 +160,7 @@ public class ResultNoticeRetentionServiceImpl implements ResultNoticeRetention {
                 && checkpoint.map(c -> c.binding().equals(binding)).orElse(true), CORRUPT);
         if (position == window.through()) {
             if (checkpoint.isEmpty()) store.advance(restoreId, new Checkpoint(binding, position));
-            return true;
+            return ReplayStep.COMPLETE;
         }
 
         long next = position + 1;
@@ -151,12 +176,17 @@ public class ResultNoticeRetentionServiceImpl implements ResultNoticeRetention {
         if (prior.isPresent()) {
             ResultEventException.require(prior.get().equals(change), CORRUPT);
         } else {
+            // A missing diagnostic claim does not prove that an older delivery was never
+            // sent. Require independent reconciliation before opening a sendable snapshot.
+            if (command.target().diagnostic() && !store.replayDeliveryIsClosed(command)) {
+                return ReplayStep.WAITING;
+            }
             boolean valid = entry.verifiedAbsent() ? store.absent(command) : store.matches(command);
             ResultEventException.require(valid, CORRUPT);
             commit(change, grant, true);
         }
         store.advance(restoreId, new Checkpoint(binding, next));
-        return next == window.through();
+        return next == window.through() ? ReplayStep.COMPLETE : ReplayStep.ADVANCED;
     }
 
     @Override public Progress progress(Command command) {
@@ -193,9 +223,15 @@ public class ResultNoticeRetentionServiceImpl implements ResultNoticeRetention {
 
     private void commit(Change change, Grant grant, boolean replay) {
         store.erase(change);
-        store.record(change);
         var command = change.command();
         var scope = command.scope();
+        if (command.target().kind() == Kind.NOTICE) {
+            store.deliveryForNotice(scope.recipient(), command.target().id())
+                    .ifPresent(delivery -> store.cancelSuppressed(scope.recipient(), List.of(delivery)));
+        } else if (command.target().kind() == Kind.RECIPIENT) {
+            closePage(scope.recipient(), null, MAX_PAGE);
+        }
+        store.record(change);
         audit.record(new ExecutionAudit.Fact(replay ? UUID.randomUUID() : command.id(),
                 new ExecutionAudit.Scope(scope.installation(), scope.organization()), grant.actor(),
                 ExecutionAudit.Purpose.GOVERNANCE, ExecutionAudit.Resource.NOTIFICATION, command.target().id(),
