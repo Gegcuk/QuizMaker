@@ -628,7 +628,7 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/master'
         uses: actions/upload-artifact@v4
         with:
-          name: quizmaker-backend-jar
+          name: quizmaker-backend-jar-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
           path: target/QuizMaker-*.jar
           if-no-files-found: error
           retention-days: 1
