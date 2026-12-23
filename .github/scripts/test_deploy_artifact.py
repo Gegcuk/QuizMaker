@@ -49,8 +49,8 @@ DELETED = {"stdout": "HTTP/2.0 204 No Content\n\n"}
 NOT_FOUND = {"stdout": "HTTP/2.0 404 Not Found\n\n", "status": 1}
 
 
-def page(*artifacts):
-    return {"artifacts": artifacts}
+def page(*artifacts, total_count=None):
+    return {"total_count": len(artifacts) if total_count is None else total_count, "artifacts": artifacts}
 
 
 def reply(*pages):
@@ -121,15 +121,13 @@ sys.exit(response.get('status', 0))
         self.assertEqual(outcome == "warning", "::warning::" in result.stdout)
         self.assertNotIn("private-response-marker", result.stdout + result.stderr)
 
-    def test_selects_exact_artifact_for_source_attempt_across_pages(self):
-        old = dict(ARTIFACT, id=202, name=f"quizmaker-backend-jar-123-1-{SHA}")
-        other_run = dict(ARTIFACT, id=303, name=f"quizmaker-backend-jar-456-2-{SHA}")
-        self.assert_selection([reply(page(old, other_run), page(ARTIFACT))], expected=101)
+    def test_selects_exact_artifact_for_source_attempt(self):
+        self.assert_selection([reply(page(ARTIFACT))], expected=101)
 
     def test_missing_duplicate_expired_old_attempt_or_unversioned_name_cannot_deploy(self):
         for name, pages in {
             "missing": [page()],
-            "multiple pages": [page(ARTIFACT), page(REPLACEMENT)],
+            "multiple pages": [page(ARTIFACT, total_count=2), page(REPLACEMENT, total_count=2)],
             "expired": [page(dict(ARTIFACT, expired=True))],
             "old attempt": [page(dict(ARTIFACT, name=f"quizmaker-backend-jar-123-1-{SHA}"))],
             "unversioned": [page(dict(ARTIFACT, name="quizmaker-backend-jar"))],
@@ -152,6 +150,17 @@ sys.exit(response.get('status', 0))
             with self.subTest(stdout=stdout):
                 self.assert_selection([{"stdout": stdout}])
 
+    def test_reported_total_must_match_the_artifacts_received_before_selection(self):
+        for total_count in (2, 0):
+            with self.subTest(total_count=total_count):
+                self.assert_selection([reply(page(ARTIFACT, total_count=total_count))])
+
+    def test_missing_or_invalid_reported_total_cannot_deploy(self):
+        self.assert_selection([reply({"artifacts": [ARTIFACT]})])
+        for count in (None, -1, "1", 1.0, True):
+            with self.subTest(count=count):
+                self.assert_selection([reply(dict(page(ARTIFACT), total_count=count))])
+
     def test_wrong_source_event_stops_before_contacting_github(self):
         for key, value in {"head_repository": {"id": 55}, "repository": {"id": 55},
                            "event": "pull_request", "head_branch": "main", "conclusion": "cancelled",
@@ -165,8 +174,10 @@ sys.exit(response.get('status', 0))
                 self.assertEqual([], outputs)
 
     def test_cleanup_requests_only_consumed_id_then_repeat_is_a_no_op(self):
-        self.assert_cleanup([reply(page(REPLACEMENT), page(ARTIFACT)), DELETED], [LIST, DELETE], "deleted")
+        inventory = reply(page(REPLACEMENT, total_count=2), page(ARTIFACT, total_count=2))
+        self.assert_cleanup([inventory, DELETED], [LIST, DELETE], "deleted")
         self.assert_cleanup([reply(page(REPLACEMENT))], [LIST], "already absent")
+        self.assert_cleanup([reply(page())], [LIST], "already absent")
 
     def test_same_name_replacement_after_download_survives_when_consumed_id_is_gone(self):
         self.assert_selection([reply(page(ARTIFACT))], expected=101)
@@ -177,6 +188,21 @@ sys.exit(response.get('status', 0))
                             [LIST, DELETE, LIST], "already absent")
         self.assert_cleanup([reply(page(ARTIFACT)), NOT_FOUND, reply(page(ARTIFACT, REPLACEMENT))],
                             [LIST, DELETE, LIST], "warning")
+
+    def test_cleanup_cannot_confirm_absence_from_an_incomplete_inventory(self):
+        self.assert_cleanup([reply(page(total_count=1))], [LIST], "warning")
+
+    def test_delete_404_cannot_confirm_absence_from_an_incomplete_inventory(self):
+        incomplete = reply(page(REPLACEMENT, total_count=2))
+        self.assert_cleanup([reply(page(ARTIFACT)), NOT_FOUND, incomplete], [LIST, DELETE, LIST], "warning")
+
+    def test_page_totals_must_agree_before_cleanup(self):
+        inconsistent = reply(page(ARTIFACT, total_count=2), page(REPLACEMENT, total_count=3))
+        self.assert_cleanup([inconsistent], [LIST], "warning")
+
+    def test_duplicate_ids_stop_cleanup_even_when_the_unique_count_matches(self):
+        repeated = reply(page(ARTIFACT, REPLACEMENT), page(REPLACEMENT, total_count=2))
+        self.assert_cleanup([repeated], [LIST], "warning")
 
     def test_denied_or_uncertain_github_requests_do_not_broaden_cleanup(self):
         failure = {"status": 1, "stderr": "private-response-marker"}
@@ -191,7 +217,8 @@ sys.exit(response.get('status', 0))
         self.assert_cleanup([], [], "warning", consumed="101,202")
         wrong = dict(ARTIFACT, name=f"quizmaker-backend-jar-123-1-{SHA}")
         self.assert_cleanup([reply(page(wrong, REPLACEMENT))], [LIST], "warning")
-        self.assert_cleanup([reply(page(ARTIFACT), page(ARTIFACT))], [LIST], "warning")
+        repeated = reply(page(ARTIFACT, total_count=2), page(ARTIFACT, total_count=2))
+        self.assert_cleanup([repeated], [LIST], "warning")
 
     def test_bundle_requires_a_completed_download_even_if_a_jar_is_present(self):
         command = deployment_shell_step("Prepare deployment bundle")

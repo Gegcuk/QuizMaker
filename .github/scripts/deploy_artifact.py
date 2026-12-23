@@ -73,16 +73,27 @@ class SourceRun:
             pages = json.loads(response.stdout)
             if not isinstance(pages, list) or not pages:
                 raise ValueError
-            artifacts = []
+            total_count = pages[0]["total_count"]
+            if type(total_count) is not int or total_count < 0:
+                raise ValueError
+            artifacts = {}
             for page in pages:
+                page_count = page["total_count"]
                 entries = page["artifacts"]
-                if not isinstance(entries, list) or any(
-                        not isinstance(entry, dict) or not valid_id(entry.get("id")) for entry in entries):
+                if type(page_count) is not int or page_count != total_count or not isinstance(entries, list):
                     raise ValueError
-                artifacts.extend(entries)
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        raise ValueError
+                    artifact_id = entry["id"]
+                    if not valid_id(artifact_id) or artifact_id in artifacts:
+                        raise ValueError
+                    artifacts[artifact_id] = entry
+            if len(artifacts) != total_count:
+                raise ValueError
             return artifacts
         except (KeyError, TypeError, ValueError):
-            raise ArtifactError("GitHub returned an invalid artifact inventory.") from None
+            raise ArtifactError("GitHub returned an incomplete or inconsistent artifact inventory.") from None
 
 
 def github_api(*arguments):
@@ -93,7 +104,7 @@ def github_api(*arguments):
 
 
 def select_artifact(source):
-    matches = [artifact for artifact in source.artifacts(name=source.artifact_name)
+    matches = [artifact for artifact in source.artifacts(name=source.artifact_name).values()
                if artifact.get("name") == source.artifact_name]
     if len(matches) != 1 or matches[0].get("expired") is not False:
         raise ArtifactError("Expected one unexpired backend artifact from the triggering CI attempt.")
@@ -103,21 +114,18 @@ def select_artifact(source):
 
 
 def cleanup_artifact(source, artifact_id):
-    # A successful run-scoped list confirms absence without looking up a replacement name.
-    matches = [artifact for artifact in source.artifacts() if artifact["id"] == artifact_id]
-    if not matches:
+    # Confirm absence against the complete inventory for the source run.
+    artifact = source.artifacts().get(artifact_id)
+    if artifact is None:
         return "already absent"
-    if len(matches) != 1:
-        raise ArtifactError("The consumed artifact ID is ambiguous in the source inventory.")
-    source.verify_artifact(matches[0])
+    source.verify_artifact(artifact)
     endpoint = f"/repos/{source.repository}/actions/artifacts/{artifact_id}"
     response = github_api("--include", "--method", "DELETE", endpoint)
     status_line = response.stdout.partition("\n")[0]
     status = re.match(r"HTTP/\S+ (\d{3})(?:\s|$)", status_line)
     if response.returncode == 0 and status and status[1] == "204":
         return "deleted"
-    if status and status[1] == "404" and all(
-            artifact["id"] != artifact_id for artifact in source.artifacts()):
+    if status and status[1] == "404" and artifact_id not in source.artifacts():
         return "already absent"
     code = f" (HTTP {status[1]})" if status else ""
     raise ArtifactError(f"Could not confirm deletion of the consumed artifact{code}.")
