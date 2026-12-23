@@ -1,0 +1,204 @@
+package uk.gegc.quizmaker.features.result.application.impl;
+
+import io.micrometer.core.instrument.MeterRegistry;
+import java.util.Locale;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.function.Supplier;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.dao.PessimisticLockingFailureException;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
+import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions;
+import uk.gegc.quizmaker.features.result.application.ResultSelectionService;
+import uk.gegc.quizmaker.features.result.domain.model.ResultSelection.*;
+import uk.gegc.quizmaker.features.result.domain.repository.ResultSelectionRepository;
+import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
+
+import static uk.gegc.quizmaker.features.result.domain.model.ResultSelection.require;
+import static uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Reason.*;
+
+@Service
+public class ResultSelectionServiceImpl implements ResultSelectionService {
+    private final ResultSelectionRepository results;
+    private final PlatformTransactionManager manager;
+    private final TransactionTemplate transaction;
+    private final MeterRegistry metrics;
+
+    public ResultSelectionServiceImpl(ResultSelectionRepository results, PlatformTransactionManager manager,
+                                      MeterRegistry metrics) {
+        this.results = results;
+        this.manager = manager;
+        this.transaction = AttemptTransactions.readCommitted(manager);
+        this.metrics = metrics;
+    }
+
+    @Override public Location projectReleased(UUID resultId) {
+        require(resultId != null, INVALID_INPUT);
+        return execute("release", true, () -> {
+            var existing = results.location(resultId);
+            if (existing.isPresent()) {
+                committed("release", "replayed");
+                return existing.get();
+            }
+            var release = results.released(resultId);
+            var scope = results.start(release.attemptId()).scope();
+            UUID scopeId = results.lockScope(scope);
+            existing = results.location(resultId);
+            if (existing.isPresent()) {
+                committed("release", "replayed");
+                return existing.get();
+            }
+            var risk = results.risk(release.attemptId());
+            risk.ifPresent(evidence ->
+                    require(scopeId.equals(evidence.scopeId()) && evidence.cancellationId() == null, CORRUPT));
+            var original = new Version(release.eventId(), resultId, 1, Disposition.RELEASED, release.basisPoints());
+            results.insertFirst(scopeId, original, release);
+            if (risk.isPresent()) results.settleRisk(release.attemptId());
+            committed("release", "applied");
+            return new Location(scopeId, scope, resultId);
+        });
+    }
+
+    @Override public Version projectVersion(Version version) {
+        require(version != null && version.number() > 1, INVALID_INPUT);
+        return execute("version", true, () -> {
+            var location = results.location(version.resultId()).orElseThrow(() -> new Failure(NOT_READY));
+            require(results.scope(location.scopeId(), true).isPresent(), CORRUPT);
+            var replay = results.event(version.eventId());
+            if (replay.isPresent()) {
+                require(replay.get().equals(version), CONFLICT);
+                committed("version", "replayed");
+                return replay.get();
+            }
+            require(results.version(version.resultId(), version.number()).isEmpty(), CONFLICT);
+            results.insertVersion(version);
+            committed("version", "recorded");
+            return version;
+        });
+    }
+
+    @Override public RiskConsent recordRiskConsent(RiskConsent consent) {
+        require(consent != null, INVALID_INPUT);
+        boolean participating = TransactionSynchronizationManager.isActualTransactionActive();
+        return execute("consent", true, () -> {
+            // A fresh binding belongs to the start transaction. Replays may read the retained receipt later.
+            var existing = results.risk(consent.attemptId());
+            if (existing.isPresent()) return replayConsent(consent, existing.get().consent());
+            require(participating, NOT_READY);
+            require("IN_PROGRESS".equals(results.lockAttemptState(consent.attemptId())), CONFLICT);
+            var start = results.start(consent.attemptId());
+            require(start.scope().contextKind() == ContextKind.ASSIGNMENT, UNSUPPORTED);
+            require(consent.policySnapshotId().equals(start.policySnapshotId())
+                    && consent.deadline().equals(start.deadline()) && !consent.acceptedAt().isAfter(start.startedAt()), CONFLICT);
+            UUID scopeId = results.lockScope(start.scope());
+            existing = results.risk(consent.attemptId());
+            if (existing.isPresent()) return replayConsent(consent, existing.get().consent());
+            require(!results.hasGrade(consent.attemptId()), CONFLICT);
+            var prior = results.read(scopeId).selected();
+            require(prior != null && prior.resultId().equals(consent.predecessorId())
+                    && prior.version() == consent.predecessorVersion(), CONFLICT);
+            results.insertRisk(scopeId, consent, start.startedAt());
+            committed("consent", "applied");
+            return consent;
+        });
+    }
+
+    private RiskConsent replayConsent(RiskConsent supplied, RiskConsent recorded) {
+        require(recorded.equals(supplied), CONFLICT);
+        committed("consent", "replayed");
+        return recorded;
+    }
+
+    @Override public void cancelRiskWithoutResult(UUID attemptId, UUID cancellationId) {
+        require(attemptId != null && cancellationId != null, INVALID_INPUT);
+        execute("cancel", true, () -> {
+            require("CANCELLED".equals(results.lockAttemptState(attemptId)), CONFLICT);
+            var risk = results.risk(attemptId).orElseThrow(() -> new Failure(NOT_READY));
+            require(results.scope(risk.scopeId(), true).isPresent(), CORRUPT);
+            risk = results.risk(attemptId).orElseThrow(() -> new Failure(CORRUPT));
+            if (risk.cancellationId() != null) {
+                require(cancellationId.equals(risk.cancellationId()), CONFLICT);
+                committed("cancel", "replayed");
+            } else {
+                require(!results.hasGrade(attemptId), CONFLICT);
+                results.cancelRisk(attemptId, cancellationId);
+                committed("cancel", "applied");
+            }
+            return null;
+        });
+    }
+
+    @Override public Optional<View> read(Location location) {
+        requireLocation(location);
+        return execute("read", false, () -> {
+            // A locking read gives a consistent view across all indexed lookups under RC.
+            var key = results.scope(location.scopeId(), false);
+            if (key.isEmpty() || !key.get().equals(location.scope())
+                    || results.location(location.resultId()).filter(location::equals).isEmpty()) return Optional.empty();
+            var view = results.read(location.scopeId());
+            committed("read", "read");
+            return Optional.of(view);
+        });
+    }
+
+    @Override public View rebuild(Location location) {
+        requireLocation(location);
+        return execute("rebuild", true, () -> {
+            require(results.scope(location.scopeId(), true).filter(location.scope()::equals).isPresent()
+                    && results.location(location.resultId()).filter(location::equals).isPresent(), NOT_READY);
+            results.rebuild(location.scopeId());
+            var rebuilt = results.read(location.scopeId());
+            committed("rebuild", "rebuilt");
+            return rebuilt;
+        });
+    }
+
+    private static void requireLocation(Location location) {
+        require(location != null && location.scopeId() != null && location.scope() != null
+                && location.resultId() != null, INVALID_INPUT);
+    }
+
+    private <T> T execute(String operation, boolean write, Supplier<T> action) {
+        AttemptTransactions.requireCompatible(manager, write);
+        try {
+            return transaction.execute(status -> {
+                try {
+                    return action.get();
+                } catch (RuntimeException failure) {
+                    throw safe(failure);
+                }
+            });
+        } catch (RuntimeException failure) {
+            var bounded = safe(failure);
+            count(operation, bounded.reason().name().toLowerCase(Locale.ROOT));
+            throw bounded;
+        }
+    }
+
+    private static Failure safe(RuntimeException failure) {
+        if (failure instanceof Failure bounded) return new Failure(bounded.reason());
+        if (failure instanceof DuplicateKeyException) return new Failure(CONFLICT);
+        if (failure instanceof PessimisticLockingFailureException || DatabaseConflictException.from(failure).isPresent())
+            return new Failure(BUSY);
+        return new Failure(UNAVAILABLE);
+    }
+
+    private void committed(String operation, String outcome) {
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override public void afterCommit() { count(operation, outcome); }
+        });
+    }
+
+    private void count(String operation, String outcome) {
+        try {
+            metrics.counter("quizmaker.result.selection", "version", "1", "operation", operation, "outcome", outcome)
+                    .increment();
+        } catch (RuntimeException ignored) {
+            // Telemetry does not affect the transaction or its acknowledgement.
+        }
+    }
+}

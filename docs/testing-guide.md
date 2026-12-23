@@ -5016,6 +5016,39 @@ empty MCQ_MULTI/ORDERING/FILL_GAP arrays and preserve their zero-credit accepted
 No public endpoint, release, notification, scheduler or offline activation is claimed. Run the
 full `./mvnw verify` gate for existing API/training/OpenAPI compatibility after focused checks.
 
+### Internal result selection (#550)
+
+```sh
+./mvnw -o test '-Dtest=ImmediateResultReleaseMySqlIntegrationTest#resultSelection*'
+python3 tools/testing/context_benchmark.py verify --workers 4 \
+  --output /private/tmp/quizmaker-550-verify-RUN
+```
+
+Use JDK 17, the offline configuration and disposable MySQL 8.4. The suite applies
+V214 with Flyway and uses real start, submission, grading and release commands for
+the initial facts. It reads durable projection state on fresh connections and
+checks unreleased scores, a graded zero, exact scope boundaries, completion and
+score ties, reversed correction versions, replay conflict and repair of a drifted
+current-version entry from immutable history.
+
+The reached-write fault targets the selection version INSERT. Another participant
+on the same publication commits while the failed scope remains locked. A separate
+race observes an exact retry waiting on the MySQL scope lock and verifies one
+committed version. The tests also cover rollback by a participating caller and
+both outcomes when the commit acknowledgement is lost. The read-cost assertion
+compares one and seven imported attempts and verifies exact import replay without
+reading saved form membership. The scope queries use JDBC scalar results. The
+logging test reaches the SQL write and replay with Spring SQL parameter tracing
+enabled, and checks that actual result IDs, subject IDs and scores are absent.
+
+Risk tests supply the future start owner's policy/consent facts through the typed
+internal boundary. The tests exercise a timed start, committed manual release and
+the actual selection writes, including rejection of stale consent, cancellation
+without a grade and restoration of the predecessor's corrected version. They do not claim that a participant can enable risk mode through D38,
+that manual grading corrections are connected, or that certificate issuance and
+notifications consume the selection. There is no changed HTTP contract to verify
+through Postman for this slice.
+
 ## Separate attempt API versions (#904)
 
 The legacy `AttemptController` owns `/api/v1/attempts` regardless of target flags.

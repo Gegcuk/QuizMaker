@@ -6015,6 +6015,62 @@ For the new reporting/result-selection policy, [Q23 selects BEST_VALID by defaul
 
 Tie behaviour must be explicit.
 
+#### Internal result selection (#550)
+
+The internal `ResultSelectionService` imports a result by its durable automatic-result
+ID after release. It reads the committed submission, release and trace evidence from
+#529/#603/#556, including releases made by the scheduled or manual worker. A score that
+has been calculated but withheld is unavailable for this projection. A trusted consumer
+can safely repeat the import after a lost response. The first release ID is the immutable
+version-one receipt. Release workers keep their existing transactions and scheduling.
+There is no global background scan or legacy backfill.
+
+A comparison scope is one authenticated participant on one immutable quiz revision,
+with the exact publication or assignment version, saved v1 policy hash and identical
+saved form occurrence membership. V1 uses the persisted order-independent membership
+key computed once for the import from sorted immutable occurrence IDs. Presentation order
+does not change membership. Different question sets or publication versions stay
+separate even when their totals or selection strategy match. The first import reads
+only that result's form membership. Exact import replay, reads and historical version
+changes do not reload questions, answers or a quiz bank.
+
+Latest uses server completion time and a stable result UUID. Best uses the saved
+normalized basis points, shorter elapsed time between the server start and terminal
+submission, earlier completion, then ascending binary result UUID. For Maria's 80% and
+60% ordinary attempts, latest is 60% and best and selected are 80%. A valid graded 0%
+remains eligible. Absent, unreleased, ungraded and legacy evidence cannot create a
+numeric selection.
+
+Corrections and confirmed invalidations arrive as complete, already-authorized versions
+from trusted application writers. One event ID identifies one result, version and body.
+The same event returns the original receipt; conflicting event or version reuse fails.
+A late older version is retained for history and cannot change the current version.
+These internal inputs are the future producer contract, including for #639 where applicable.
+
+A risk consent record must join the start owner's READ_COMMITTED transaction and match
+the captured timed assignment, policy snapshot, original deadline and the exact current
+selected result/version disclosed before start. The start owner supplies verified
+authorization and consent. Recording consent alone leaves the current selection in place.
+A valid released 60% after consent becomes selected. Confirmed technical invalidation or
+confirmed cancellation without a result restores the named predecessor's current eligible
+version. If the former 80% is now 82%, restore 82%; if it is ineligible, report an unresolved
+selection. General invalidation is not proof of technical restoration. A separate result
+cannot replace the named predecessor through a maximum-score query.
+
+Version imports, consent, cancellation and rebuild serialize on the comparison scope.
+A different learner on the same publication uses a different lock. Writes own or join
+supported READ_COMMITTED transactions; a participating acknowledgement is provisional
+until the caller commits. The entry stores indexed current-version fields, and rebuild
+repairs those fields from retained immutable versions for one scope. The scope and
+version ledger are Results-owned retained evidence. Roll back application code without
+dropping these tables; recovery after writes uses replay/rebuild or a forward migration.
+
+#631 and #606 own authorized history and reporting. #836 owns actual risk start and
+exam finality. #557 owns issuance, and #837/#800 own notification delivery and source
+integration. The projection does not change participant routes, permission grants,
+allowances, legacy scoring, release rules or certificates. Its internal scope identity
+does not grant permission to disclose a result.
+
 Failed attempt creation must not consume an attempt allowance.
 
 Concurrent starts must not exceed the limit.
