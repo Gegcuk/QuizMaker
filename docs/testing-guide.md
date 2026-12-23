@@ -2903,6 +2903,8 @@ exercise session resume, answer replay, and plan and set reads through the appli
 Restore snapshots from before erasure and from between committed batches. Check missing
 receipts, a new preservation conflict during replay, verified empty coverage, and the
 original status and exact receipts after reconciliation. Preserve the original backup deadline.
+Create a plan after completed replay, apply the V217 checkpoint format and retry the old
+window twice. Verify the pending status, original checkpoint and new plan in committed storage.
 
 Run due and history selections in standalone and caller-owned read-only READ_COMMITTED
 transactions. Observe the same learner's competing operation waiting at the account lock

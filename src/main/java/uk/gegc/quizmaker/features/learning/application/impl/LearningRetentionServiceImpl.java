@@ -191,7 +191,9 @@ public class LearningRetentionServiceImpl implements LearningRetention {
             var older = prior.orElseThrow();
             require(proof != null && older.receiptPosition() == 0
                     && older.binding().equals(LearningRecoveryGate.originalBinding(window)), UNAVAILABLE);
-            // Recheck the graph and restore its receipts under the enriched evidence before opening reads.
+            // Normal writes may have resumed after legacy completion. Only an active restore fence
+            // proves that this unfinished checkpoint still belongs to the fenced graph.
+            if (older.complete() || !restoreId.equals(fence.workId())) return recovery(State.PENDING, original);
             prior = Optional.empty();
         }
         if (prior.isPresent() && prior.orElseThrow().complete()) {

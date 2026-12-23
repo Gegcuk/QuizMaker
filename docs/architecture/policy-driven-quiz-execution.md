@@ -8454,6 +8454,10 @@ Exact step retries return the original committed receipt after current authoriza
 The original time of erasure and backup deadline survive replay. Independent evidence of
 coverage and actual backup expiry belongs to the selected installation under #845.
 
+Replay leaves a completed V217 checkpoint pending and preserves the learner's graph.
+The checkpoint identifies the old snapshot and later Learning writes may already exist.
+An unfinished V217 checkpoint requires its original restore fence before replay can continue.
+
 `quizmaker.learning.retention.oldest_pending_ms` reports the age of the oldest durable
 unfinished request for managed installations. V218 derives the start of existing V217
 requests from their original position-zero receipt.

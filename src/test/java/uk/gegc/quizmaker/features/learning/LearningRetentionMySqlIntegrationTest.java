@@ -439,6 +439,9 @@ class LearningRetentionMySqlIntegrationTest {
         denied(anna, "/plans/" + plan, 503);
         INSTALL.protectedLearners.remove(anna.id());
 
+        // A V217 checkpoint with the original restore fence still held can continue.
+        assertThat(records.checkpoint(anna.id(), window.restoreId()).orElseThrow().complete()).isFalse();
+        useV217CheckpointFormat(window);
         assertThat(finishReplay(scope, window.restoreId()).backupDeadline()).isEqualTo(completed.backupDeadline());
         assertThat(freshExecutor().progress(scope, step.requestId())).isEqualTo(completed);
         assertThat(freshExecutor().erase(step)).isEqualTo(first);
@@ -448,6 +451,48 @@ class LearningRetentionMySqlIntegrationTest {
         INSTALL.windows.remove(anna.id());
         assertThat(freshExecutor().progress(scope, step.requestId())).isEqualTo(completed);
         assertThat(freshExecutor().erase(next)).isEqualTo(second);
+    }
+
+    @Test
+    void completedV217CheckpointLeavesPlansCreatedAfterReplayIntact() throws Exception {
+        var anna = persona("v217-complete");
+        var scope = scope(anna);
+        var oldPlan = createPlan(anna).at("/plan/planId").asText();
+        snapshot();
+
+        var step = confirm(scope, retention.preview(scope));
+        finish(step);
+        var history = committedHistory(step);
+        restoreSnapshot();
+        var window = restoredWindow(scope, history);
+        var completed = finishReplay(scope, window.restoreId());
+        denied(anna, "/plans/" + oldPlan, 404);
+
+        var newPlan = createPlan(anna).at("/plan/planId").asText();
+        assertThat(freshExecutor().replay(scope, window.restoreId())).isEqualTo(completed);
+        assertThat(read(anna, "/plans/" + newPlan).path("planId").asText()).isEqualTo(newPlan);
+
+        // Keep the committed graph and completion marker. Model the checkpoint format left by V217.
+        useV217CheckpointFormat(window);
+        var records = new JdbcLearningRetention(sql);
+        var checkpoint = records.checkpoint(anna.id(), window.restoreId()).orElseThrow();
+        assertThat(checkpoint.complete()).isTrue();
+        var fence = records.lock(anna.id(), false, false);
+
+        var replay = freshExecutor().replay(scope, window.restoreId());
+        for (int attempt = 0; attempt < 20 && replay.state() == State.IN_PROGRESS; attempt++) {
+            replay = freshExecutor().replay(scope, window.restoreId());
+        }
+        assertThat(count("learning_plan", anna.id())).as("plan created after V217 replay").isOne();
+        assertThat(replay.state()).isEqualTo(State.PENDING);
+        assertThat(freshExecutor().replay(scope, window.restoreId())).isEqualTo(replay);
+        assertThat(records.checkpoint(anna.id(), window.restoreId())).contains(checkpoint);
+        assertThat(records.lock(anna.id(), false, false)).isEqualTo(fence);
+        denied(anna, "/plans/" + newPlan, 503);
+
+        // Once the installation identifies the scope as live, its new plan remains readable.
+        INSTALL.windows.remove(anna.id());
+        assertThat(read(anna, "/plans/" + newPlan).path("planId").asText()).isEqualTo(newPlan);
     }
 
     @Test
@@ -648,6 +693,19 @@ class LearningRetentionMySqlIntegrationTest {
                 UUID.randomUUID(), scope, VERIFIED_ERASURE, history.proof());
         INSTALL.windows.put(scope.learnerId(), window);
         return window;
+    }
+
+    private void useV217CheckpointFormat(LearningRestoreControl.Window window) {
+        var proof = window.erasure();
+        var scope = window.scope();
+        var legacyBinding = String.join("/", window.snapshotId().toString(), window.lineageId().toString(),
+                window.evidenceId().toString(), scope.installationId().toString(), scope.learnerId().toString(),
+                window.evidence().name(), proof.requestId().toString(), proof.previewVersion().toString(),
+                proof.firstErasedAt().toString(), proof.completedAt().toString());
+        assertThat(sql.update("""
+                UPDATE learning_retention_replay SET binding=?,receipt_position=0
+                WHERE restore_id=UUID_TO_BIN(?) AND learner_id=UUID_TO_BIN(?)
+                """, legacyBinding, window.restoreId().toString(), scope.learnerId().toString())).isOne();
     }
 
     private Recovery finishReplay(Scope scope, UUID restoreId) {
