@@ -3592,6 +3592,78 @@ behavior. Activation of an additional source requires its actual committed write
 producer-to-consumer integration checks. The initial workflow introduces no public HTTP
 operation, so its verification is through the MySQL application boundary.
 
+## Notification retention and recovery (#1053)
+
+Run with JDK 17 and disposable MySQL 8.4 under the offline environment.
+
+```sh
+./mvnw -o test '-Dtest=ImmediateResultReleaseMySqlIntegrationTest#noticesRetention*'
+./mvnw -o test '-Dtest=ImmediateResultReleaseMySqlIntegrationTest#notices*'
+python3 tools/testing/context_benchmark.py verify --workers 4 \
+  --output /private/tmp/quizmaker-1053-verify-RUN
+```
+
+Use a real committed first release for the in-app notice. For mail, the fixture
+provides persisted typed source events and a fake provider while using the actual
+intake, queue, claim and handoff implementations. Verify the 90-day boundary,
+unchanged unknown claims and retained notice, rollback after a reached write, and
+exact retry after a lost commit acknowledgement. Pause after a committed reservation
+and retire its recipient before handoff. The reserved work must not call the provider.
+Check authorization using the same recipient across distinct scopes so that the scope
+grant, not an absent row, determines the denial.
+
+The restore fixture captures older rows in a separate disposable catalog and reads
+committed removal facts from an independent file. Reconstruct the services, show
+that missing coverage prevents reads and mail handoff, replay the ordered history
+with a bounded checkpoint and repeat it. Verify the same identities and original
+erasure time from fresh transactions. Local coverage does not certify installation
+backup removal or activate a production provider. The changed boundary is internal.
+
+For review regressions, restore a committed pending delivery from before an accepted
+provider handoff. Verify that even confirmed absence of the later claim leaves replay
+pending until the original delivery outcome is reconciled. Put an allowed delivery
+behind two temporarily restricted ones and restart the worker. Verify that the allowed
+delivery commits while the original claim and retry schedule survive. Exercise permanent
+suppression by notice and by recipient, including continuation beyond the first page.
+Known pending deliveries must close on the original suppression clock and become
+eligible for diagnostics cleanup after 90 days. Uncertain handoffs remain protected.
+Reject sub-microsecond notice and claim targets before repository work.
+
+Cover different restore gates with pending-mail snapshots from before provider acceptance.
+Exercise both an empty erasure history and an unrelated erasure. Verify that completed
+erasure replay allows permitted reads while mail stays unavailable until trusted evidence
+certifies the exact restored queue. After reconciliation, a fresh eligible notice can send
+and the accepted delivery stays closed.
+
+Replay recipient suppression over more than 100 deliveries. Verify the persisted cursor
+after the first page, rollback after a reached checkpoint write, and the original
+cancellation time on the last delivery before its diagnostic record is removed. Exercise
+the V215 checkpoint shape and preserve its position when migrating to V216. Restore a
+pending snapshot whose diagnostics were absent, apply its confirmed terminal delivery
+facts, and verify that both claim and delivery detail replay succeed when the current
+version matches. A changed completion time keeps replay pending.
+
+Exhaust automatic score-mail delivery using eight temporary provider failures. For both
+`CLAIM_DETAIL` and `MAIL_DETAIL`, restore the committed pre-cleanup data and verify that
+missing independent evidence keeps replay pending when the manual retry is unused. After
+certifying the exact window and its manual retry receipts, replay the erasure twice and
+read an unrelated notice. Verify that automatic dispatch stays idle, an authorized
+operator can use the remaining retry once, and an already spent retry stays spent.
+
+For each diagnostic kind, erase an exhausted delivery's eligible detail and then complete
+a manual handoff or opt out of mail. Reconcile the actual committed successor against the
+older restore. General window reconciliation alone cannot authorize replay against a
+different completion time. Tamper with the restored successor's completion time or
+diagnostic metadata and verify replay stays pending, including when the current completion
+time exactly matches the old erasure. With the exact successor present,
+replay the historical command twice. Verify that only the old claim is removed, or the
+historical mail timestamp erasure is recognized, and that later claims, mail timestamps,
+terminal state and manual retry receipts survive.
+
+Exercise managed and unmanaged cleanup when the last attempt follows the recorded
+completion. Preview and explicit removal must keep both diagnostic kinds intact, and
+unmanaged cleanup must preserve the contradictory row's claims and timestamps.
+
 ## Durable first-release events (#837)
 
 On JDK 17, run `ResultNotificationEventTest` first, then

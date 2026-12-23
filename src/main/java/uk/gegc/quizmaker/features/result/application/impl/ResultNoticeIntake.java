@@ -31,13 +31,15 @@ public class ResultNoticeIntake {
     private final ResultNoticeMailRepository mail;
     private final Clock clock;
     private final MeterRegistry metrics;
+    private final ResultNoticeRetentionGuard retention;
 
     public ResultNoticeIntake(ResultNoticeRepository notices, ResultNoticeMailRepository mail, Clock clock,
-                              MeterRegistry metrics) {
+                              MeterRegistry metrics, ResultNoticeRetentionGuard retention) {
         this.notices = notices;
         this.mail = mail;
         this.clock = clock;
         this.metrics = metrics;
+        this.retention = retention;
     }
 
     void lockChannel(Kind kind, Recipient recipient) {
@@ -51,6 +53,7 @@ public class ResultNoticeIntake {
         var recipient = target.recipient();
         ResultEventException.require(event.kind() == Kind.TOTAL_SCORE_CHANGED && target.mailGroupId() != null, CORRUPT);
         notices.lockRecipient(recipient.userId());
+        if (!retention.deliveryAvailable(recipient.userId(), event.id())) return Receipt.INELIGIBLE;
         if (notices.processed(event.id())) return Receipt.ALREADY_PROCESSED;
         var enabled = mail.enabledSince(recipient.userId(), Channel.SCORE);
         var previous = mail.latest(recipient.userId(), Channel.SCORE, target.mailGroupId());
@@ -90,6 +93,9 @@ public class ResultNoticeIntake {
     Receipt store(ResultNotificationEvent event, Recipient recipient, ResultNoticeEventFacts.Fact fact) {
         Channel channel = mailChannel(event.kind());
         notices.lockRecipient(recipient.userId());
+        boolean available = channel == null ? retention.available(recipient.userId(), event.id())
+                : retention.deliveryAvailable(recipient.userId(), event.id());
+        if (!available) return Receipt.INELIGIBLE;
         if (notices.processed(event.id())) return Receipt.ALREADY_PROCESSED;
         notices.saveNotice(recipient, new Notice(event.id(), recipient.attemptId(), event.targetId(),
                 event.kind(), event.occurredAt(), null), fact == null ? null : fact.clarifiedEventId());

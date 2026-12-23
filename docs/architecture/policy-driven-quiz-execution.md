@@ -322,8 +322,9 @@ fallback and queues its own email under the current opt-in. Both in-app notices 
 original read state are preserved. An unavailable clarification read leaves the reservation
 due without sending the fallback. A temporarily unavailable delivery before provider handoff
 yields its persisted queue position to work already due, including work in the same channel.
-Its original claim, retry time and deadline are preserved across restart. Each sweep makes at
-most one bounded refill for unused slots and excludes rows already visited. A provider call
+Its original claim, retry time and deadline are preserved across restart. A temporary retention
+or restore restriction may defer queue position without granting permission to reserve or send.
+Each sweep makes at most one bounded refill for unused slots and excludes rows already visited. A provider call
 still consumes its slot if recording the outcome fails.
 Both queue selections skip mail, preference and handoff rows locked by another transaction.
 Automatic dispatch rechecks those locks without waiting at reservation and handoff. An
@@ -389,6 +390,92 @@ committed notice. `quizmaker.result.notification.pending` samples unacknowledged
 mode when processing the first page of a pass. It includes rows still inaccessible or corrupt
 and retains the previous sample on a failed refresh. The refresh performs one grouped read of
 outbox and receipt metadata per pass. Meters carry no event, result or participant identifiers.
+
+
+## Result notification retention and recovery (#1053)
+
+The internal retention service uses Q12 for notification evidence. Preview reads a bounded
+recipient page in delivery-ID order. It shows at most the next removable diagnostic record
+for each delivery. Continue with the returned cursor and revisit the recipient on a later
+pass. A separate scoped command can retire a notice whose exact result or certificate has
+been approved for erasure, or suppress a recipient with confirmed account erasure evidence.
+The caller provides the immutable target and a stable command ID. The authority adapter
+checks installation, organization where applicable, exact recipient, policy version and
+current protections. It owns positive proof of purpose and retains those checks through
+commit. Unknown evidence and holds leave working removal pending. In a preservation conflict
+the authority also withholds display and sending. A scheduling hold alone leaves access
+under its ordinary rules and cannot undo already committed erasure.
+
+Once a delivery has been terminal for 90 days, the service can retire resolved claim
+diagnostics and then clear disposable timestamps. It retains the notice while its source
+permits access, along with receipts, manual-attempt evidence, and unresolved provider
+claims. Retiring a notice removes its read timestamp and suppresses its display, intake
+and dispatch. The remaining references support deduplication and delivery reconciliation.
+A permanently suppressed delivery with no handoff in progress closes as cancelled. A
+committed reservation can close with its claim only when durable facts prove handoff
+has not started. A delivery already sending or with an unknown outcome stays protected
+until reconciliation. Cancellation uses the original suppression time for an open delivery
+and preserves an existing completion time. A recipient command closes the first bounded
+delivery page with the suppression. Reuse that committed removal command with
+`closeSuppressed` from a null cursor and follow the returned delivery cursor to finish
+the recipient's remaining pages. Each page rechecks authority and uses the persisted
+suppression to decide eligibility. Notification storage
+has no copied contact address to erase. Account/profile erasure obtains and supplies the
+confirmed scope under #851. An unresolved handoff may still be reconciled by claim ID;
+it cannot cause a new send to a suppressed recipient.
+
+Removal takes the existing channel locks before the recipient lock. The notification
+effect, immutable working record and mandatory execution audit commit together. An identical
+command returns its original outcome. A changed target under the same command ID conflicts.
+Audit and history contain identity and timing evidence for the action, without delivery
+text or contact data.
+
+The V215 journal is part of the working database transaction. The installation must
+independently retain committed changes and authenticate their ordered coverage. Before
+restoring access, configure `quizmaker.result-notices.retention-managed=true`, supply
+`ResultNoticeRetentionAuthority` and `ResultNoticeRestoreControl`, and keep writers fenced
+while importing the snapshot. The control must account for the complete affected recipient
+scope and declare unknown or incompletely classified scopes unavailable. Its window binds
+the installation, exact scope, snapshot, lineage, restore identity and authenticated
+commit history. Missing context or a gap keeps notification reads, intake and provider
+handoff closed for that scope. A verified empty window still needs a committed checkpoint.
+A completed erasure window allows permitted in-app reads and provider status lookups for
+existing handoffs. Mail intake, reservation and handoff also require independent evidence
+that delivery, intake and single-use manual retry receipts for that same restore window
+have been reconciled. A mail item pending in the snapshot can already have been accepted
+by the provider. Empty or unrelated erasure history does not verify that outcome. Fence
+changes to delivery evidence against handoff.
+
+Replay checks the exact stored reference and version. Positive evidence of absence
+describes the original snapshot. If delivery reconciliation reconstructs the precise
+diagnostic record, replay can remove it after checking the current binding and completion
+time. A missing claim can belong to a delivery that was still pending in the snapshot.
+Diagnostic replay normally requires a terminal parent at the captured version and completion time.
+An `EXHAUSTED` delivery with an unused manual retry requires independent confirmation of
+the exact window's delivery state and retry receipts before replay can proceed. Replay
+preserves the terminal state and any existing retry receipt. An authorized operator may
+use the remaining attempt after recovery. If the delivery completed again after the erasure,
+independently attest the committed successor for that precise erasure and restore window.
+Replay checks available successor evidence first, even if the row still has the historical
+completion time. It verifies the successor's identity, version, completion time and current
+diagnostic metadata. It can remove the original resolved claim by ID and leave later claims intact.
+Mail timestamp erasure is complete if the exact reconciled successor already reflects it.
+The original erasure time and any manual retry receipt remain part of their respective
+histories. Unverified differences keep the scope closed. Cleanup skips deliveries whose last
+attempt follows their recorded completion.
+
+V216 records the recipient cancellation cursor with the restore checkpoint. Each page
+commits with its cursor, and the history position advances after the last page. An older
+checkpoint that already passed a recipient suppression can close an exact dependent
+delivery when its committed suppression proves the recorded cancellation time. Keep the
+mail subsystem fenced during active restore and migration. Replay retains original erasure
+times. Command timestamps use the microsecond precision of the stored evidence.
+See [deletion coverage](durability-and-recovery.md#deletion-coverage).
+
+The default application has no managed retention or production restore adapter. Activation
+requires evidence for the selected installation, current operator grants and an independently
+recoverable commit history. The local contract reports backup removal separately as pending
+until installation evidence is available. #1058 owns that backup verification.
 
 ## Scheduled result release (#634)
 
