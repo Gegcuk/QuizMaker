@@ -45,7 +45,7 @@ public class LearningActor {
                 && principal.isCredentialsNonExpired(), UNAUTHENTICATED);
         UUID learner = (lock ? users.lockActiveUserId(name) : users.findActiveUserId(name))
                 .orElseThrow(() -> new LearningSessionException(UNAVAILABLE));
-        try { recovery.ifPresent(gate -> gate.enter(learner, mutation)); }
+        try { recovery.ifPresent(gate -> gate.enter(learner, mutation, lock)); }
         catch (RuntimeException failure) {
             throw uk.gegc.quizmaker.shared.exception.DatabaseConflictException.from(failure)
                     .<RuntimeException>map(conflict -> conflict)

@@ -8437,19 +8437,26 @@ the whole graph. An active session, unsupported stored strategy or inconsistent 
 that graph pending. Independently authorized learner graphs can proceed separately.
 
 Preview reads the graph's version and per-family counts. Confirmation binds that version.
-A private Learning mutation changes the version in its own transaction. The executor uses
-the same learner fence, applies at most one bounded row batch per step in foreign-key order,
-and commits the change, progress, receipt and execution audit together. A partially applied
-operation keeps the graph fenced until completion. An exact step retry returns the original committed receipt
-after checking current authority. A changed graph requires another preview and confirmation.
+A private Learning mutation changes the version in its own transaction. Reads share the
+account lock through their READ_COMMITTED transaction, including when the learner has no
+fence row yet. Erasure and replay lock the account exclusively before the durable learner
+fence. After account removal the fence still serializes work. The executor applies one
+bounded row batch at a time in foreign-key order. The change, progress, receipt and audit
+commit together. A partially applied operation fences the graph until completion.
 
 The restore authority supplies verified coverage for the exact installation, snapshot,
-lineage and learner. Verified empty coverage is explicit. Missing or incomplete proof blocks
-access. A proved whole-graph erasure committed after the snapshot also covers the older
-versions in that snapshot. Reconciliation records a bounded checkpoint and opens reads and
-writes only after completing that exact window. The local database keeps the original
-working erasure timestamps and an earliest applicable backup deadline. Coverage and
-actual backup expiry need independent installation evidence under #845.
+lineage and learner. Verified empty coverage is explicit. Missing evidence keeps access
+closed. A preservation conflict pauses replay before another physical deletion. Verified
+whole-graph erasure covers the older private records in its snapshot. Reconciliation checks
+and records the original command's receipts in bounded pages before physical erasure.
+The final transaction reconciles the original request status and completes the checkpoint.
+Exact step retries return the original committed receipt after current authorization.
+The original time of erasure and backup deadline survive replay. Independent evidence of
+coverage and actual backup expiry belongs to the selected installation under #845.
+
+`quizmaker.learning.retention.oldest_pending_ms` reports the age of the oldest durable
+unfinished request for managed installations. V218 derives the start of existing V217
+requests from their original position-zero receipt.
 
 The operation is internal and disabled without the installation authority and recovery
 control. Installation readiness requires `quizmaker.learning.retention-managed=true` on every

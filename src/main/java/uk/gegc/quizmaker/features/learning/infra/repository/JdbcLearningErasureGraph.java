@@ -109,6 +109,7 @@ public class JdbcLearningErasureGraph {
                 || mismatch("learning_session_response t JOIN learning_session s ON s.id=t.session_id", "t", "s", learner)
                 || mismatch("learning_review_event t JOIN learning_schedule_cycle c ON c.id=t.cycle_id", "t", "c", learner)
                 || mismatch("learning_custom_state t JOIN learning_schedule_cycle c ON c.id=t.cycle_id", "t", "c", learner)
+                || mismatch("learning_custom_change t JOIN learning_schedule_cycle c ON c.id=t.cycle_id", "t", "c", learner)
                 || mismatch("learning_enrollment_item t JOIN learning_schedule_cycle c ON c.id=t.cycle_id", "t", "c", learner);
     }
 

@@ -1,10 +1,13 @@
 package uk.gegc.quizmaker.features.learning.application.impl;
 
+import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Supplier;
@@ -15,6 +18,9 @@ import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions;
 import uk.gegc.quizmaker.features.attempt.audit.application.ExecutionAuditService;
 import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAudit;
+import uk.gegc.quizmaker.features.learning.application.LearningRestoreControl.Erasure;
+import uk.gegc.quizmaker.features.learning.application.LearningRestoreControl.Receipt;
+import uk.gegc.quizmaker.features.learning.application.LearningRestoreControl.Window;
 import uk.gegc.quizmaker.features.learning.application.LearningRetention;
 import uk.gegc.quizmaker.features.learning.application.LearningRetentionAuthority;
 import uk.gegc.quizmaker.features.learning.application.LearningRetentionAuthority.Action;
@@ -24,6 +30,7 @@ import uk.gegc.quizmaker.features.learning.infra.repository.JdbcLearningErasureG
 import uk.gegc.quizmaker.features.learning.infra.repository.JdbcLearningRetention;
 import uk.gegc.quizmaker.features.learning.infra.repository.JdbcLearningRetention.Checkpoint;
 import uk.gegc.quizmaker.features.learning.infra.repository.JdbcLearningRetention.Status;
+import uk.gegc.quizmaker.features.learning.infra.repository.JdbcLearningRetention.Work;
 
 import static uk.gegc.quizmaker.features.learning.application.LearningRestoreControl.Evidence.*;
 import static uk.gegc.quizmaker.features.learning.application.LearningRetentionAuthority.Protection.CLEAR;
@@ -35,6 +42,7 @@ import static uk.gegc.quizmaker.features.learning.domain.model.LearningRetention
 public class LearningRetentionServiceImpl implements LearningRetention {
     private static final Status EMPTY = new Status(0, 0, null, null);
     private static final int POLICY = 1;
+    private static final int RECEIPT_PAGE = 16;
     private final JdbcLearningRetention store;
     private final JdbcLearningErasureGraph graph;
     private final LearningRecoveryGate gate;
@@ -56,6 +64,10 @@ public class LearningRetentionServiceImpl implements LearningRetention {
         this.metrics = metrics;
         tx = AttemptTransactions.readCommitted(transactions);
         tx.setTimeout(15);
+        if (authority.isPresent()) {
+            Gauge.builder("quizmaker.learning.retention.oldest_pending_ms", this, LearningRetentionServiceImpl::oldestPendingMillis)
+                    .register(metrics);
+        }
     }
 
     @Override public Preview preview(Scope scope) {
@@ -81,14 +93,15 @@ public class LearningRetentionServiceImpl implements LearningRetention {
         var scope = step.scope();
         var grant = grant(scope, Action.ERASE, step.requestId(), step.previewVersion());
         UUID learner = scope.learnerId();
-        require(gate.window(learner).isEmpty(), UNAVAILABLE);
+        store.serializeErasure(learner);
+        var restored = gate.window(learner);
+        if (restored.isPresent()) return recoveredReceipt(step, grant, restored.orElseThrow());
         var fence = store.lock(learner, true, true);
         var saved = store.work(step.requestId());
         var blocker = blocker(grant);
         if (saved.isPresent()) {
             var work = saved.orElseThrow();
-            require(work.scope().equals(scope) && work.version().equals(step.previewVersion())
-                    && work.actor().equals(grant.actorId()), CONFLICT);
+            require(matches(work, step, grant.actorId()), CONFLICT);
             var replay = store.receipt(step);
             if (replay.isPresent() && blocker != Blocker.UNCLASSIFIED) return progress(replay.orElseThrow(), null);
             if (blocker != null) return progress(work.status(), blocker);
@@ -102,7 +115,7 @@ public class LearningRetentionServiceImpl implements LearningRetention {
             }
             blocker = graph.blocker(learner, false);
             if (blocker != null) return progress(EMPTY, blocker);
-            store.create(step, grant.actorId());
+            store.create(step, grant.actorId(), now());
             store.mark(learner, fence.version(), step.requestId());
         }
 
@@ -122,7 +135,7 @@ public class LearningRetentionServiceImpl implements LearningRetention {
         require(requestId != null, INVALID_INPUT);
         return run(scope, "progress", () -> {
             var grant = grant(scope, Action.STATUS, requestId, null);
-            require(gate.window(scope.learnerId()).isEmpty(), UNAVAILABLE);
+            gate.window(scope.learnerId()).ifPresent(window -> requireRecovered(window, scope, requestId));
             var work = store.work(requestId)
                     .filter(value -> value.scope().equals(scope) && value.actor().equals(grant.actorId()))
                     .orElseThrow(() -> new LearningRetentionException(UNAVAILABLE));
@@ -130,43 +143,153 @@ public class LearningRetentionServiceImpl implements LearningRetention {
         });
     }
 
+    private Progress recoveredReceipt(Step step, Grant grant, Window window) {
+        requireRecovered(window, step.scope(), step.requestId());
+        require(grant.policyVersion() == POLICY && grant.protection() != UNKNOWN, UNAVAILABLE);
+        var work = store.work(step.requestId()).orElseThrow(() -> new LearningRetentionException(UNAVAILABLE));
+        require(matches(work, step, grant.actorId()), CONFLICT);
+        require(step.position() < work.status().nextStep(), CONFLICT);
+        return progress(store.receipt(step).orElseThrow(() -> new LearningRetentionException(UNAVAILABLE)), null);
+    }
+
+    private void requireRecovered(Window window, Scope scope, UUID requestId) {
+        require(window.scope().equals(scope) && window.erasure() != null
+                && window.erasure().requestId().equals(requestId) && gate.complete(window), UNAVAILABLE);
+    }
+
+    private static boolean matches(Work work, Step step, UUID actor) {
+        return work.scope().equals(step.scope()) && work.version().equals(step.previewVersion())
+                && work.actor().equals(actor);
+    }
+
     @Override public Recovery replay(Scope scope, UUID restoreId) {
         require(restoreId != null, INVALID_INPUT);
-        return run(scope, "replay", () -> {
-            var grant = grant(scope, Action.REPLAY, restoreId, null);
-            var learner = scope.learnerId();
-            var window = gate.window(learner).filter(found -> found.scope().equals(scope)
-                    && found.restoreId().equals(restoreId))
-                    .orElseThrow(() -> new LearningRetentionException(UNAVAILABLE));
-            var proof = window.erasure();
-            var original = proof == null ? null : proof.firstErasedAt();
-            if (window.evidence() == PENDING || grant.policyVersion() != POLICY || grant.protection() == UNKNOWN) {
-                return recovery(State.PENDING, original);
-            }
+        return run(scope, "replay", () -> replayStep(scope, restoreId));
+    }
 
-            var fence = store.lock(learner, true, true);
-            var binding = LearningRecoveryGate.binding(window);
-            var prior = store.checkpoint(learner, restoreId);
-            require(prior.isEmpty() || prior.orElseThrow().binding().equals(binding), UNAVAILABLE);
-            if (prior.isPresent() && prior.orElseThrow().complete()) return recovery(State.COMPLETE, original);
-            if (window.evidence() == VERIFIED_EMPTY) {
-                if (fence.workId() != null) return recovery(State.PENDING, null);
-                store.checkpoint(learner, restoreId, new Checkpoint(binding, 0, true));
-                return recovery(State.COMPLETE, null);
-            }
+    private Recovery replayStep(Scope scope, UUID restoreId) {
+        var grant = grant(scope, Action.REPLAY, restoreId, null);
+        var learner = scope.learnerId();
+        store.serializeErasure(learner);
+        var window = gate.window(learner).filter(found -> found.scope().equals(scope)
+                && found.restoreId().equals(restoreId)).orElseThrow(() -> new LearningRetentionException(UNAVAILABLE));
+        var proof = window.erasure();
+        var original = proof == null ? null : proof.firstErasedAt();
+        if (window.evidence() == PENDING || grant.policyVersion() != POLICY || grant.protection() == UNKNOWN) {
+            return recovery(State.PENDING, original);
+        }
 
-            if (prior.isEmpty()) {
-                if (graph.blocker(learner, true) != null) return recovery(State.PENDING, original);
-                store.mark(learner, fence.version(), restoreId);
-            } else {
-                require(restoreId.equals(fence.workId()), UNAVAILABLE);
+        if (grant.protection() != CLEAR) {
+            return recovery(gate.complete(window) ? State.COMPLETE : State.PENDING, original);
+        }
+
+        // The learner fence is still authoritative for replay when the account row has been removed.
+        var fence = store.lock(learner, true, true);
+        var binding = LearningRecoveryGate.binding(window);
+        var prior = store.checkpoint(learner, restoreId);
+        if (prior.isPresent() && !prior.orElseThrow().binding().equals(binding)) {
+            var older = prior.orElseThrow();
+            require(proof != null && older.receiptPosition() == 0
+                    && older.binding().equals(LearningRecoveryGate.originalBinding(window)), UNAVAILABLE);
+            // Recheck the graph and restore its receipts under the enriched evidence before opening reads.
+            prior = Optional.empty();
+        }
+        if (prior.isPresent() && prior.orElseThrow().complete()) {
+            require(gate.complete(window), UNAVAILABLE);
+            return recovery(State.COMPLETE, original);
+        }
+        if (window.evidence() == VERIFIED_EMPTY) {
+            if (fence.workId() != null) return recovery(State.PENDING, null);
+            store.checkpoint(learner, restoreId, new Checkpoint(binding, 0, 0, true));
+            return recovery(State.COMPLETE, null);
+        }
+
+        if (prior.isEmpty()) {
+            if (graph.blocker(learner, true) != null) return recovery(State.PENDING, original);
+            store.mark(learner, fence.version(), restoreId);
+        } else {
+            require(restoreId.equals(fence.workId()), UNAVAILABLE);
+        }
+
+        var checkpoint = prior.orElse(new Checkpoint(binding, 0, 0, false));
+        require(checkpoint.receiptPosition() <= proof.steps(), UNAVAILABLE);
+        if (checkpoint.receiptPosition() < proof.steps()) {
+            long position = recoverReceipts(window, checkpoint.receiptPosition());
+            store.checkpoint(learner, restoreId, new Checkpoint(binding, 0, position, false));
+            return recovery(position > checkpoint.receiptPosition() ? State.IN_PROGRESS : State.PENDING, original);
+        }
+
+        require(store.originalReceipt(proof.requestId(), proof.steps() - 1)
+                .map(JdbcLearningRetention::receiptStatus).filter(finalStatus(proof)::equals).isPresent(), UNAVAILABLE);
+        var batch = graph.eraseBatch(learner, checkpoint.phase());
+        if (batch.removed() > 0) recordAudit(scope, restoreId, grant);
+        if (batch.complete()) {
+            store.saveStatus(proof.requestId(), batch.phase(), finalStatus(proof));
+            store.mark(learner, UUID.randomUUID(), null);
+        }
+        store.checkpoint(learner, restoreId, new Checkpoint(binding, batch.phase(), proof.steps(), batch.complete()));
+        return recovery(batch.complete() ? State.COMPLETE : State.IN_PROGRESS, original);
+    }
+
+    private long recoverReceipts(Window window, long position) {
+        var proof = window.erasure();
+        int limit = (int) Math.min(RECEIPT_PAGE, proof.steps() - position);
+        var receipts = gate.receipts(window, position, limit);
+        if (receipts == null || receipts.size() != limit) return position;
+        var saved = store.work(proof.requestId());
+        var original = new Step(window.scope(), proof.requestId(), proof.previewVersion(), 0);
+        if (saved.isPresent()) {
+            var work = saved.orElseThrow();
+            require(matches(work, original, proof.actorId()) && proof.startedAt().equals(work.startedAt())
+                    && work.status().nextStep() <= proof.steps(), UNAVAILABLE);
+        } else {
+            require(position == 0, UNAVAILABLE);
+            store.create(original, proof.actorId(), proof.startedAt());
+        }
+
+        Receipt previous = position == 0 ? null : store.originalReceipt(proof.requestId(), position - 1)
+                .orElseThrow(() -> new LearningRetentionException(UNAVAILABLE));
+        for (var receipt : receipts) {
+            require(validReceipt(proof, receipt, previous, position), UNAVAILABLE);
+            var local = store.originalReceipt(proof.requestId(), position);
+            require(local.isEmpty() || local.orElseThrow().equals(receipt), UNAVAILABLE);
+            if (local.isEmpty()) store.insertReceipt(proof.requestId(), receipt);
+            if (saved.isPresent() && saved.orElseThrow().status().nextStep() == position + 1) {
+                require(saved.orElseThrow().status().equals(JdbcLearningRetention.receiptStatus(receipt)), UNAVAILABLE);
             }
-            var batch = graph.eraseBatch(learner, prior.map(Checkpoint::phase).orElse(0));
-            store.checkpoint(learner, restoreId, new Checkpoint(binding, batch.phase(), batch.complete()));
-            if (batch.removed() > 0) recordAudit(scope, restoreId, grant);
-            if (batch.complete()) store.mark(learner, UUID.randomUUID(), null);
-            return recovery(batch.complete() ? State.COMPLETE : State.IN_PROGRESS, original);
-        });
+            previous = receipt;
+            position++;
+        }
+        return position;
+    }
+
+    private static boolean validReceipt(Erasure proof, Receipt receipt, Receipt previous, long position) {
+        if (receipt == null || receipt.position() != position || receipt.recordedAt() == null
+                || receipt.recordedAt().isBefore(previous == null ? proof.startedAt() : previous.recordedAt())
+                || receipt.recordedAt().isAfter(proof.completedAt())
+                || receipt.removedRows() < (previous == null ? 0 : previous.removedRows())
+                || receipt.removedRows() > proof.removedRows()
+                || !Objects.equals(receipt.firstErasedAt(), receipt.removedRows() == 0 ? null : proof.firstErasedAt())
+                || receipt.firstErasedAt() != null && receipt.recordedAt().isBefore(receipt.firstErasedAt())) {
+            return false;
+        }
+        if (receipt.removedRows() > 0 && (previous == null || previous.removedRows() == 0)
+                && !proof.firstErasedAt().equals(receipt.recordedAt())) return false;
+        if (position + 1 < proof.steps()) return receipt.completedAt() == null;
+        return proof.completedAt().equals(receipt.recordedAt())
+                && finalStatus(proof).equals(JdbcLearningRetention.receiptStatus(receipt));
+    }
+
+    private static Status finalStatus(Erasure proof) {
+        return new Status(proof.steps(), proof.removedRows(), proof.firstErasedAt(), proof.completedAt());
+    }
+
+    private double oldestPendingMillis() {
+        try {
+            return store.oldestPending().map(start -> Math.max(0, Duration.between(start, now()).toMillis())).orElse(0L);
+        } catch (RuntimeException failure) {
+            return Double.NaN;
+        }
     }
 
     private void recordAudit(Scope scope, UUID request, Grant grant) {

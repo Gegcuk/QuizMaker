@@ -2900,10 +2900,16 @@ past a bounded batch, retry its exact step, and preserve the original audit and 
 Restore older committed Learning rows from a separate snapshot catalog. Load the previously
 committed erasure fact from outside the restored database, create a fresh executor, and
 exercise session resume, answer replay, and plan and set reads through the application.
-Check missing coverage, incomplete coverage, verified erasure, and explicitly verified
-empty coverage. Repeating a complete replay keeps the original erasure time and backup
-deadline. The fixture exercises forwarding and replay of local evidence without certifying
-any installation backup inventory or authorizing public activation.
+Restore snapshots from before erasure and from between committed batches. Check missing
+receipts, a new preservation conflict during replay, verified empty coverage, and the
+original status and exact receipts after reconciliation. Preserve the original backup deadline.
+
+Run due and history selections in standalone and caller-owned read-only READ_COMMITTED
+transactions. Observe the same learner's competing operation waiting at the account lock
+for both cycle-restart orderings. Corrupt a custom change's owner after a real review and
+check both affected learners remain pending through live erasure and replay. Apply V218 to
+a V217 receipt and verify the pending age uses its original time. The fixture proves replay
+of local evidence. Installation backup coverage is verified separately.
 
 ## Private nested Learning sets and selections (#841)
 
