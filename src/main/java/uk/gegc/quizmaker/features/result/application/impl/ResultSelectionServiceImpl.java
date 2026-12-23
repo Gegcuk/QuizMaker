@@ -1,6 +1,9 @@
 package uk.gegc.quizmaker.features.result.application.impl;
 
 import io.micrometer.core.instrument.MeterRegistry;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
@@ -12,7 +15,11 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import uk.gegc.quizmaker.features.attempt.application.AttemptLifecycleService;
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions;
+import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle;
+import uk.gegc.quizmaker.features.result.domain.model.ResultReleaseException;
+import uk.gegc.quizmaker.features.result.domain.repository.ResultReleaseRepository;
 import uk.gegc.quizmaker.features.result.application.ResultSelectionService;
 import uk.gegc.quizmaker.features.result.domain.model.ResultSelection.*;
 import uk.gegc.quizmaker.features.result.domain.repository.ResultSelectionRepository;
@@ -24,13 +31,20 @@ import static uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Rea
 @Service
 public class ResultSelectionServiceImpl implements ResultSelectionService {
     private final ResultSelectionRepository results;
+    private final ResultReleaseRepository releases;
+    private final AttemptLifecycleService lifecycle;
+    private final Clock clock;
     private final PlatformTransactionManager manager;
     private final TransactionTemplate transaction;
     private final MeterRegistry metrics;
 
-    public ResultSelectionServiceImpl(ResultSelectionRepository results, PlatformTransactionManager manager,
-                                      MeterRegistry metrics) {
+    public ResultSelectionServiceImpl(ResultSelectionRepository results, ResultReleaseRepository releases,
+                                      AttemptLifecycleService lifecycle, Clock clock,
+                                      PlatformTransactionManager manager, MeterRegistry metrics) {
         this.results = results;
+        this.releases = releases;
+        this.lifecycle = lifecycle;
+        this.clock = clock;
         this.manager = manager;
         this.transaction = AttemptTransactions.readCommitted(manager);
         this.metrics = metrics;
@@ -44,21 +58,25 @@ public class ResultSelectionServiceImpl implements ResultSelectionService {
                 committed("release", "replayed");
                 return existing.get();
             }
-            var release = results.released(resultId);
-            var scope = results.start(release.attemptId()).scope();
+            var grade = results.grade(resultId);
+            var scope = results.start(grade.attemptId()).scope();
+            var release = CapturedResultRelease.find(releases, resultId, grade.gradedAt(),
+                    () -> scope.contextKind() == ContextKind.ASSIGNMENT || releases.assignmentBound(grade.attemptId()))
+                    .orElseThrow(() -> new Failure(NOT_READY)).release();
             UUID scopeId = results.lockScope(scope);
             existing = results.location(resultId);
             if (existing.isPresent()) {
                 committed("release", "replayed");
                 return existing.get();
             }
-            var risk = results.risk(release.attemptId());
+            var risk = results.risk(grade.attemptId());
             risk.ifPresent(evidence ->
                     require(scopeId.equals(evidence.scopeId()) && evidence.cancellationId() == null, CORRUPT));
-            var original = new Version(release.eventId(), resultId, 1, Disposition.RELEASED, release.basisPoints());
-            results.insertFirst(scopeId, original, release);
-            if (risk.isPresent()) results.settleRisk(release.attemptId());
+            var original = new Version(release.id(), resultId, 1, Disposition.RELEASED, grade.basisPoints());
+            results.insertFirst(scopeId, original, grade);
+            if (risk.isPresent()) results.settleRisk(grade.attemptId());
             committed("release", "applied");
+            afterCommit(() -> releaseLag(release.releasedAt()));
             return new Location(scopeId, scope, resultId);
         });
     }
@@ -75,8 +93,8 @@ public class ResultSelectionServiceImpl implements ResultSelectionService {
                 return replay.get();
             }
             require(results.version(version.resultId(), version.number()).isEmpty(), CONFLICT);
-            results.insertVersion(version);
-            committed("version", "recorded");
+            boolean applied = results.insertVersion(version);
+            committed("version", applied ? "applied" : "stale");
             return version;
         });
     }
@@ -89,7 +107,10 @@ public class ResultSelectionServiceImpl implements ResultSelectionService {
             var existing = results.risk(consent.attemptId());
             if (existing.isPresent()) return replayConsent(consent, existing.get().consent());
             require(participating, NOT_READY);
-            require("IN_PROGRESS".equals(results.lockAttemptState(consent.attemptId())), CONFLICT);
+            require(lifecycle.startedInCurrentTransaction(consent.attemptId()), CONFLICT);
+            var started = lifecycle.lock(consent.attemptId());
+            require(started.rowVersion() == 1 && started.state().execution() == AttemptLifecycle.Execution.IN_PROGRESS
+                    && started.state().answers() == AttemptLifecycle.AnswerCollection.NOT_STARTED, CONFLICT);
             var start = results.start(consent.attemptId());
             require(start.scope().contextKind() == ContextKind.ASSIGNMENT, UNSUPPORTED);
             require(consent.policySnapshotId().equals(start.policySnapshotId())
@@ -98,7 +119,7 @@ public class ResultSelectionServiceImpl implements ResultSelectionService {
             existing = results.risk(consent.attemptId());
             if (existing.isPresent()) return replayConsent(consent, existing.get().consent());
             require(!results.hasGrade(consent.attemptId()), CONFLICT);
-            var prior = results.read(scopeId).selected();
+            var prior = results.read(scopeId).view().selected();
             require(prior != null && prior.resultId().equals(consent.predecessorId())
                     && prior.version() == consent.predecessorVersion(), CONFLICT);
             results.insertRisk(scopeId, consent, start.startedAt());
@@ -139,9 +160,10 @@ public class ResultSelectionServiceImpl implements ResultSelectionService {
             var key = results.scope(location.scopeId(), false);
             if (key.isEmpty() || !key.get().equals(location.scope())
                     || results.location(location.resultId()).filter(location::equals).isEmpty()) return Optional.empty();
-            var view = results.read(location.scopeId());
+            var projection = results.read(location.scopeId());
             committed("read", "read");
-            return Optional.of(view);
+            if (projection.bestScoreTie()) committed("read", "best_score_tie");
+            return Optional.of(projection.view());
         });
     }
 
@@ -150,10 +172,11 @@ public class ResultSelectionServiceImpl implements ResultSelectionService {
         return execute("rebuild", true, () -> {
             require(results.scope(location.scopeId(), true).filter(location.scope()::equals).isPresent()
                     && results.location(location.resultId()).filter(location::equals).isPresent(), NOT_READY);
-            results.rebuild(location.scopeId());
+            boolean repaired = results.rebuild(location.scopeId());
             var rebuilt = results.read(location.scopeId());
-            committed("rebuild", "rebuilt");
-            return rebuilt;
+            committed("rebuild", repaired ? "drift_repaired" : "rebuilt");
+            if (rebuilt.bestScoreTie()) committed("rebuild", "best_score_tie");
+            return rebuilt.view();
         });
     }
 
@@ -181,6 +204,13 @@ public class ResultSelectionServiceImpl implements ResultSelectionService {
 
     private static Failure safe(RuntimeException failure) {
         if (failure instanceof Failure bounded) return new Failure(bounded.reason());
+        if (failure instanceof ResultReleaseException release) return new Failure(switch (release.reason()) {
+            case CORRUPT -> CORRUPT;
+            case UNSUPPORTED -> UNSUPPORTED;
+            case NOT_READY -> NOT_READY;
+            case BUSY, RETRYABLE -> BUSY;
+            default -> UNAVAILABLE;
+        });
         if (failure instanceof DuplicateKeyException) return new Failure(CONFLICT);
         if (failure instanceof PessimisticLockingFailureException || DatabaseConflictException.from(failure).isPresent())
             return new Failure(BUSY);
@@ -188,9 +218,23 @@ public class ResultSelectionServiceImpl implements ResultSelectionService {
     }
 
     private void committed(String operation, String outcome) {
+        afterCommit(() -> count(operation, outcome));
+    }
+
+    private static void afterCommit(Runnable action) {
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override public void afterCommit() { count(operation, outcome); }
+            @Override public void afterCommit() { action.run(); }
         });
+    }
+
+    private void releaseLag(Instant releasedAt) {
+        try {
+            var lag = Duration.between(releasedAt, clock.instant());
+            metrics.timer("quizmaker.result.selection.release.lag", "version", "1")
+                    .record(lag.isNegative() ? Duration.ZERO : lag);
+        } catch (RuntimeException ignored) {
+            // Telemetry cannot invalidate the committed import.
+        }
     }
 
     private void count(String operation, String outcome) {

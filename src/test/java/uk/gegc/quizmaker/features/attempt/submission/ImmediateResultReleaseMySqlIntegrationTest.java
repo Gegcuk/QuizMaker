@@ -501,8 +501,15 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         assertThat(count("result_selection_entry")).isZero();
 
         releases.release(first.submission());
+        var lag = metrics.timer("quizmaker.result.selection.release.lag", "version", "1");
+        var measuredImports = lag.count();
+        var measuredSeconds = lag.totalTime(TimeUnit.SECONDS);
+        fixtureClock.now = fixtureClock.now.plusSeconds(3);
         var location = selection.projectReleased(firstResult.id());
-        fixtureClock.now = fixtureClock.now.plusSeconds(10);
+        assertThat(selection.projectReleased(firstResult.id())).isEqualTo(location);
+        assertThat(lag.count()).isEqualTo(measuredImports + 1);
+        assertThat(lag.totalTime(TimeUnit.SECONDS)).isEqualTo(measuredSeconds + 3);
+        fixtureClock.now = fixtureClock.now.plusSeconds(7);
         var retry = submitSelectionAttempt(startSelectionAttempt(firstResult.quizRevisionId(), false), 3);
         var retryResult = results.finalizeSubmission(retry.submission());
         releases.release(retry.submission());
@@ -515,9 +522,15 @@ class ImmediateResultReleaseMySqlIntegrationTest {
 
         var v3 = new ResultSelection.Version(UUID.randomUUID(), firstResult.id(), 3, ResultSelection.Disposition.RELEASED, 8200);
         var v2 = new ResultSelection.Version(UUID.randomUUID(), firstResult.id(), 2, ResultSelection.Disposition.RELEASED, 8100);
+        var applied = selectionCount("version", "applied");
+        var stale = selectionCount("version", "stale");
+        var replayed = selectionCount("version", "replayed");
         assertThat(selection.projectVersion(v3)).isEqualTo(v3);
         assertThat(selection.projectVersion(v2)).isEqualTo(v2);
         assertThat(selection.projectVersion(v3)).isEqualTo(v3);
+        assertThat(selectionCount("version", "applied")).isEqualTo(applied + 1);
+        assertThat(selectionCount("version", "stale")).isEqualTo(stale + 1);
+        assertThat(selectionCount("version", "replayed")).isEqualTo(replayed + 1);
         assertThatThrownBy(() -> selection.projectVersion(new ResultSelection.Version(v3.eventId(), firstResult.id(), 3,
                 ResultSelection.Disposition.RELEASED, 8300))).isInstanceOfSatisfying(ResultSelection.Failure.class,
                         failure -> assertThat(failure.reason()).isEqualTo(ResultSelection.Reason.CONFLICT));
@@ -528,7 +541,12 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         sql.update("UPDATE result_selection_entry SET current_version=1,basis_points=8000 WHERE result_id=UUID_TO_BIN(?)",
                 firstResult.id().toString());
         assertThat(reconstructedSelection().read(location).orElseThrow().selected().basisPoints()).isEqualTo(8000);
+        var repaired = selectionCount("rebuild", "drift_repaired");
+        var clean = selectionCount("rebuild", "rebuilt");
         assertThat(reconstructedSelection().rebuild(location).selected()).isEqualTo(selected);
+        assertThat(reconstructedSelection().rebuild(location).selected()).isEqualTo(selected);
+        assertThat(selectionCount("rebuild", "drift_repaired")).isEqualTo(repaired + 1);
+        assertThat(selectionCount("rebuild", "rebuilt")).isEqualTo(clean + 1);
         assertThat(count("result_selection_version")).isEqualTo(4);
         assertThat(results.finalizeSubmission(first.submission()).score().basisPoints()).isEqualTo(8000);
     }
@@ -571,8 +589,11 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         var equallyFastButLater = selectionAttemptWithDuration(slow.quizRevisionId(), 5);
         var previous = new ResultSelection.Version(UUID.randomUUID(), slow.id(), 2, ResultSelection.Disposition.INVALID, null);
         selection.projectVersion(previous);
-        assertThat(selection.read(scope).orElseThrow().best().resultId()).isEqualTo(earlier.id());
-        assertThat(selection.read(scope).orElseThrow().latest().resultId()).isEqualTo(equallyFastButLater.id());
+        var ties = selectionCount("read", "best_score_tie");
+        var tied = selection.read(scope).orElseThrow();
+        assertThat(tied.best().resultId()).isEqualTo(earlier.id());
+        assertThat(tied.latest().resultId()).isEqualTo(equallyFastButLater.id());
+        assertThat(selectionCount("read", "best_score_tie")).isEqualTo(ties + 1);
         assertThat(slower.id()).isNotEqualTo(earlier.id());
 
         fixtureClock.now = fixtureClock.now.plusSeconds(5);
@@ -789,15 +810,120 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         assertThat(selection.read(scope).orElseThrow().selectionKind()).isEqualTo(ResultSelection.SelectionKind.UNRESOLVED);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"committed_start", "committed_answer", "answer_in_start_transaction"})
+    void resultSelectionRefusesFreshRiskConsentAfterStartOrParticipation(String scenario) {
+        var released = selectionRiskFixture();
+        var transaction = AttemptTransactions.readCommitted(manager);
+        var predecessor = selection.read(released.scope()).orElseThrow().selected();
+        if (scenario.equals("answer_in_start_transaction")) {
+            assertThatThrownBy(() -> transaction.execute(status -> {
+                var consent = prepareSelectionRisk(released.saved(), predecessor);
+                answerFirstSelectionItem(consent.attemptId());
+                assertThat(count("attempt_accepted_response")).isEqualTo(6);
+                return selection.recordRiskConsent(consent);
+            })).isInstanceOfSatisfying(ResultSelection.Failure.class,
+                    failure -> assertThat(failure.reason()).isEqualTo(ResultSelection.Reason.CONFLICT));
+            assertThat(count("attempt_accepted_response")).isEqualTo(5);
+        } else {
+            var consent = transaction.execute(status -> prepareSelectionRisk(released.saved(), predecessor));
+            if (scenario.equals("committed_answer")) {
+                answerFirstSelectionItem(consent.attemptId());
+                assertThat(count("attempt_accepted_response")).isEqualTo(6);
+            }
+            assertThatThrownBy(() -> transaction.execute(status -> selection.recordRiskConsent(consent)))
+                    .isInstanceOfSatisfying(ResultSelection.Failure.class,
+                            failure -> assertThat(failure.reason()).isEqualTo(ResultSelection.Reason.CONFLICT));
+        }
+        assertThat(count("result_selection_risk")).isZero();
+        assertThat(selection.read(released.scope()).orElseThrow().selected()).isEqualTo(predecessor);
+    }
+
+    @Test void resultSelectionOrdersRiskCommitmentsMadeAtTheSameClockInstant() {
+        var released = selectionRiskFixture();
+        var startingAt = fixtureClock.now;
+        time.set(startingAt);
+        var sixty = releaseNextSelectionRisk(released, 3);
+        assertThat(selection.read(released.scope()).orElseThrow().selected().basisPoints()).isEqualTo(6000);
+        var forty = releaseNextSelectionRisk(released, 2);
+        assertThat(fixtureClock.now).isEqualTo(startingAt);
+        assertThat(sql.queryForObject("SELECT COUNT(DISTINCT started_at) FROM result_selection_risk", Integer.class)).isEqualTo(1);
+        assertThat(sql.queryForList("""
+                SELECT BIN_TO_UUID(attempt_id) FROM result_selection_risk ORDER BY consent_sequence
+                """, String.class)).containsExactly(sixty.attemptId().toString(), forty.attemptId().toString());
+        var winner = new ResultSelection.Reference(forty.id(), 1, 4000);
+        assertThat(selection.read(released.scope()).orElseThrow().selected()).isEqualTo(winner);
+        assertThat(reconstructedSelection().rebuild(released.scope()).selected()).isEqualTo(winner);
+    }
+
+    @Test void resultSelectionRequiresTheActualScheduledPublication() {
+        var scheduled = scheduled(2);
+        assertThatThrownBy(() -> selection.projectReleased(scheduled.result().id()))
+                .isInstanceOfSatisfying(ResultSelection.Failure.class,
+                        failure -> assertThat(failure.reason()).isEqualTo(ResultSelection.Reason.NOT_READY));
+        assertThat(count("result_selection_scope")).isZero();
+        time.set(due);
+        assertThat(worker().execute(scheduled.attempt().submission()).outcome())
+                .isEqualTo(ScheduledResultReleaseService.Outcome.RELEASED);
+        var location = selection.projectReleased(scheduled.result().id());
+        assertThat(selection.read(location).orElseThrow().selected())
+                .isEqualTo(new ResultSelection.Reference(scheduled.result().id(), 1, 10000));
+    }
+
+    private record SelectionRiskFixture(ManualFixture saved, ResultSelection.Location scope, String operator) { }
+
+    private SelectionRiskFixture selectionRiskFixture() {
+        var revision = publish(0, IntStream.range(0, 5).mapToObj(i -> draft(QuestionType.TRUE_FALSE)).toList());
+        binding.bind(quizId, revision);
+        var initial = submitSelectionAttempt(startSelectionAttempt(revision, true), 4);
+        var saved = bindManualFixture(initial, manualRule(), true);
+        var operator = "acceptance-" + UUID.randomUUID().toString().substring(0, 12);
+        grantManual(user(operator, true), saved.assignment(), saved.organization());
+        authenticate(operator);
+        manualCommand(saved).release(saved.command());
+        var scope = selection.projectReleased(saved.result().id());
+        fixtureClock.now = time.get().plusSeconds(1);
+        authenticate(username);
+        return new SelectionRiskFixture(saved, scope, operator);
+    }
+
+    private AutomaticResult releaseNextSelectionRisk(SelectionRiskFixture released, int correct) {
+        authenticate(username);
+        var predecessor = selection.read(released.scope()).orElseThrow().selected();
+        var consent = rc(() -> selection.recordRiskConsent(prepareSelectionRisk(released.saved(), predecessor)));
+        var attempt = submitSelectionAttempt(consent.attemptId(), correct);
+        var grade = results.finalizeSubmission(attempt.submission());
+        authenticate(released.operator());
+        manualCommand(released.saved()).release(
+                new ManualResultReleaseService.Command(attempt.submission(), grade.id(), UUID.randomUUID()));
+        assertThat(selection.projectReleased(grade.id()).scopeId()).isEqualTo(released.scope().scopeId());
+        return grade;
+    }
+
+    private void answerFirstSelectionItem(UUID attemptId) {
+        var item = delivery.read(attemptId).form().items().get(0);
+        responses.accept(new ResponseAcceptanceService.Command(attemptId, item.id(), 1,
+                CommandReceipt.Key.from(UUID.randomUUID().toString()), item.type(), input(item, true)));
+    }
+
     private ResultSelection.RiskConsent bindSelectionRisk(ManualFixture saved, long predecessorVersion) {
+        return selection.recordRiskConsent(prepareSelectionRisk(saved,
+                new ResultSelection.Reference(saved.result().id(), predecessorVersion, saved.result().score().basisPoints())));
+    }
+
+    private ResultSelection.RiskConsent prepareSelectionRisk(ManualFixture saved, ResultSelection.Reference predecessor) {
         var risk = startSelectionAttempt(saved.result().quizRevisionId(), true);
         bindManualAttempt(risk.attemptId(), saved.assignment(), saved.version());
         var snapshot = sql.queryForObject("""
                 SELECT BIN_TO_UUID(policy_snapshot_id) FROM attempt_timing WHERE attempt_id=UUID_TO_BIN(?)
                 """, String.class, risk.attemptId().toString());
-        return selection.recordRiskConsent(new ResultSelection.RiskConsent(UUID.randomUUID(), risk.attemptId(),
+        return new ResultSelection.RiskConsent(UUID.randomUUID(), risk.attemptId(),
                 UUID.fromString(snapshot), fixtureClock.now, fixtureClock.now.plusSeconds(600),
-                saved.result().id(), predecessorVersion));
+                predecessor.resultId(), predecessor.version());
+    }
+
+    private double selectionCount(String operation, String outcome) {
+        return metrics.counter("quizmaker.result.selection", "version", "1", "operation", operation, "outcome", outcome).count();
     }
 
     @Test void resultSelectionDoesNotLogPrivateBoundValuesDuringWriteOrReplay() {
@@ -839,8 +965,10 @@ class ImmediateResultReleaseMySqlIntegrationTest {
     }
 
     private ResultSelectionService reconstructedSelection() {
+        var independent = new DataSourceTransactionManager(source);
         return new ResultSelectionServiceImpl(new JdbcResultSelectionRepository(named()),
-                new DataSourceTransactionManager(source), metrics);
+                transactional(ResultReleaseRepository.class, new JdbcResultReleaseRepository(named()), independent),
+                lifecycle, fixtureClock, independent, metrics);
     }
 
     private AutomaticResult selectionAttemptWithDuration(UUID revision, long seconds) {
@@ -5584,6 +5712,12 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         reject(attempt.submission(), ResultReleaseException.Reason.UNSUPPORTED);
         assertThat(rc(() -> context.getBean(ResultReleaseRepository.class).find(practice.release().resultId())))
                 .contains(practice.release());
+        assertThatThrownBy(() -> selection.projectReleased(practice.release().resultId()))
+                .isInstanceOfSatisfying(ResultSelection.Failure.class,
+                        failure -> assertThat(failure.reason()).isEqualTo(ResultSelection.Reason.NOT_READY));
+        assertThat(count("result_selection_scope")).isZero();
+        assertThat(count("result_selection_entry")).isZero();
+        assertThat(count("result_selection_version")).isZero();
         assertThat(count("attempt_manual_release_receipt")).isZero();
         assertThat(count("execution_audit_fact")).isZero();
     }

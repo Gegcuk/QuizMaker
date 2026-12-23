@@ -185,7 +185,7 @@ public class JdbcResultReleaseRepository implements ResultReleaseRepository {
     }
     @Override public Optional<ReleaseConfiguration> scheduledRule(UUID resultId) {
         try {
-            return jdbc.query("""
+            return jdbc.getJdbcTemplate().query("""
                     SELECT c.canonical_configuration,c.configuration_hash,j.configuration_hash captured_hash,j.due_at,
                         j.schema_version=1 AND c.revision_id=r.quiz_revision_id AND c.quiz_id=q.quiz_id
                         AND ((j.work_state='RELEASED' AND published.id=j.event_id AND published.released_at>=j.due_at)
@@ -194,8 +194,8 @@ public class JdbcResultReleaseRepository implements ResultReleaseRepository {
                     LEFT JOIN result_release_configurations c ON c.id=j.configuration_id
                     JOIN attempt_automatic_result r ON r.id=j.result_id
                     LEFT JOIN attempt_result_release published ON published.result_id=r.id
-                    JOIN quiz_revisions q ON q.id=r.quiz_revision_id WHERE j.result_id=UUID_TO_BIN(:id)
-                    """,Map.of("id",resultId.toString()),(r,n)->{
+                    JOIN quiz_revisions q ON q.id=r.quiz_revision_id WHERE j.result_id=UUID_TO_BIN(?)
+                    """, ps -> ps.setString(1, resultId.toString()), (r, n) -> {
                 require(r.getBoolean("consistent") && Objects.equals(r.getString("configuration_hash"),r.getString("captured_hash")),CORRUPT);
                 var rule=configurationFormat.decode(r.getString("canonical_configuration"),r.getString("captured_hash"));
                 require(rule.family()==ResultDisclosure.Family.FORMAL_ASSESSMENT

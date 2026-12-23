@@ -97,19 +97,11 @@ public class ParticipantResultServiceImpl implements ParticipantResultService {
         if (found.isEmpty()) return Optional.empty();
         var result = found.get();
         require(binding.equals(Binding.of(result)) && result.items().size() == itemCount, CORRUPT);
-        var scheduled = releases.scheduledRule(result.id());
-        var released = releases.find(result.id());
-        if (released.isEmpty()) return Optional.empty();
-        var release = released.get();
-        require(!release.releasedAt().isBefore(result.createdAt()), CORRUPT);
-        if (scheduled.isPresent()) require(!release.releasedAt().isBefore(scheduled.get().schedule().instant()), CORRUPT);
-        var formal = scheduled;
-        if (release.manual()) {
-            require(scheduled.isEmpty(), CORRUPT);
-            formal = Optional.of(releases.manualRule(result.id()).orElseThrow(() -> new ResultReleaseException(CORRUPT)));
-        }
-        // An older practice release row cannot authorize disclosure for an assignment.
-        if (formal.isEmpty() && releases.assignmentBound(result.attemptId())) return Optional.empty();
+        var captured = CapturedResultRelease.find(releases, result.id(), result.createdAt(),
+                () -> releases.assignmentBound(result.attemptId()));
+        if (captured.isEmpty()) return Optional.empty();
+        var release = captured.get().release();
+        var formal = captured.get().formalRule();
         var decisions = disclosure.evaluate(new Context(1,
                 new Audience(Access.VERIFIED, granted.attemptId(), subject.userId(), subject.userId()),
                 formal.map(rule -> new Policy(1,binding,rule.family(),rule.categories()))

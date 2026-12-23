@@ -778,6 +778,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         require(transition instanceof AttemptLifecycle.Advance, UNSUPPORTED_CAPABILITY);
         var started = lifecycle.save(initial.attemptId(), 0, ((AttemptLifecycle.Advance) transition).state());
         timing.capture(snapshot, started);
+        UncommittedAttemptStarts.record(started.attemptId());
         return started;
     }
 

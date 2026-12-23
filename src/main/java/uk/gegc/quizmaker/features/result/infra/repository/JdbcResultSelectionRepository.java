@@ -8,6 +8,7 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.jdbc.core.PreparedStatementSetter;
@@ -90,12 +91,11 @@ public class JdbcResultSelectionRepository implements ResultSelectionRepository 
         return new Start(scope, evidence.policy(), evidence.startedAt(), evidence.deadline());
     }
 
-    @Override public FirstRelease released(UUID resultId) {
+    @Override public GradedSource grade(UUID resultId) {
         return one("""
-                SELECT BIN_TO_UUID(a.attempt_id) attempt_id,BIN_TO_UUID(r.id) event_id,a.basis_points,
+                SELECT BIN_TO_UUID(a.attempt_id) attempt_id,a.basis_points,a.created_at,
                     s.submitted_at,TIMESTAMPDIFF(MICROSECOND,l.started_at,s.submitted_at) duration_micros
                 FROM attempt_automatic_result a
-                JOIN attempt_result_release r ON r.result_id=a.id AND r.schema_version=1
                 JOIN attempt_submission s ON s.id=a.submission_id AND s.attempt_id=a.attempt_id
                     AND s.schema_version=1 AND s.form_id=a.form_id AND s.quiz_revision_id=a.quiz_revision_id
                     AND s.policy_snapshot_id=a.policy_snapshot_id
@@ -105,14 +105,12 @@ public class JdbcResultSelectionRepository implements ResultSelectionRepository 
                 JOIN attempt_trace_stream t2 ON t2.attempt_id=a.attempt_id AND t2.schema_version=1
                     AND t2.form_id=a.form_id AND t2.policy_snapshot_id=a.policy_snapshot_id
                 JOIN attempt_policy_snapshot p ON p.id=a.policy_snapshot_id AND p.policy_hash=a.policy_hash
-                JOIN attempt_trace_event t ON t.event_id=r.id AND t.schema_version=1
-                LEFT JOIN attempt_manual_release_receipt m ON m.release_id=r.id
                 JOIN attempt_result_created c ON c.result_id=a.id AND c.schema_version=1 AND c.created_at=a.created_at
                 WHERE a.id=UUID_TO_BIN(:result) AND a.schema_version=1 AND a.scoring_contract='binary-result/v1'
-                    AND a.created_at>=s.submitted_at AND r.released_at>=a.created_at AND
-                """ + JdbcResultReleaseRepository.RELEASE_TRACE_MATCHES, id("result", resultId), (row, n) -> new FirstRelease(uuid(row, "attempt_id"),
-                uuid(row, "event_id"), row.getInt("basis_points"), instant(row, "submitted_at"),
-                row.getLong("duration_micros"))).orElseThrow(() -> new Failure(NOT_READY));
+                    AND a.created_at>=s.submitted_at
+                """, id("result", resultId), (row, n) -> new GradedSource(uuid(row, "attempt_id"),
+                row.getInt("basis_points"), instant(row, "submitted_at"), row.getLong("duration_micros"),
+                instant(row, "created_at"))).orElseThrow(() -> new Failure(NOT_READY));
     }
 
     @Override public boolean hasGrade(UUID attemptId) {
@@ -168,7 +166,7 @@ public class JdbcResultSelectionRepository implements ResultSelectionRepository 
                 id("event", eventId), JdbcResultSelectionRepository::storedVersion);
     }
 
-    @Override public void insertFirst(UUID scopeId, Version version, FirstRelease source) {
+    @Override public void insertFirst(UUID scopeId, Version version, GradedSource source) {
         update("""
                 INSERT INTO result_selection_entry(result_id,scope_id,attempt_id,completed_at,duration_micros,
                     current_version,disposition,basis_points)
@@ -179,12 +177,12 @@ public class JdbcResultSelectionRepository implements ResultSelectionRepository 
         writeVersion(version);
     }
 
-    @Override public void insertVersion(Version version) {
+    @Override public boolean insertVersion(Version version) {
         writeVersion(version);
-        update("""
+        return update("""
                 UPDATE result_selection_entry SET current_version=:version,disposition=:disposition,basis_points=:score
                 WHERE result_id=UUID_TO_BIN(:result) AND current_version<:version
-                """, parameters(version));
+                """, parameters(version)) == 1;
     }
 
     private void writeVersion(Version version) {
@@ -208,16 +206,21 @@ public class JdbcResultSelectionRepository implements ResultSelectionRepository 
     }
 
     @Override public void insertRisk(UUID scopeId, RiskConsent consent, Instant startedAt) {
+        // The caller holds the scope lock across predecessor validation and sequence allocation.
+        var sequence = one("""
+                SELECT COALESCE(MAX(consent_sequence),0)+1 FROM result_selection_risk
+                WHERE scope_id=UUID_TO_BIN(:scope)
+                """, id("scope", scopeId), (row, n) -> row.getLong(1)).orElseThrow(() -> new Failure(CORRUPT));
         update("""
                 INSERT INTO result_selection_risk(attempt_id,scope_id,consent_id,policy_snapshot_id,
-                    started_at,accepted_at,deadline,predecessor_id,predecessor_version)
+                    started_at,accepted_at,deadline,predecessor_id,predecessor_version,consent_sequence)
                 VALUES(UUID_TO_BIN(:attempt),UUID_TO_BIN(:scope),UUID_TO_BIN(:consent),UUID_TO_BIN(:policy),
-                    :started,:accepted,:deadline,UUID_TO_BIN(:predecessor),:predecessorVersion)
+                    :started,:accepted,:deadline,UUID_TO_BIN(:predecessor),:predecessorVersion,:sequence)
                 """, id("attempt", consent.attemptId()).addValue("scope", scopeId.toString())
                 .addValue("consent", consent.id().toString()).addValue("policy", consent.policySnapshotId().toString())
                 .addValue("started", utc(startedAt)).addValue("accepted", utc(consent.acceptedAt()))
                 .addValue("deadline", utc(consent.deadline())).addValue("predecessor", consent.predecessorId().toString())
-                .addValue("predecessorVersion", consent.predecessorVersion()));
+                .addValue("predecessorVersion", consent.predecessorVersion()).addValue("sequence", sequence));
     }
 
     @Override public void settleRisk(UUID attemptId) {
@@ -236,26 +239,33 @@ public class JdbcResultSelectionRepository implements ResultSelectionRepository 
         require(changed == 1, CONFLICT);
     }
 
-    @Override public View read(UUID scopeId) {
+    @Override public Projection read(UUID scopeId) {
         var parameters = id("scope", scopeId);
         var candidates = "SELECT " + REFERENCE + """
                  FROM result_selection_entry WHERE scope_id=UUID_TO_BIN(:scope) AND disposition='RELEASED'
                 """;
         var latest = one(candidates + " ORDER BY completed_at DESC,result_selection_entry.result_id LIMIT 1",
                 parameters, JdbcResultSelectionRepository::reference).orElse(null);
-        var best = one(candidates + " ORDER BY basis_points DESC,duration_micros,completed_at,result_selection_entry.result_id LIMIT 1",
-                parameters, JdbcResultSelectionRepository::reference).orElse(null);
+        var leaders = query(candidates + " ORDER BY basis_points DESC,duration_micros,completed_at,result_selection_entry.result_id LIMIT 2",
+                parameters, JdbcResultSelectionRepository::reference);
+        var best = leaders.isEmpty() ? null : leaders.get(0);
+        boolean bestScoreTie = leaders.size() == 2 && best.basisPoints() == leaders.get(1).basisPoints();
         var risk = one("""
                 SELECT BIN_TO_UUID(e.result_id) result_id,e.current_version,e.basis_points,e.disposition,
                     BIN_TO_UUID(r.predecessor_id) predecessor_id,r.cancellation_id IS NOT NULL cancelled
                 FROM result_selection_risk r
                 LEFT JOIN result_selection_entry e ON e.attempt_id=r.attempt_id AND e.scope_id=r.scope_id
                 WHERE r.scope_id=UUID_TO_BIN(:scope) AND r.settled=TRUE
-                ORDER BY r.started_at DESC,r.attempt_id LIMIT 1
+                ORDER BY r.consent_sequence DESC LIMIT 1
                 """, parameters, (row, n) -> new RiskOutcome(reference(row), row.getString("disposition"),
                 uuid(row, "predecessor_id"), row.getBoolean("cancelled")));
-        if (risk.isEmpty()) return new View(latest, best, best, best == null ? SelectionKind.NONE : SelectionKind.BEST_VALID);
-        var outcome = risk.get();
+        var view = risk.map(outcome -> selectedRisk(latest, best, outcome, candidates, parameters))
+                .orElseGet(() -> new View(latest, best, best, best == null ? SelectionKind.NONE : SelectionKind.BEST_VALID));
+        return new Projection(view, bestScoreTie);
+    }
+
+    private View selectedRisk(Reference latest, Reference best, RiskOutcome outcome, String candidates,
+                              MapSqlParameterSource parameters) {
         if (!outcome.cancelled() && "RELEASED".equals(outcome.disposition()))
             return new View(latest, best, outcome.result(), SelectionKind.RISK_RESULT);
         if (outcome.cancelled() || "TECHNICALLY_INVALID".equals(outcome.disposition())) {
@@ -268,20 +278,23 @@ public class JdbcResultSelectionRepository implements ResultSelectionRepository 
 
     private record RiskOutcome(Reference result, String disposition, UUID predecessor, boolean cancelled) { }
 
-    @Override public void rebuild(UUID scopeId) {
-        update("""
+    @Override public boolean rebuild(UUID scopeId) {
+        int entries = update("""
                 UPDATE result_selection_entry e
                 JOIN result_selection_version v ON v.result_id=e.result_id
                     AND v.version=(SELECT MAX(h.version) FROM result_selection_version h WHERE h.result_id=e.result_id)
                 SET e.current_version=v.version,e.disposition=v.disposition,e.basis_points=v.basis_points
-                WHERE e.scope_id=UUID_TO_BIN(:scope)
+                WHERE e.scope_id=UUID_TO_BIN(:scope) AND (e.current_version<>v.version
+                    OR e.disposition<>v.disposition OR NOT (e.basis_points <=> v.basis_points))
                 """, id("scope", scopeId));
-        update("""
+        int risks = update("""
                 UPDATE result_selection_risk r
                 LEFT JOIN result_selection_entry e ON e.attempt_id=r.attempt_id AND e.scope_id=r.scope_id
                 SET r.settled=(r.cancellation_id IS NOT NULL OR e.result_id IS NOT NULL)
                 WHERE r.scope_id=UUID_TO_BIN(:scope)
+                    AND r.settled<>(r.cancellation_id IS NOT NULL OR e.result_id IS NOT NULL)
                 """, id("scope", scopeId));
+        return entries > 0 || risks > 0;
     }
 
     private static MapSqlParameterSource parameters(Version version) {
@@ -309,11 +322,15 @@ public class JdbcResultSelectionRepository implements ResultSelectionRepository 
     }
 
     private <T> Optional<T> one(String query, MapSqlParameterSource args, RowMapper<T> mapper) {
-        var parsed = NamedParameterUtils.parseSqlStatement(query);
-        var sql = NamedParameterUtils.substituteNamedParameters(parsed, args);
-        var rows = jdbc.getJdbcTemplate().query(sql, bind(parsed, args), mapper);
+        var rows = query(query, args, mapper);
         require(rows.size() <= 1, CORRUPT);
         return rows.stream().findFirst();
+    }
+
+    private <T> List<T> query(String query, MapSqlParameterSource args, RowMapper<T> mapper) {
+        var parsed = NamedParameterUtils.parseSqlStatement(query);
+        var sql = NamedParameterUtils.substituteNamedParameters(parsed, args);
+        return jdbc.getJdbcTemplate().query(sql, bind(parsed, args), mapper);
     }
 
     private int update(String query, MapSqlParameterSource args) {

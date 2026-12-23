@@ -5019,7 +5019,7 @@ full `./mvnw verify` gate for existing API/training/OpenAPI compatibility after 
 ### Internal result selection (#550)
 
 ```sh
-./mvnw -o test '-Dtest=ImmediateResultReleaseMySqlIntegrationTest#resultSelection*'
+./mvnw -o test '-Dtest=ImmediateResultReleaseMySqlIntegrationTest#resultSelection*+manualReleaseAssignmentReadWithholdsAnExistingPracticePublication+scheduledSavedInstantAndRuleControlRealReleaseAndDisclosureAcrossRestartAndTimezoneChange'
 python3 tools/testing/context_benchmark.py verify --workers 4 \
   --output /private/tmp/quizmaker-550-verify-RUN
 ```
@@ -5043,8 +5043,13 @@ enabled, and checks that actual result IDs, subject IDs and scores are absent.
 
 Risk tests supply the future start owner's policy/consent facts through the typed
 internal boundary. The tests exercise a timed start, committed manual release and
-the actual selection writes, including rejection of stale consent, cancellation
-without a grade and restoration of the predecessor's corrected version. They do not claim that a participant can enable risk mode through D38,
+the actual selection writes, including late consent after a committed start, consent after
+a real answer in the start transaction, exact replay after commit, same-clock 80% → 60% →
+40% commitments, cancellation without a grade and restoration of the predecessor's
+corrected version. A practice publication later associated with an assignment leaves no
+selection writes. The scheduled positive control imports only after the actual worker
+commits. Telemetry assertions distinguish applied, stale and replayed versions, score ties,
+drift repair versus a clean rebuild, and first-import lag. They do not claim that a participant can enable risk mode through D38,
 that manual grading corrections are connected, or that certificate issuance and
 notifications consume the selection. There is no changed HTTP contract to verify
 through Postman for this slice.

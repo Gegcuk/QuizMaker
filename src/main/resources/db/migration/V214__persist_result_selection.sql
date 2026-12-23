@@ -53,14 +53,16 @@ CREATE TABLE result_selection_risk (
     deadline DATETIME(6) NOT NULL,
     predecessor_id BINARY(16) NOT NULL,
     predecessor_version BIGINT NOT NULL,
+    consent_sequence BIGINT NOT NULL,
     cancellation_id BINARY(16) NULL UNIQUE,
     settled BOOLEAN NOT NULL DEFAULT FALSE,
-    KEY ix_result_selection_risk_scope (scope_id, settled, started_at DESC, attempt_id),
+    UNIQUE KEY uq_result_selection_risk_sequence (scope_id, consent_sequence),
+    KEY ix_result_selection_risk_scope (scope_id, settled, consent_sequence DESC),
     CONSTRAINT fk_result_selection_risk_scope FOREIGN KEY (scope_id) REFERENCES result_selection_scope(id),
     CONSTRAINT fk_result_selection_risk_start FOREIGN KEY (attempt_id) REFERENCES attempt_lifecycle_state(attempt_id),
     CONSTRAINT fk_result_selection_risk_policy FOREIGN KEY (policy_snapshot_id) REFERENCES attempt_policy_snapshot(id),
     CONSTRAINT fk_result_selection_risk_predecessor FOREIGN KEY (predecessor_id, predecessor_version)
         REFERENCES result_selection_version(result_id, version),
-    CONSTRAINT ck_result_selection_risk_time CHECK (accepted_at <= started_at AND started_at < deadline
+    CONSTRAINT ck_result_selection_risk_time CHECK (accepted_at <= started_at AND started_at < deadline AND consent_sequence > 0
         AND (cancellation_id IS NULL OR settled))
 ) ENGINE=InnoDB;

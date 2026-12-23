@@ -6019,8 +6019,11 @@ Tie behaviour must be explicit.
 
 The internal `ResultSelectionService` imports a result by its durable automatic-result
 ID after release. It reads the committed submission, release and trace evidence from
-#529/#603/#556, including releases made by the scheduled or manual worker. A score that
-has been calculated but withheld is unavailable for this projection. A trusted consumer
+#529/#603/#556, including releases made by the scheduled or manual worker. Participant
+disclosure and selection share the captured-release check. Assignment imports require the
+matching manual receipt and rule or completed scheduled work and rule. A practice release
+cannot supply assignment release authority. A score that has been calculated but withheld
+is unavailable for this projection. A trusted consumer
 can safely repeat the import after a lost response. The first release ID is the immutable
 version-one receipt. Release workers keep their existing transactions and scheduling.
 There is no global background scan or legacy backfill.
@@ -6047,10 +6050,16 @@ The same event returns the original receipt; conflicting event or version reuse 
 A late older version is retained for history and cannot change the current version.
 These internal inputs are the future producer contract, including for #639 where applicable.
 
-A risk consent record must join the start owner's READ_COMMITTED transaction and match
-the captured timed assignment, policy snapshot, original deadline and the exact current
-selected result/version disclosed before start. The start owner supplies verified
-authorization and consent. Recording consent alone leaves the current selection in place.
+A new risk consent must join the actual READ_COMMITTED transaction that created the
+canonical start. Transaction-local proof must still be present and the locked attempt
+must be at its initial unanswered version. The proof is suspended with its transaction and
+cleared on completion. The consent matches the captured timed assignment, policy snapshot,
+original deadline and exact current selected result/version disclosed before start. The
+start owner supplies verified authorization and consent. Exact replays return the saved
+consent after the start transaction commits. Each new consent takes the next durable
+sequence number under the comparison-scope lock. The latest settled commitment is selected
+by that sequence, including when start timestamps coincide. Recording consent alone leaves
+the current selection in place.
 A valid released 60% after consent becomes selected. Confirmed technical invalidation or
 confirmed cancellation without a result restores the named predecessor's current eligible
 version. If the former 80% is now 82%, restore 82%; if it is ineligible, report an unresolved
@@ -6061,8 +6070,11 @@ Version imports, consent, cancellation and rebuild serialize on the comparison s
 A different learner on the same publication uses a different lock. Writes own or join
 supported READ_COMMITTED transactions; a participating acknowledgement is provisional
 until the caller commits. The entry stores indexed current-version fields, and rebuild
-repairs those fields from retained immutable versions for one scope. The scope and
-version ledger are Results-owned retained evidence. Roll back application code without
+repairs those fields from retained immutable versions for one scope. Committed telemetry
+distinguishes applied, stale, and replayed versions, rebuilds that repair drift, and best-score
+ties. The release-lag timer measures first import from the saved release instant through
+commit. Metric labels carry the operation, contract version and bounded outcome.
+The scope and version ledger are Results-owned retained evidence. Roll back application code without
 dropping these tables; recovery after writes uses replay/rebuild or a forward migration.
 
 #631 and #606 own authorized history and reporting. #836 owns actual risk start and
