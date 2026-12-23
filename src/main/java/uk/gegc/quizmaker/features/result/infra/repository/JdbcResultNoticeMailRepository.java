@@ -24,6 +24,7 @@ import static uk.gegc.quizmaker.features.result.infra.repository.JdbcResultNotic
 
 @Repository
 public class JdbcResultNoticeMailRepository implements ResultNoticeMailRepository {
+    static final String CONSISTENT_COMPLETION = "(m.last_attempt_at IS NULL OR m.last_attempt_at<=m.ended_at)";
     private static final int MYSQL_LOCK_NOWAIT = 3572;
     private static final String SELECT = """
             SELECT BIN_TO_UUID(m.id) mail_id,BIN_TO_UUID(m.event_id) event,BIN_TO_UUID(m.recipient_id) recipient,
@@ -309,19 +310,19 @@ public class JdbcResultNoticeMailRepository implements ResultNoticeMailRepositor
                     SELECT claim_id FROM (
                         SELECT a.claim_id FROM result_notice_mail m
                         JOIN result_notice_mail_attempt a ON a.mail_id=m.id
-                        WHERE m.ended_at<=:cutoff
+                        WHERE m.ended_at<=:cutoff AND %s
                         ORDER BY m.ended_at,m.id,a.claim_id LIMIT :limit
                     ) expired
                 )
-                """, Map.of("cutoff", time(cutoff), "limit", limit));
+                """.formatted(CONSISTENT_COMPLETION), Map.of("cutoff", time(cutoff), "limit", limit));
     }
 
     @Override public int clearDiagnosticsBefore(Instant cutoff, int limit) {
         return jdbc.update("""
-                UPDATE result_notice_mail SET last_attempt_at=NULL,retry_until=NULL
-                WHERE ended_at<=:cutoff AND (last_attempt_at IS NOT NULL OR retry_until IS NOT NULL)
-                ORDER BY ended_at,id LIMIT :limit
-                """, Map.of("cutoff", time(cutoff), "limit", limit));
+                UPDATE result_notice_mail m SET last_attempt_at=NULL,retry_until=NULL
+                WHERE m.ended_at<=:cutoff AND %s AND (m.last_attempt_at IS NOT NULL OR m.retry_until IS NOT NULL)
+                ORDER BY m.ended_at,m.id LIMIT :limit
+                """.formatted(CONSISTENT_COMPLETION), Map.of("cutoff", time(cutoff), "limit", limit));
     }
 
     private static String column(Channel channel) {

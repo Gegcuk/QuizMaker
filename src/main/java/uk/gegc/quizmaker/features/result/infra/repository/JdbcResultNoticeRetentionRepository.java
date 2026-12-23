@@ -15,14 +15,15 @@ import uk.gegc.quizmaker.features.result.application.ResultNoticeRestoreControl.
 import uk.gegc.quizmaker.features.result.application.ResultNoticeRetention.*;
 import uk.gegc.quizmaker.features.result.domain.repository.ResultNoticeRetentionRepository;
 
+import static uk.gegc.quizmaker.features.result.infra.repository.JdbcResultNoticeMailRepository.CONSISTENT_COMPLETION;
 import static uk.gegc.quizmaker.features.result.infra.repository.JdbcResultNoticeRepository.*;
 
 @Repository
 public class JdbcResultNoticeRetentionRepository implements ResultNoticeRetentionRepository {
     private static final String TERMINAL = """
-            m.ended_at IS NOT NULL AND m.claim_id IS NULL
+            m.ended_at IS NOT NULL AND m.claim_id IS NULL AND %s
             AND m.state IN ('ACCEPTED','PERMANENT_FAILURE','INVALID_CONTENT','EXHAUSTED','CANCELLED','MANUAL_FAILED')
-            """;
+            """.formatted(CONSISTENT_COMPLETION);
     private static final String RESOLVED_CLAIM = """
             a.outcome IN ('ACCEPTED','TEMPORARY_FAILURE','PERMANENT_FAILURE','INVALID_CONTENT',
                           'CANCELLED','EXHAUSTED','MANUAL_FAILED')
@@ -261,12 +262,14 @@ public class JdbcResultNoticeRetentionRepository implements ResultNoticeRetentio
                     DELETE a FROM result_notice_mail_attempt a JOIN result_notice_mail m ON m.id=a.mail_id
                     WHERE a.claim_id=UUID_TO_BIN(:id) AND m.id=UUID_TO_BIN(:reference)
                         AND m.recipient_id=UUID_TO_BIN(:recipient) AND m.source_version=:version AND m.ended_at=:at
-                    """, parameters);
+                        AND %s
+                    """.formatted(CONSISTENT_COMPLETION), parameters);
             case MAIL_DETAIL -> jdbc.update("""
-                    UPDATE result_notice_mail SET last_attempt_at=NULL,retry_until=NULL
-                    WHERE id=UUID_TO_BIN(:id) AND event_id=UUID_TO_BIN(:reference)
-                        AND recipient_id=UUID_TO_BIN(:recipient) AND source_version=:version AND ended_at=:at
-                    """, parameters);
+                    UPDATE result_notice_mail m SET last_attempt_at=NULL,retry_until=NULL
+                    WHERE m.id=UUID_TO_BIN(:id) AND m.event_id=UUID_TO_BIN(:reference)
+                        AND m.recipient_id=UUID_TO_BIN(:recipient) AND m.source_version=:version AND m.ended_at=:at
+                        AND %s
+                    """.formatted(CONSISTENT_COMPLETION), parameters);
             case NOTICE, RECIPIENT -> {
                 jdbc.update("""
                         INSERT INTO result_notice_suppression (target_kind,target_id,recipient_id,erased_at)

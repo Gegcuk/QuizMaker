@@ -40,7 +40,8 @@ public interface ResultNoticeRestoreControl {
      * version, and its transition must follow the committed erasure. Its timestamps must
      * reflect that erasure and any later diagnostic writes. Verify the lineage and manual
      * receipt against committed history rather than deriving them from the restored rows.
-     * Return empty when this relationship cannot be proven. Use preloaded evidence without I/O.
+     * Supply this evidence whenever the relationship is proven, including when the restored
+     * row still has its old completion time. Use preloaded evidence without I/O.
      */
     default Optional<DiagnosticSuccessor> diagnosticSuccessor(Window window, Change change) {
         return Optional.empty();

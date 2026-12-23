@@ -4906,6 +4906,24 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         assertThat(recovery.replay(restored.scope, window.restoreId(), 1)).isFalse();
         assertThat(restored.store.checkpoint(window.restoreId())).isEmpty();
         assertThat(restored.store.change(command.id())).isEmpty();
+
+        // The historical time is also a mismatch when the independent history proves a successor.
+        rc(() -> {
+            restarted.store.update(successor);
+            sql.update("UPDATE result_notice_mail SET ended_at=? WHERE id=UUID_TO_BIN(?)",
+                    java.time.LocalDateTime.ofInstant(target.at(), ZoneOffset.UTC), event.toString());
+            return null;
+        });
+        restored.reconciledWindows = Set.of();
+        assertThat(recovery.replay(restored.scope, window.restoreId(), 1)).isFalse();
+        restored.reconciledWindows = Set.of(window);
+        assertThat(recovery.replay(restored.scope, window.restoreId(), 1)).isFalse();
+        assertThat(restored.service(restarted.clock).replay(restored.scope, window.restoreId(), 1)).isFalse();
+        assertThat(restored.store.checkpoint(window.restoreId())).isEmpty();
+        assertThat(restored.store.change(command.id())).isEmpty();
+        assertThatThrownBy(() -> restarted.consumer.read(release.id()))
+                .isInstanceOfSatisfying(ResultEventException.class,
+                        ex -> assertThat(ex.reason()).isEqualTo(ResultEventException.Reason.UNAVAILABLE));
         rc(() -> { restarted.store.update(successor); return null; });
 
         if (kind == ResultNoticeRetention.Kind.CLAIM_DETAIL && acceptedManually) {
@@ -4931,10 +4949,58 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         assertThat(restarted.store.find(event)).contains(successor);
         assertThat(sql.queryForList(claimIds, String.class, event.toString())).containsExactlyElementsOf(survivingClaims);
         assertThat(restarted.store.manualActor(event)).isEqualTo(acceptedManually ? Optional.of(ownerId) : Optional.empty());
+        assertThat(recovery.preview(restored.scope, null, 1).eligible()).isEmpty();
         assertThat(restarted.consumer.read(release.id())).isPresent();
         assertThat(restarted.mail.runDue(1)).isEmpty();
         assertThat(restarted.mail.manualRetry(event)).isEqualTo(successor.state());
         assertThat(restarted.sent).isEmpty();
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = ResultNoticeRetention.Kind.class, names = {"CLAIM_DETAIL", "MAIL_DETAIL"})
+    void noticesCleanupPreservesDiagnosticsWhenAttemptFollowsRecordedCompletion(ResultNoticeRetention.Kind kind) {
+        var attempt = fixture(3, 3, 2);
+        results.finalizeSubmission(attempt.submission());
+        releases.release(attempt.submission());
+        var work = new NoticeMailFixture(attempt.attempt());
+        var policy = new NoticeRetentionFixture(ownerId);
+        work.mail.setPreference(ResultNoticeMail.Channel.SCORE, true);
+        work.forwardDays(1);
+        var event = work.score(1, 80, true);
+        assertThat(work.consumer.consume(event)).isEqualTo(ResultNoticeService.Receipt.CREATED);
+        work.outcome = ResultNoticeMail.Outcome.ACCEPTED;
+        assertThat(work.mail.runDue(1)).containsExactly(ResultNoticeMail.State.ACCEPTED);
+        var completed = work.store.find(event).orElseThrow();
+        assertThat(completed.lastAttemptAt()).isEqualTo(completed.endedAt());
+
+        var retention = policy.service(work.clock);
+        work.forwardDays(90);
+        if (kind == ResultNoticeRetention.Kind.MAIL_DETAIL) {
+            var claim = retention.preview(policy.scope, null, 1).eligible().get(0);
+            assertThat(retention.remove(policy.command(claim))).isEqualTo(ResultNoticeRetention.Outcome.APPLIED);
+        }
+        var target = retention.preview(policy.scope, null, 1).eligible().get(0);
+        assertThat(target.kind()).isEqualTo(kind);
+        var invalidEnd = completed.endedAt().minusSeconds(1);
+        var mismatched = policy.command(new ResultNoticeRetention.Target(kind, target.id(), target.reference(),
+                target.version(), invalidEnd));
+        rc(() -> {
+            sql.update("UPDATE result_notice_mail SET ended_at=? WHERE id=UUID_TO_BIN(?)",
+                    java.time.LocalDateTime.ofInstant(invalidEnd, ZoneOffset.UTC), event.toString());
+            return null;
+        });
+
+        assertThat(retention.preview(policy.scope, null, 1).eligible()).isEmpty();
+        assertThat(retention.eligible(policy.scope, mismatched.target())).isFalse();
+        assertThat(retention.remove(mismatched)).isEqualTo(ResultNoticeRetention.Outcome.PENDING);
+        assertThat(policy.store.change(mismatched.id())).isEmpty();
+        assertThat(work.mail.clearExpiredDiagnostics(5)).isZero();
+        assertThat(policy.store.absent(mismatched)).isFalse();
+        assertThat(work.store.find(event).orElseThrow().lastAttemptAt()).isEqualTo(completed.lastAttemptAt());
+
+        rc(() -> { work.store.update(completed); return null; });
+        assertThat(retention.eligible(policy.scope, target)).isTrue();
+        assertThat(retention.remove(policy.command(target))).isEqualTo(ResultNoticeRetention.Outcome.APPLIED);
     }
 
     @Test void noticesRetentionTemporaryRestrictionsLetReadyMailProgressAcrossRestart() {

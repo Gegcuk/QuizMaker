@@ -456,11 +456,13 @@ the exact window's delivery state and retry receipts before replay can proceed. 
 preserves the terminal state and any existing retry receipt. An authorized operator may
 use the remaining attempt after recovery. If the delivery completed again after the erasure,
 independently attest the committed successor for that precise erasure and restore window.
-Replay verifies the successor's identity, version, completion time and current diagnostic
-metadata. It can remove the original resolved claim by ID and leave later claims intact.
+Replay checks available successor evidence first, even if the row still has the historical
+completion time. It verifies the successor's identity, version, completion time and current
+diagnostic metadata. It can remove the original resolved claim by ID and leave later claims intact.
 Mail timestamp erasure is complete if the exact reconciled successor already reflects it.
 The original erasure time and any manual retry receipt remain part of their respective
-histories. Unverified differences keep the scope closed.
+histories. Unverified differences keep the scope closed. Cleanup skips deliveries whose last
+attempt follows their recorded completion.
 
 V216 records the recipient cancellation cursor with the restore checkpoint. Each page
 commits with its cursor, and the history position advances after the last page. An older

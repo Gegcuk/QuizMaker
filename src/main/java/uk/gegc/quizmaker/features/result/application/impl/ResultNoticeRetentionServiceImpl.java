@@ -18,6 +18,7 @@ import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransac
 import uk.gegc.quizmaker.features.attempt.audit.application.ExecutionAuditService;
 import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAudit;
 import uk.gegc.quizmaker.features.result.application.ResultNoticeRestoreControl;
+import uk.gegc.quizmaker.features.result.application.ResultNoticeRestoreControl.DiagnosticSuccessor;
 import uk.gegc.quizmaker.features.result.application.ResultNoticeRestoreControl.Window;
 import uk.gegc.quizmaker.features.result.application.ResultNoticeRetention;
 import uk.gegc.quizmaker.features.result.application.ResultNoticeRetentionAuthority;
@@ -170,7 +171,8 @@ public class ResultNoticeRetentionServiceImpl implements ResultNoticeRetention {
         }
 
         long next = position + 1;
-        var entry = restore.orElseThrow().entry(window, next);
+        var control = restore.orElseThrow();
+        var entry = control.entry(window, next);
         ResultEventException.require(entry != null && entry.position() == next && entry.change() != null, UNAVAILABLE);
         var change = entry.change();
         var command = change.command();
@@ -182,17 +184,20 @@ public class ResultNoticeRetentionServiceImpl implements ResultNoticeRetention {
         var prior = store.change(command.id());
         ResultEventException.require(cancellation.isEmpty() || (target.kind() == Kind.RECIPIENT
                 && cancellation.filter(command.id()::equals).isPresent() && prior.isPresent()), CORRUPT);
+        ResultEventException.require(prior.map(change::equals).orElse(true), CORRUPT);
+        Optional<DiagnosticSuccessor> successor = target.diagnostic()
+                ? control.diagnosticSuccessor(window, change) : Optional.empty();
         UUID afterDelivery = null;
-        if (prior.isPresent()) {
-            ResultEventException.require(prior.get().equals(change), CORRUPT);
+        if (successor.isPresent()) {
+            if (!replayAgainstSuccessor(window, change, successor.orElseThrow())) return ReplayStep.WAITING;
+            if (prior.isEmpty()) recordChange(change, grant, true);
+        } else if (prior.isPresent()) {
             if (target.kind() == Kind.RECIPIENT) {
                 afterDelivery = closePage(scope.recipient(), checkpoint.map(Checkpoint::afterDelivery).orElse(null),
                         MAX_PAGE).nextDelivery();
             }
-        } else if (target.diagnostic() && !canReplayDiagnostic(command, window)) {
-            if (!replayAgainstSuccessor(window, change)) return ReplayStep.WAITING;
-            recordChange(change, grant, true);
         } else {
+            if (target.diagnostic() && !canReplayDiagnostic(command, window)) return ReplayStep.WAITING;
             // Verified absence describes the original snapshot. Independent delivery
             // reconciliation can materialize the exact diagnostic record before replay.
             boolean present = (!entry.verifiedAbsent() || target.diagnostic()) && store.matches(command);
@@ -217,14 +222,10 @@ public class ResultNoticeRetentionServiceImpl implements ResultNoticeRetention {
         };
     }
 
-    private boolean replayAgainstSuccessor(Window window, Change change) {
-        var control = restore.orElseThrow();
-        if (!control.deliveryReconciled(window)) return false;
-        Instant now = now();
-        return control.diagnosticSuccessor(window, change)
-                .filter(successor -> successor.endedAt().isAfter(change.erasedAt()) && !successor.endedAt().isAfter(now))
-                .map(successor -> store.eraseHistoricalDiagnostic(change, successor))
-                .orElse(false);
+    private boolean replayAgainstSuccessor(Window window, Change change, DiagnosticSuccessor successor) {
+        return restore.orElseThrow().deliveryReconciled(window)
+                && successor.endedAt().isAfter(change.erasedAt()) && !successor.endedAt().isAfter(now())
+                && store.eraseHistoricalDiagnostic(change, successor);
     }
 
     @Override public Progress progress(Command command) {

@@ -3654,10 +3654,15 @@ For each diagnostic kind, erase an exhausted delivery's eligible detail and then
 a manual handoff or opt out of mail. Reconcile the actual committed successor against the
 older restore. General window reconciliation alone cannot authorize replay against a
 different completion time. Tamper with the restored successor's completion time or
-diagnostic metadata and verify replay stays pending. With the exact successor present,
+diagnostic metadata and verify replay stays pending, including when the current completion
+time exactly matches the old erasure. With the exact successor present,
 replay the historical command twice. Verify that only the old claim is removed, or the
 historical mail timestamp erasure is recognized, and that later claims, mail timestamps,
 terminal state and manual retry receipts survive.
+
+Exercise managed and unmanaged cleanup when the last attempt follows the recorded
+completion. Preview and explicit removal must keep both diagnostic kinds intact, and
+unmanaged cleanup must preserve the contradictory row's claims and timestamps.
 
 ## Durable first-release events (#837)
 
