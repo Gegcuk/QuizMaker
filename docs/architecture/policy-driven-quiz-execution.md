@@ -450,11 +450,17 @@ Replay checks the exact stored reference and version. Positive evidence of absen
 describes the original snapshot. If delivery reconciliation reconstructs the precise
 diagnostic record, replay can remove it after checking the current binding and completion
 time. A missing claim can belong to a delivery that was still pending in the snapshot.
-Diagnostic replay requires a terminal parent at the captured version and completion time.
+Diagnostic replay normally requires a terminal parent at the captured version and completion time.
 An `EXHAUSTED` delivery with an unused manual retry requires independent confirmation of
 the exact window's delivery state and retry receipts before replay can proceed. Replay
 preserves the terminal state and any existing retry receipt. An authorized operator may
-use the remaining attempt after recovery. A mismatch leaves the scope closed.
+use the remaining attempt after recovery. If the delivery completed again after the erasure,
+independently attest the committed successor for that precise erasure and restore window.
+Replay verifies the successor's identity, version, completion time and current diagnostic
+metadata. It can remove the original resolved claim by ID and leave later claims intact.
+Mail timestamp erasure is complete if the exact reconciled successor already reflects it.
+The original erasure time and any manual retry receipt remain part of their respective
+histories. Unverified differences keep the scope closed.
 
 V216 records the recipient cancellation cursor with the restore checkpoint. Each page
 commits with its cursor, and the history position advances after the last page. An older

@@ -1,10 +1,13 @@
 package uk.gegc.quizmaker.features.result.application;
 
-import java.util.Objects;
+import java.time.Instant;
 import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import uk.gegc.quizmaker.features.result.application.ResultNoticeRetention.Change;
 import uk.gegc.quizmaker.features.result.application.ResultNoticeRetention.Scope;
+import uk.gegc.quizmaker.features.result.domain.model.notification.ResultNoticeMail.State;
 
 /** Trusted control and committed history, independent of the database being restored. */
 public interface ResultNoticeRestoreControl {
@@ -30,6 +33,37 @@ public interface ResultNoticeRestoreControl {
      * transaction and fence changes against provider handoff. Use preloaded evidence without remote I/O.
      */
     boolean deliveryReconciled(Window window);
+
+    /**
+     * Pin the independently committed terminal successor of this exact diagnostic erasure in
+     * this window. The successor must be of the same delivery, event, recipient and source
+     * version, and its transition must follow the committed erasure. Its timestamps must
+     * reflect that erasure and any later diagnostic writes. Verify the lineage and manual
+     * receipt against committed history rather than deriving them from the restored rows.
+     * Return empty when this relationship cannot be proven. Use preloaded evidence without I/O.
+     */
+    default Optional<DiagnosticSuccessor> diagnosticSuccessor(Window window, Change change) {
+        return Optional.empty();
+    }
+
+    record DiagnosticSuccessor(UUID eventId, State state, Instant endedAt, Instant lastAttemptAt,
+                               Instant retryUntil, boolean suppressed, boolean manualRetryUsed) {
+        public DiagnosticSuccessor {
+            Objects.requireNonNull(eventId);
+            Objects.requireNonNull(state);
+            Objects.requireNonNull(endedAt);
+            if (!hasDatabasePrecision(endedAt) || !hasDatabasePrecision(lastAttemptAt)
+                    || !hasDatabasePrecision(retryUntil)) {
+                throw new IllegalArgumentException("Invalid notification recovery timestamp");
+            }
+        }
+
+        private static boolean hasDatabasePrecision(Instant at) {
+            return at == null || at.getNano() % 1_000 == 0;
+        }
+
+        @Override public String toString() { return "ResultNoticeDiagnosticSuccessor[redacted]"; }
+    }
 
     record Window(UUID restoreId, UUID snapshotId, UUID lineageId, UUID evidenceId, Scope scope,
                   long after, long through) {

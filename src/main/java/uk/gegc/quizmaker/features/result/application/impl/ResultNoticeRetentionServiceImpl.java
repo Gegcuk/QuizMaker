@@ -189,10 +189,10 @@ public class ResultNoticeRetentionServiceImpl implements ResultNoticeRetention {
                 afterDelivery = closePage(scope.recipient(), checkpoint.map(Checkpoint::afterDelivery).orElse(null),
                         MAX_PAGE).nextDelivery();
             }
+        } else if (target.diagnostic() && !canReplayDiagnostic(command, window)) {
+            if (!replayAgainstSuccessor(window, change)) return ReplayStep.WAITING;
+            recordChange(change, grant, true);
         } else {
-            if (target.diagnostic() && !canReplayDiagnostic(command, window)) {
-                return ReplayStep.WAITING;
-            }
             // Verified absence describes the original snapshot. Independent delivery
             // reconciliation can materialize the exact diagnostic record before replay.
             boolean present = (!entry.verifiedAbsent() || target.diagnostic()) && store.matches(command);
@@ -215,6 +215,16 @@ public class ResultNoticeRetentionServiceImpl implements ResultNoticeRetention {
                 yield true;
             }
         };
+    }
+
+    private boolean replayAgainstSuccessor(Window window, Change change) {
+        var control = restore.orElseThrow();
+        if (!control.deliveryReconciled(window)) return false;
+        Instant now = now();
+        return control.diagnosticSuccessor(window, change)
+                .filter(successor -> successor.endedAt().isAfter(change.erasedAt()) && !successor.endedAt().isAfter(now))
+                .map(successor -> store.eraseHistoricalDiagnostic(change, successor))
+                .orElse(false);
     }
 
     @Override public Progress progress(Command command) {
@@ -260,13 +270,19 @@ public class ResultNoticeRetentionServiceImpl implements ResultNoticeRetention {
         } else if (command.target().kind() == Kind.RECIPIENT) {
             afterDelivery = closePage(scope.recipient(), null, MAX_PAGE).nextDelivery();
         }
+        recordChange(change, grant, replay);
+        return afterDelivery;
+    }
+
+    private void recordChange(Change change, Grant grant, boolean replay) {
+        var command = change.command();
+        var scope = command.scope();
         store.record(change);
         audit.record(new ExecutionAudit.Fact(replay ? UUID.randomUUID() : command.id(),
                 new ExecutionAudit.Scope(scope.installation(), scope.organization()), grant.actor(),
                 ExecutionAudit.Purpose.GOVERNANCE, ExecutionAudit.Resource.NOTIFICATION, command.target().id(),
                 ExecutionAudit.Operation.ENFORCE_RETENTION, ExecutionAudit.Outcome.APPLIED, command.id(),
                 grant.policyVersion(), grant.auditUntil()));
-        return afterDelivery;
     }
 
     private Grant grant(Scope scope, Action action, Target target) {

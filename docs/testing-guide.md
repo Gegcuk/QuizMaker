@@ -3650,6 +3650,15 @@ certifying the exact window and its manual retry receipts, replay the erasure tw
 read an unrelated notice. Verify that automatic dispatch stays idle, an authorized
 operator can use the remaining retry once, and an already spent retry stays spent.
 
+For each diagnostic kind, erase an exhausted delivery's eligible detail and then complete
+a manual handoff or opt out of mail. Reconcile the actual committed successor against the
+older restore. General window reconciliation alone cannot authorize replay against a
+different completion time. Tamper with the restored successor's completion time or
+diagnostic metadata and verify replay stays pending. With the exact successor present,
+replay the historical command twice. Verify that only the old claim is removed, or the
+historical mail timestamp erasure is recognized, and that later claims, mail timestamps,
+terminal state and manual retry receipts survive.
+
 ## Durable first-release events (#837)
 
 On JDK 17, run `ResultNotificationEventTest` first, then

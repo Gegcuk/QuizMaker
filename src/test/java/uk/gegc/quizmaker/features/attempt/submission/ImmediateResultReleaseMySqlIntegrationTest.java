@@ -4792,6 +4792,151 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         assertThat(count("result_notice_manual_mail")).isOne();
     }
 
+    @ParameterizedTest
+    @CsvSource({"CLAIM_DETAIL,true", "MAIL_DETAIL,true", "CLAIM_DETAIL,false", "MAIL_DETAIL,false"})
+    void noticesRetentionReplaysHistoricalErasureAfterLaterDeliveryTransition(
+            ResultNoticeRetention.Kind kind, boolean acceptedManually) {
+        var attempt = fixture(3, 3, 2);
+        results.finalizeSubmission(attempt.submission());
+        var release = releases.release(attempt.submission()).release();
+        var live = new NoticeRetentionFixture(ownerId);
+        var work = new NoticeMailFixture(attempt.attempt(), live.guard);
+        assertThat(work.consumer.consume(release.id())).isEqualTo(ResultNoticeService.Receipt.CREATED);
+        work.mail.setPreference(ResultNoticeMail.Channel.SCORE, true);
+        work.forwardDays(1);
+        var event = work.score(1, 80, true);
+        assertThat(work.consumer.consume(event)).isEqualTo(ResultNoticeService.Receipt.CREATED);
+        for (int day = 0; day < 8; day++) {
+            if (day > 0) work.forwardDays(1);
+            work.mail.runDue(1);
+        }
+        assertThat(work.sent).hasSize(8);
+        var exhausted = work.store.find(event).orElseThrow();
+        assertThat(exhausted.state()).isEqualTo(ResultNoticeMail.State.EXHAUSTED);
+        assertThat(work.store.manualActor(event)).isEmpty();
+        grant(ownerId, "RESULT_NOTICE_MAIL_RETRY");
+        sql.update("INSERT INTO result_notice_operator_quiz VALUES (UUID_TO_BIN(?),UUID_TO_BIN(?))",
+                ownerId.toString(), quizId.toString());
+
+        work.forwardDays(90);
+        var cleanup = live.service(work.clock);
+        if (kind == ResultNoticeRetention.Kind.MAIL_DETAIL) {
+            for (int claim = 0; claim < 8; claim++) {
+                var detail = cleanup.preview(live.scope, null, 1).eligible().get(0);
+                assertThat(detail.kind()).isEqualTo(ResultNoticeRetention.Kind.CLAIM_DETAIL);
+                assertThat(cleanup.remove(live.command(detail))).isEqualTo(ResultNoticeRetention.Outcome.APPLIED);
+            }
+        }
+        var target = cleanup.preview(live.scope, null, 1).eligible().get(0);
+        assertThat(target.kind()).isEqualTo(kind);
+        var command = live.command(target);
+        String claimIds = "SELECT BIN_TO_UUID(claim_id) FROM result_notice_mail_attempt"
+                + " WHERE mail_id=UUID_TO_BIN(?) ORDER BY claim_id";
+        String backup = "notice_successor_" + UUID.randomUUID().toString().replace("-", "");
+        admin.execute("CREATE DATABASE " + backup);
+        ResultNoticeRetention.Change committed;
+        ResultNoticeMail successor;
+        List<String> survivingClaims;
+        try {
+            sql.execute("CREATE TABLE " + backup + ".mail_attempt AS SELECT * FROM result_notice_mail_attempt");
+            assertThat(cleanup.remove(command)).isEqualTo(ResultNoticeRetention.Outcome.APPLIED);
+            committed = live.store.change(command.id()).orElseThrow();
+            assertThat(live.store.absent(command)).isTrue();
+
+            work.forwardDays(1);
+            if (acceptedManually) {
+                work.outcome = ResultNoticeMail.Outcome.ACCEPTED;
+                assertThat(work.mail.manualRetry(event)).isEqualTo(ResultNoticeMail.State.ACCEPTED);
+                assertThat(work.sent).hasSize(9);
+            } else {
+                work.mail.setPreference(ResultNoticeMail.Channel.SCORE, false);
+                assertThat(work.sent).hasSize(8);
+            }
+            successor = work.store.find(event).orElseThrow();
+            assertThat(successor.state()).isEqualTo(acceptedManually
+                    ? ResultNoticeMail.State.ACCEPTED : ResultNoticeMail.State.CANCELLED);
+            assertThat(successor.endedAt()).isAfter(committed.erasedAt());
+            survivingClaims = sql.queryForList(claimIds, String.class, event.toString());
+            assertThat(survivingClaims).doesNotContain(target.id().toString());
+
+            // Reconcile the committed successor in a restore that predates the erasure.
+            // Its manual receipt and new claims are already present. An old claim can still need replay.
+            rc(() -> {
+                sql.update("DELETE FROM result_notice_erasure WHERE command_id=UUID_TO_BIN(?)", command.id().toString());
+                if (kind == ResultNoticeRetention.Kind.CLAIM_DETAIL) {
+                    assertThat(sql.update("INSERT INTO result_notice_mail_attempt SELECT * FROM " + backup
+                            + ".mail_attempt WHERE claim_id=UUID_TO_BIN(?)", target.id().toString())).isOne();
+                }
+                return null;
+            });
+        } finally { admin.execute("DROP DATABASE " + backup); }
+
+        var restored = new NoticeRetentionFixture(live.scope);
+        var window = new ResultNoticeRestoreControl.Window(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
+                UUID.randomUUID(), restored.scope, 10, 11);
+        restored.window = window;
+        restored.history = List.of(committed);
+        var restarted = new NoticeMailFixture(attempt.attempt(), restored.guard, false);
+        restarted.time.set(work.clock.instant());
+        var recovery = restored.service(restarted.clock);
+        assertThat(recovery.replay(restored.scope, window.restoreId(), 1)).isFalse();
+        assertThat(recovery.progress(command).replay()).isEqualTo(ResultNoticeRetention.Stage.PENDING);
+        assertThat(restored.store.checkpoint(window.restoreId())).isEmpty();
+        assertThat(restored.store.change(command.id())).isEmpty();
+        assertThatThrownBy(() -> restarted.consumer.read(release.id()))
+                .isInstanceOfSatisfying(ResultEventException.class,
+                        ex -> assertThat(ex.reason()).isEqualTo(ResultEventException.Reason.UNAVAILABLE));
+
+        restored.reconciledWindows = Set.of(window);
+        assertThat(recovery.replay(restored.scope, window.restoreId(), 1)).isFalse();
+        var proof = new ResultNoticeRestoreControl.DiagnosticSuccessor(successor.eventId(), successor.state(),
+                successor.endedAt(), successor.lastAttemptAt(), successor.retryUntil(), successor.suppressed(), acceptedManually);
+        restored.diagnosticSuccessors = Map.of(committed, proof);
+
+        rc(() -> {
+            if (kind == ResultNoticeRetention.Kind.CLAIM_DETAIL) {
+                sql.update("UPDATE result_notice_mail SET ended_at=DATE_ADD(ended_at, INTERVAL 1 MICROSECOND)"
+                        + " WHERE id=UUID_TO_BIN(?)", event.toString());
+            } else {
+                sql.update("UPDATE result_notice_mail SET last_attempt_at=? WHERE id=UUID_TO_BIN(?)",
+                        java.time.LocalDateTime.ofInstant(exhausted.lastAttemptAt(), ZoneOffset.UTC), event.toString());
+            }
+            return null;
+        });
+        assertThat(recovery.replay(restored.scope, window.restoreId(), 1)).isFalse();
+        assertThat(restored.store.checkpoint(window.restoreId())).isEmpty();
+        assertThat(restored.store.change(command.id())).isEmpty();
+        rc(() -> { restarted.store.update(successor); return null; });
+
+        if (kind == ResultNoticeRetention.Kind.CLAIM_DETAIL && acceptedManually) {
+            var reached = new AtomicBoolean();
+            observer().afterSql = (statement, connection) -> {
+                if (statement.stripLeading().startsWith("INSERT INTO result_notice_restore_checkpoint")) {
+                    reached.set(true);
+                    throw new SQLException("fixture historical replay checkpoint write failed", "08006");
+                }
+            };
+            try {
+                assertThatThrownBy(() -> recovery.replay(restored.scope, window.restoreId(), 1))
+                        .isInstanceOf(ResultEventException.class);
+            } finally { observer().reset(); }
+            assertThat(reached).isTrue();
+            assertThat(restored.store.absent(command)).isFalse();
+            assertThat(restored.store.checkpoint(window.restoreId())).isEmpty();
+            assertThat(restored.store.change(command.id())).isEmpty();
+        }
+        assertThat(recovery.replay(restored.scope, window.restoreId(), 1)).isTrue();
+        assertThat(restored.service(restarted.clock).replay(restored.scope, window.restoreId(), 1)).isTrue();
+        assertThat(restored.store.change(command.id())).contains(committed);
+        assertThat(restarted.store.find(event)).contains(successor);
+        assertThat(sql.queryForList(claimIds, String.class, event.toString())).containsExactlyElementsOf(survivingClaims);
+        assertThat(restarted.store.manualActor(event)).isEqualTo(acceptedManually ? Optional.of(ownerId) : Optional.empty());
+        assertThat(restarted.consumer.read(release.id())).isPresent();
+        assertThat(restarted.mail.runDue(1)).isEmpty();
+        assertThat(restarted.mail.manualRetry(event)).isEqualTo(successor.state());
+        assertThat(restarted.sent).isEmpty();
+    }
+
     @Test void noticesRetentionTemporaryRestrictionsLetReadyMailProgressAcrossRestart() {
         var attempt = fixture(3, 3, 2);
         results.finalizeSubmission(attempt.submission());
@@ -5175,6 +5320,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         List<ResultNoticeRetention.Change> history = List.of();
         Set<UUID> absentCommands = Set.of();
         Set<Window> reconciledWindows = Set.of();
+        Map<ResultNoticeRetention.Change, DiagnosticSuccessor> diagnosticSuccessors = Map.of();
         Set<UUID> withheldEvents = Set.of();
         Protection protection = Protection.CLEAR;
         int policyVersion = 1;
@@ -5220,6 +5366,10 @@ class ImmediateResultReleaseMySqlIntegrationTest {
 
         @Override public boolean deliveryReconciled(Window requested) {
             return reconciledWindows.contains(requested);
+        }
+
+        @Override public Optional<DiagnosticSuccessor> diagnosticSuccessor(Window requested, ResultNoticeRetention.Change change) {
+            return requested.equals(window) ? Optional.ofNullable(diagnosticSuccessors.get(change)) : Optional.empty();
         }
 
         @Override public Entry entry(Window requested, long position) {

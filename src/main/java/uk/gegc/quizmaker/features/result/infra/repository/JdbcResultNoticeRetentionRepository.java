@@ -11,6 +11,7 @@ import java.util.stream.IntStream;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
+import uk.gegc.quizmaker.features.result.application.ResultNoticeRestoreControl.DiagnosticSuccessor;
 import uk.gegc.quizmaker.features.result.application.ResultNoticeRetention.*;
 import uk.gegc.quizmaker.features.result.domain.repository.ResultNoticeRetentionRepository;
 
@@ -171,6 +172,41 @@ public class JdbcResultNoticeRetentionRepository implements ResultNoticeRetentio
                 """.formatted(SUPPRESSION_JOINS, eventMatch, SUPPRESSED_AT),
                 parameters(command).addValue("delivery", delivery.toString()));
         return matches && cancelSuppressed(command.scope().recipient(), List.of(delivery)) == 1;
+    }
+
+    @Override public boolean eraseHistoricalDiagnostic(Change change, DiagnosticSuccessor successor) {
+        var command = change.command();
+        var target = command.target();
+        boolean claim = target.kind() == Kind.CLAIM_DETAIL;
+        if (!claim && (!successor.eventId().equals(target.reference())
+                || (successor.lastAttemptAt() != null && !successor.lastAttemptAt().isAfter(change.erasedAt()))
+                || (successor.retryUntil() != null && !successor.retryUntil().isAfter(change.erasedAt())))) {
+            return false;
+        }
+        UUID delivery = claim ? target.reference() : target.id();
+        var parameters = parameters(command).addValue("delivery", delivery.toString())
+                .addValue("event", successor.eventId().toString()).addValue("state", successor.state().name())
+                .addValue("ended", time(successor.endedAt())).addValue("attempted", time(successor.lastAttemptAt()))
+                .addValue("deadline", time(successor.retryUntil())).addValue("suppressed", successor.suppressed())
+                .addValue("manualUsed", successor.manualRetryUsed());
+        String currentBinding = """
+                m.id=UUID_TO_BIN(:delivery) AND m.event_id=UUID_TO_BIN(:event)
+                AND m.recipient_id=UUID_TO_BIN(:recipient) AND m.source_version=:version
+                AND m.ended_at=:ended AND m.state=:state AND m.suppressed=:suppressed AND m.next_due IS NULL
+                AND m.last_attempt_at<=>:attempted AND m.retry_until<=>:deadline
+                AND EXISTS (SELECT 1 FROM result_notice_manual_mail manual WHERE manual.mail_id=m.id)=:manualUsed
+                """ + " AND " + TERMINAL;
+        if (!exists("SELECT EXISTS(SELECT 1 FROM result_notice_mail m WHERE " + currentBinding + ")", parameters)) {
+            return false;
+        }
+        // The matched successor already carries the post-erasure mail timestamps. Only the
+        // immutable claim identity can still have a historical row alongside newer diagnostics.
+        if (!claim) return true;
+        return jdbc.update("""
+                DELETE a FROM result_notice_mail_attempt a JOIN result_notice_mail m ON m.id=a.mail_id
+                WHERE a.claim_id=UUID_TO_BIN(:id) AND a.claimed_at<=:at AND a.outcome_at<=:at
+                AND
+                """ + RESOLVED_CLAIM + " AND " + currentBinding, parameters) == 1 || absent(command);
     }
 
     @Override public Optional<UUID> deliveryForNotice(UUID recipient, UUID eventId) {
