@@ -76,6 +76,9 @@ public class JdbcResultNoticeRepository implements ResultNoticeRepository {
         return jdbc.query("""
                 SELECT BIN_TO_UUID(attempt_id) attempt, BIN_TO_UUID(target_id) target, kind, occurred_at, read_at
                 FROM result_notice WHERE event_id=UUID_TO_BIN(:id) AND recipient_id=UUID_TO_BIN(:user)
+                    AND NOT EXISTS (SELECT 1 FROM result_notice_suppression s WHERE s.recipient_id=UUID_TO_BIN(:user)
+                        AND ((s.target_kind='RECIPIENT' AND s.target_id=UUID_TO_BIN(:user))
+                            OR (s.target_kind='NOTICE' AND s.target_id=UUID_TO_BIN(:id))))
                 """, own(eventId, userId), (row, index) -> new Notice(eventId, uuid(row, "attempt"),
                 uuid(row, "target"), Kind.valueOf(row.getString("kind")), instant(row, "occurred_at"),
                 instant(row, "read_at"))).stream().findFirst();
@@ -85,6 +88,9 @@ public class JdbcResultNoticeRepository implements ResultNoticeRepository {
         jdbc.update("""
                 UPDATE result_notice SET read_at=:at
                 WHERE event_id=UUID_TO_BIN(:id) AND recipient_id=UUID_TO_BIN(:user) AND read_at IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM result_notice_suppression s WHERE s.recipient_id=UUID_TO_BIN(:user)
+                        AND ((s.target_kind='RECIPIENT' AND s.target_id=UUID_TO_BIN(:user))
+                            OR (s.target_kind='NOTICE' AND s.target_id=UUID_TO_BIN(:id))))
                 """, Map.of("id", eventId.toString(), "user", userId.toString(), "at", time(readAt)));
     }
 

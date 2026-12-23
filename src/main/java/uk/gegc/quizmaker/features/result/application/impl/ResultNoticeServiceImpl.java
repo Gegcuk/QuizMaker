@@ -38,6 +38,7 @@ public class ResultNoticeServiceImpl implements ResultNoticeService {
     private final Optional<ResultNoticeEventFacts> additionalSource;
     private final ResultNoticeIntake intake;
     private final ResultNotificationMetrics notificationMetrics;
+    private final ResultNoticeRetentionGuard retention;
     private final Clock clock;
     private final PlatformTransactionManager transactions;
     private final TransactionTemplate tx;
@@ -45,7 +46,8 @@ public class ResultNoticeServiceImpl implements ResultNoticeService {
     public ResultNoticeServiceImpl(ResultNotificationEventReader events, ResultNoticeRepository notices,
             AttemptAccessRepository attempts, QuizPracticeSourceService quizzes, AppPermissionEvaluator principal,
             Clock clock, PlatformTransactionManager transactions,
-            Optional<ResultNoticeEventFacts> additionalSource, ResultNoticeIntake intake, ResultNotificationMetrics notificationMetrics) {
+            Optional<ResultNoticeEventFacts> additionalSource, ResultNoticeIntake intake, ResultNotificationMetrics notificationMetrics,
+            ResultNoticeRetentionGuard retention) {
         this.events = events;
         this.notices = notices;
         this.attempts = attempts;
@@ -54,6 +56,7 @@ public class ResultNoticeServiceImpl implements ResultNoticeService {
         this.additionalSource = additionalSource;
         this.intake = intake;
         this.notificationMetrics = notificationMetrics;
+        this.retention = retention;
         this.clock = clock;
         this.transactions = transactions;
         this.tx = AttemptTransactions.readCommitted(transactions);
@@ -127,13 +130,12 @@ public class ResultNoticeServiceImpl implements ResultNoticeService {
     private Optional<Notice> withOwnNotice(UUID eventId, boolean markRead) {
         ResultEventException.require(eventId != null, INVALID_INPUT);
         return inTransaction(() -> Optional.ofNullable(principal.getCurrentUser()).map(User::getId)
-                .flatMap(userId -> notices.find(eventId, userId).flatMap(notice -> {
-                    return content(notice, userId).flatMap(content -> {
+                .filter(userId -> retention.available(userId, eventId))
+                .flatMap(userId -> notices.find(eventId, userId).flatMap(notice -> content(notice, userId).flatMap(content -> {
                         if (!markRead || notice.readAt() != null) return Optional.of(notice.withContent(content));
                         notices.markRead(eventId, userId, clock.instant());
                         return notices.find(eventId, userId).map(updated -> updated.withContent(content));
-                    });
-                })));
+                }))));
     }
 
     private Optional<Content> content(Notice notice, UUID userId) {

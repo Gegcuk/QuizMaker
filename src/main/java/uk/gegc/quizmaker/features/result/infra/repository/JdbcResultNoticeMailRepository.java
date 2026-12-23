@@ -31,6 +31,12 @@ public class JdbcResultNoticeMailRepository implements ResultNoticeMailRepositor
                 m.channel,m.event_at,m.source_version,m.state,m.next_due,m.retry_until,m.last_attempt_at,m.ended_at,m.suppressed
             FROM result_notice_mail m
             """;
+    private static final String UNSUPPRESSED = """
+            NOT EXISTS (SELECT 1 FROM result_notice_suppression s
+                WHERE s.target_kind='RECIPIENT' AND s.target_id=m.recipient_id)
+            AND NOT EXISTS (SELECT 1 FROM result_notice_suppression s
+                WHERE s.target_kind='NOTICE' AND s.target_id=m.event_id AND s.recipient_id=m.recipient_id)
+            """;
     private static final String HANDOFF_LOCK = """
             INSERT INTO result_notice_mail_handoff (recipient_id,channel)
             VALUES (UUID_TO_BIN(?),?) ON DUPLICATE KEY UPDATE channel=result_notice_mail_handoff.channel
@@ -83,19 +89,21 @@ public class JdbcResultNoticeMailRepository implements ResultNoticeMailRepositor
                 """;
         return jdbc.query("""
                 SELECT BIN_TO_UUID(id) mail_id,BIN_TO_UUID(event_id) event_id,next_due,queue_turn FROM (
-                    (SELECT m.id,m.event_id,m.next_due,m.queue_turn,m.queue_order_at FROM result_notice_mail m
+                    (SELECT m.id,m.event_id,m.next_due,m.queue_turn,m.queue_order_at
+                     FROM result_notice_mail m FORCE INDEX (ix_result_notice_mail_queue_due)
                      STRAIGHT_JOIN result_notice_preferences p ON p.recipient_id=m.recipient_id
                      LEFT JOIN result_notice_mail_handoff h ON h.recipient_id=m.recipient_id AND h.channel=m.channel
-                     WHERE m.state='PENDING' AND m.queue_order_at<=:now AND %s%s
+                     WHERE m.state='PENDING' AND m.queue_order_at<=:now AND %s AND %s%s
                      ORDER BY m.queue_order_at,m.queue_turn,m.id LIMIT :limit FOR UPDATE OF m,p,h SKIP LOCKED)
                     UNION ALL
-                    (SELECT m.id,m.event_id,m.next_due,m.queue_turn,m.queue_order_at FROM result_notice_mail m
+                    (SELECT m.id,m.event_id,m.next_due,m.queue_turn,m.queue_order_at
+                     FROM result_notice_mail m FORCE INDEX (ix_result_notice_mail_queue_due)
                      STRAIGHT_JOIN result_notice_preferences p ON p.recipient_id=m.recipient_id
                      LEFT JOIN result_notice_mail_handoff h ON h.recipient_id=m.recipient_id AND h.channel=m.channel
-                     WHERE m.state='CLAIMED' AND m.queue_order_at<=:now AND %s%s
+                     WHERE m.state='CLAIMED' AND m.queue_order_at<=:now AND %s AND %s%s
                      ORDER BY m.queue_order_at,m.queue_turn,m.id LIMIT :limit FOR UPDATE OF m,p,h SKIP LOCKED)
                 ) candidates ORDER BY queue_order_at,queue_turn,id LIMIT :limit
-                """.formatted(availableGate, filter, availableGate, filter), parameters, (row, index) ->
+                """.formatted(availableGate, UNSUPPRESSED, filter, availableGate, UNSUPPRESSED, filter), parameters, (row, index) ->
                 new Due(uuid(row, "mail_id"), uuid(row, "event_id"), instant(row, "next_due"), row.getLong("queue_turn")));
     }
 
@@ -126,13 +134,13 @@ public class JdbcResultNoticeMailRepository implements ResultNoticeMailRepositor
     @Override public Optional<Instant> oldestDue(Channel channel, Instant now) {
         return jdbc.query("""
                 SELECT MIN(next_due) AS oldest FROM (
-                    (SELECT next_due FROM result_notice_mail
-                     WHERE channel=:channel AND state='PENDING' AND next_due<=:now ORDER BY next_due LIMIT 1)
+                    (SELECT next_due FROM result_notice_mail m FORCE INDEX (ix_result_notice_mail_channel_due)
+                     WHERE channel=:channel AND state='PENDING' AND next_due<=:now AND %s ORDER BY next_due LIMIT 1)
                     UNION ALL
-                    (SELECT next_due FROM result_notice_mail
-                     WHERE channel=:channel AND state='CLAIMED' AND next_due<=:now ORDER BY next_due LIMIT 1)
+                    (SELECT next_due FROM result_notice_mail m FORCE INDEX (ix_result_notice_mail_channel_due)
+                     WHERE channel=:channel AND state='CLAIMED' AND next_due<=:now AND %s ORDER BY next_due LIMIT 1)
                 ) candidates
-                """, Map.of("channel", channel.name(), "now", time(now)),
+                """.formatted(UNSUPPRESSED, UNSUPPRESSED), Map.of("channel", channel.name(), "now", time(now)),
                 row -> row.next() ? Optional.ofNullable(instant(row, "oldest")) : Optional.empty());
     }
 

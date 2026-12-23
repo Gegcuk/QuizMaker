@@ -42,6 +42,7 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
     private final ResultNoticeRepository notices;
     private final ResultNoticeMailRepository mail;
     private final ResultNoticeIntake intake;
+    private final ResultNoticeRetentionGuard retention;
     private final Optional<ResultNoticeEventFacts> source;
     private final Optional<ResultNoticeMailGateway> provider;
     private final AppPermissionEvaluator principal;
@@ -53,10 +54,11 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
     public ResultNoticeMailServiceImpl(ResultNoticeRepository notices, ResultNoticeMailRepository mail,
             Optional<ResultNoticeEventFacts> source, Optional<ResultNoticeMailGateway> provider,
             AppPermissionEvaluator principal, Clock clock, PlatformTransactionManager transactions, MeterRegistry metrics,
-            ResultNoticeIntake intake) {
+            ResultNoticeIntake intake, ResultNoticeRetentionGuard retention) {
         this.notices = notices;
         this.mail = mail;
         this.intake = intake;
+        this.retention = retention;
         this.source = source;
         this.provider = provider;
         this.principal = principal;
@@ -72,6 +74,7 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
             UUID recipient = authenticated();
             mail.lockHandoff(recipient, channel);
             notices.lockRecipient(recipient);
+            ResultEventException.require(retention.available(recipient, null), UNAVAILABLE);
             var now = clock.instant();
             if (enabled) {
                 if (mail.enabledSince(recipient, channel).isEmpty()) mail.setPreference(recipient, channel, now);
@@ -118,7 +121,10 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
             if (failure.reason() == UNAVAILABLE && !providerCalled.get()) {
                 try {
                     execute(() -> {
-                        mail.yieldPosition(candidate, clock.instant());
+                        var current = find(candidate.id());
+                        if (retention.available(current.recipientId(), current.eventId())) {
+                            mail.yieldPosition(candidate, clock.instant());
+                        }
                         return null;
                     });
                 } catch (ResultEventException unavailable) {
@@ -164,10 +170,10 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
 
     @Override public State reconcile(UUID mailId) {
         requireDispatchBoundary();
-        var observed = execute(() -> find(mailId));
+        var observed = execute(() -> findForReconciliation(mailId));
         if (!observed.unresolved()) return observed.state();
         return mail.withHandoffLock(observed.recipientId(), observed.channel(), () -> {
-            var work = execute(() -> find(mailId));
+            var work = execute(() -> findForReconciliation(mailId));
             if (!work.unresolved() || !observed.claimId().equals(work.claimId())) return work.state();
             Outcome outcome;
             try {
@@ -182,6 +188,7 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
     @Override public int clearExpiredDiagnostics(int limit) {
         ResultEventException.require(limit >= 1 && limit <= 500, INVALID_INPUT);
         return execute(() -> {
+            retention.requireUnmanagedCleanup();
             var cutoff = clock.instant().minus(90, ChronoUnit.DAYS);
             int attempts = mail.clearAttemptsBefore(cutoff, limit);
             return attempts == limit ? attempts : attempts + mail.clearDiagnosticsBefore(cutoff, limit - attempts);
@@ -189,6 +196,7 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
     }
 
     private Reservation reserve(ResultNoticeMail work, boolean manual) {
+        ResultEventException.require(retention.available(work.recipientId(), work.eventId()), UNAVAILABLE);
         UUID actor = null;
         if (manual) {
             actor = authenticated();
@@ -222,7 +230,7 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
         }
         var now = clock.instant();
         var operator = mail.manualActor(work.id());
-        if (!stillEligible(work) || operator.filter(actor -> !operatorGranted(work, actor)).isPresent()) {
+        if (!retention.available(work.recipientId(), work.eventId()) || !stillEligible(work) || operator.filter(actor -> !operatorGranted(work, actor)).isPresent()) {
             return stopBeforeHandoff(work, work.cancelBeforeHandoff(now), now);
         }
         try {
@@ -289,6 +297,9 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
     }
 
     private Handoff prepareHandoff(ResultNoticeMail work, ResultNoticeEventFacts.Fact fact, Instant now) {
+        if (!retention.available(work.recipientId(), fact.event().id())) {
+            return stopBeforeHandoff(work, work.cancelBeforeHandoff(now), now);
+        }
         if (mail.manualActor(work.id()).isEmpty() && work.expired(now)) {
             return stopBeforeHandoff(work, work.exhaust(now), now);
         }
@@ -364,9 +375,12 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
     private State complete(ResultNoticeMail submitted, Outcome outcome) {
         return execute(() -> {
             var current = lock(submitted.id());
+            retention.requireReady(current.recipientId());
             if (!current.unresolved() || !current.claimId().equals(submitted.claimId())) return current.state();
             var now = clock.instant();
-            var eligible = outcome == Outcome.TEMPORARY_FAILURE && superseded(current) ? current.cancel(now) : current;
+            var eligible = outcome == Outcome.TEMPORARY_FAILURE
+                    && (!retention.available(current.recipientId(), current.eventId()) || superseded(current))
+                    ? current.cancel(now) : current;
             var changed = eligible.complete(outcome, mail.manualActor(current.id()).isPresent(), now);
             if (!current.equals(changed)) {
                 mail.recordOutcome(submitted.claimId(), outcome.name(), now);
@@ -411,6 +425,12 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
 
     private ResultNoticeMail lockForDispatch(UUID mailId, boolean manual) {
         return manual ? lock(mailId) : mail.tryLockDelivery(mailId).orElseThrow(DeliveryBusy::new);
+    }
+
+    private ResultNoticeMail findForReconciliation(UUID id) {
+        var work = find(id);
+        retention.requireReady(work.recipientId());
+        return work;
     }
 
     private ResultNoticeMail find(UUID id) {

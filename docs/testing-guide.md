@@ -3592,6 +3592,33 @@ behavior. Activation of an additional source requires its actual committed write
 producer-to-consumer integration checks. The initial workflow introduces no public HTTP
 operation, so its verification is through the MySQL application boundary.
 
+## Notification retention and recovery (#1053)
+
+Run with JDK 17 and disposable MySQL 8.4 under the offline environment.
+
+```sh
+./mvnw -o test '-Dtest=ImmediateResultReleaseMySqlIntegrationTest#noticesRetention*'
+./mvnw -o test '-Dtest=ImmediateResultReleaseMySqlIntegrationTest#notices*'
+python3 tools/testing/context_benchmark.py verify --workers 4 \
+  --output /private/tmp/quizmaker-1053-verify-RUN
+```
+
+Use a real committed first release for the in-app notice. For mail, the fixture
+provides persisted typed source events and a fake provider while using the actual
+intake, queue, claim and handoff implementations. Verify the 90-day boundary,
+unchanged unknown claims and retained notice, rollback after a reached write, and
+exact retry after a lost commit acknowledgement. Pause after a committed reservation
+and retire its recipient before handoff. The reserved work must not call the provider.
+Check authorization using the same recipient across distinct scopes so that the scope
+grant, not an absent row, determines the denial.
+
+The restore fixture captures older rows in a separate disposable catalog and reads
+committed removal facts from an independent file. Reconstruct the services, show
+that missing coverage prevents reads and mail handoff, replay the ordered history
+with a bounded checkpoint and repeat it. Verify the same identities and original
+erasure time from fresh transactions. Local coverage does not certify installation
+backup removal or activate a production provider. The changed boundary is internal.
+
 ## Durable first-release events (#837)
 
 On JDK 17, run `ResultNotificationEventTest` first, then

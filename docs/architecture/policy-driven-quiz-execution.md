@@ -390,6 +390,55 @@ mode when processing the first page of a pass. It includes rows still inaccessib
 and retains the previous sample on a failed refresh. The refresh performs one grouped read of
 outbox and receipt metadata per pass. Meters carry no event, result or participant identifiers.
 
+
+## Result notification retention and recovery (#1053)
+
+The internal retention service uses Q12 for notification evidence. Preview reads a bounded
+recipient page in delivery-ID order. It shows at most the next removable diagnostic record
+for each delivery. Continue with the returned cursor and revisit the recipient on a later
+pass. A separate scoped command can retire a notice whose exact result or certificate has
+been approved for erasure, or suppress a recipient with confirmed account erasure evidence.
+The caller provides the immutable target and a stable command ID. The authority adapter
+checks installation, organization where applicable, exact recipient, policy version and
+current protections. It owns positive proof of purpose and retains those checks through
+commit. Unknown evidence and holds leave working removal pending. In a preservation conflict
+the authority also withholds display and sending. A scheduling hold alone leaves access
+under its ordinary rules and cannot undo already committed erasure.
+
+Once a delivery has been terminal for 90 days, the service can retire resolved claim
+diagnostics and then clear disposable timestamps. It retains the notice while its source
+permits access, along with receipts, manual-attempt evidence, and unresolved provider
+claims. Retiring a notice removes its read timestamp and suppresses its display, intake
+and dispatch. The remaining references support deduplication and delivery reconciliation.
+Recipient suppression applies across the notification subsystem. Notification storage
+has no copied contact address to erase. Account/profile erasure obtains and supplies the
+confirmed scope under #851. An unresolved handoff may still be reconciled by claim ID;
+it cannot cause a new send to a suppressed recipient.
+
+Removal takes the existing channel locks before the recipient lock. The notification
+effect, immutable working record and mandatory execution audit commit together. An identical
+command returns its original outcome. A changed target under the same command ID conflicts.
+Audit and history contain identity and timing evidence for the action, without delivery
+text or contact data.
+
+The V215 journal is part of the working database transaction. The installation must
+independently retain committed changes and authenticate their ordered coverage. Before
+restoring access, configure `quizmaker.result-notices.retention-managed=true`, supply
+`ResultNoticeRetentionAuthority` and `ResultNoticeRestoreControl`, and keep writers fenced
+while importing the snapshot. The control must account for the complete affected recipient
+scope and declare unknown or incompletely classified scopes unavailable. Its window binds
+the installation, exact scope, snapshot, lineage, restore identity and authenticated
+commit history. Missing context or a gap keeps notification reads, intake and provider
+handoff closed for that scope. A verified empty window still needs a committed checkpoint.
+Replay checks the exact stored reference and version or independently verified snapshot
+absence. It commits the action and checkpoint together and retains the original erasure time.
+See [deletion coverage](durability-and-recovery.md#deletion-coverage).
+
+The default application has no managed retention or production restore adapter. Activation
+requires evidence for the selected installation, current operator grants and an independently
+recoverable commit history. The local contract reports backup removal separately as pending
+until installation evidence is available. #1058 owns that backup verification.
+
 ## Scheduled result release (#634)
 
 `ScheduledResultReleaseService` is an internal, independently committed RC boundary. It has no
