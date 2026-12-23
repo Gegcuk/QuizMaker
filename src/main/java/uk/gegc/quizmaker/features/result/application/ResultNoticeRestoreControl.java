@@ -22,6 +22,14 @@ public interface ResultNoticeRestoreControl {
      */
     Entry entry(Window window, long position);
 
+    /**
+     * Pin independent evidence that this exact restore window's mail queue and intake receipts
+     * were reconciled against committed delivery history, including uncertain handoffs. The
+     * erasure journal cannot certify delivery. Keep this decision stable through the transaction
+     * and fence changes against provider handoff. Use preloaded evidence without remote I/O.
+     */
+    boolean deliveryReconciled(Window window);
+
     record Window(UUID restoreId, UUID snapshotId, UUID lineageId, UUID evidenceId, Scope scope,
                   long after, long through) {
         public Window {

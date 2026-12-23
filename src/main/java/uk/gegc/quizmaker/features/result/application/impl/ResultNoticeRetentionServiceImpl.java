@@ -158,8 +158,12 @@ public class ResultNoticeRetentionServiceImpl implements ResultNoticeRetention {
         long position = checkpoint.map(Checkpoint::position).orElse(window.after());
         ResultEventException.require(position >= window.after() && position <= window.through()
                 && checkpoint.map(c -> c.binding().equals(binding)).orElse(true), CORRUPT);
+        var cancellation = checkpoint.map(Checkpoint::cancellationCommand);
         if (position == window.through()) {
-            if (checkpoint.isEmpty()) store.advance(restoreId, new Checkpoint(binding, position));
+            ResultEventException.require(cancellation.isEmpty(), CORRUPT);
+            if (checkpoint.isEmpty()) {
+                store.saveCheckpoint(restoreId, checkpoint, new Checkpoint(binding, position, null, null));
+            }
             return ReplayStep.COMPLETE;
         }
 
@@ -168,25 +172,36 @@ public class ResultNoticeRetentionServiceImpl implements ResultNoticeRetention {
         ResultEventException.require(entry != null && entry.position() == next && entry.change() != null, UNAVAILABLE);
         var change = entry.change();
         var command = change.command();
+        var target = command.target();
         ResultEventException.require(command.scope().equals(scope) && !change.erasedAt().isAfter(now())
-                && due(command.target(), change.erasedAt()), CORRUPT);
-        var grant = grant(scope, Action.REPLAY, command.target());
+                && due(target, change.erasedAt()), CORRUPT);
+        var grant = grant(scope, Action.REPLAY, target);
         requireReplayGrant(grant);
         var prior = store.change(command.id());
+        ResultEventException.require(cancellation.isEmpty() || (target.kind() == Kind.RECIPIENT
+                && cancellation.filter(command.id()::equals).isPresent() && prior.isPresent()), CORRUPT);
+        UUID afterDelivery = null;
         if (prior.isPresent()) {
             ResultEventException.require(prior.get().equals(change), CORRUPT);
-        } else {
-            // A missing diagnostic claim does not prove that an older delivery was never
-            // sent. Require independent reconciliation before opening a sendable snapshot.
-            if (command.target().diagnostic() && !store.replayDeliveryIsClosed(command)) {
-                return ReplayStep.WAITING;
+            if (target.kind() == Kind.RECIPIENT) {
+                afterDelivery = closePage(scope.recipient(), checkpoint.map(Checkpoint::afterDelivery).orElse(null),
+                        MAX_PAGE).nextDelivery();
             }
-            boolean valid = entry.verifiedAbsent() ? store.absent(command) : store.matches(command);
-            ResultEventException.require(valid, CORRUPT);
-            commit(change, grant, true);
+        } else {
+            if (target.diagnostic() && !store.replayDeliveryIsClosed(command)) {
+                if (!store.closeSuppressedReplayDelivery(command)) return ReplayStep.WAITING;
+                ResultEventException.require(store.replayDeliveryIsClosed(command), CORRUPT);
+            }
+            // Verified absence describes the original snapshot. Independent delivery
+            // reconciliation can materialize the exact diagnostic record before replay.
+            boolean present = (!entry.verifiedAbsent() || target.diagnostic()) && store.matches(command);
+            ResultEventException.require(present || (entry.verifiedAbsent() && store.absent(command)), CORRUPT);
+            afterDelivery = commit(change, grant, true);
         }
-        store.advance(restoreId, new Checkpoint(binding, next));
-        return next == window.through() ? ReplayStep.COMPLETE : ReplayStep.ADVANCED;
+        var updated = afterDelivery == null ? new Checkpoint(binding, next, null, null)
+                : new Checkpoint(binding, position, command.id(), afterDelivery);
+        store.saveCheckpoint(restoreId, checkpoint, updated);
+        return updated.position() == window.through() ? ReplayStep.COMPLETE : ReplayStep.ADVANCED;
     }
 
     @Override public Progress progress(Command command) {
@@ -221,15 +236,16 @@ public class ResultNoticeRetentionServiceImpl implements ResultNoticeRetention {
         }
     }
 
-    private void commit(Change change, Grant grant, boolean replay) {
+    private UUID commit(Change change, Grant grant, boolean replay) {
         store.erase(change);
         var command = change.command();
         var scope = command.scope();
+        UUID afterDelivery = null;
         if (command.target().kind() == Kind.NOTICE) {
             store.deliveryForNotice(scope.recipient(), command.target().id())
                     .ifPresent(delivery -> store.cancelSuppressed(scope.recipient(), List.of(delivery)));
         } else if (command.target().kind() == Kind.RECIPIENT) {
-            closePage(scope.recipient(), null, MAX_PAGE);
+            afterDelivery = closePage(scope.recipient(), null, MAX_PAGE).nextDelivery();
         }
         store.record(change);
         audit.record(new ExecutionAudit.Fact(replay ? UUID.randomUUID() : command.id(),
@@ -237,6 +253,7 @@ public class ResultNoticeRetentionServiceImpl implements ResultNoticeRetention {
                 ExecutionAudit.Purpose.GOVERNANCE, ExecutionAudit.Resource.NOTIFICATION, command.target().id(),
                 ExecutionAudit.Operation.ENFORCE_RETENTION, ExecutionAudit.Outcome.APPLIED, command.id(),
                 grant.policyVersion(), grant.auditUntil()));
+        return afterDelivery;
     }
 
     private Grant grant(Scope scope, Action action, Target target) {

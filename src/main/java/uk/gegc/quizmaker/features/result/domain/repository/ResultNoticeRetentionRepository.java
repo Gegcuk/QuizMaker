@@ -10,7 +10,12 @@ import uk.gegc.quizmaker.features.result.application.ResultNoticeRetention.Targe
 
 public interface ResultNoticeRetentionRepository {
     record Candidate(UUID deliveryId, Target target) {}
-    record Checkpoint(String binding, long position) {
+    record Checkpoint(String binding, long position, UUID cancellationCommand, UUID afterDelivery) {
+        public Checkpoint {
+            if ((cancellationCommand == null) != (afterDelivery == null)) {
+                throw new IllegalArgumentException("Incomplete notification replay cursor");
+            }
+        }
         @Override public String toString() { return "ResultNoticeCheckpoint[redacted]"; }
     }
 
@@ -20,6 +25,7 @@ public interface ResultNoticeRetentionRepository {
     boolean matches(Command command);
     boolean absent(Command command);
     boolean replayDeliveryIsClosed(Command command);
+    boolean closeSuppressedReplayDelivery(Command command);
     Optional<UUID> deliveryForNotice(UUID recipient, UUID eventId);
     List<UUID> deliveryPage(UUID recipient, UUID after, int limit);
     int cancelSuppressed(UUID recipient, List<UUID> deliveries);
@@ -31,5 +37,5 @@ public interface ResultNoticeRetentionRepository {
     default Optional<Checkpoint> checkpoint(UUID restoreId) {
         return Optional.ofNullable(checkpoints(List.of(restoreId)).get(restoreId));
     }
-    void advance(UUID restoreId, Checkpoint checkpoint);
+    void saveCheckpoint(UUID restoreId, Optional<Checkpoint> previous, Checkpoint checkpoint);
 }

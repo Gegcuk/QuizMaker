@@ -53,7 +53,7 @@ public class ResultNoticeIntake {
         var recipient = target.recipient();
         ResultEventException.require(event.kind() == Kind.TOTAL_SCORE_CHANGED && target.mailGroupId() != null, CORRUPT);
         notices.lockRecipient(recipient.userId());
-        if (!retention.available(recipient.userId(), event.id())) return Receipt.INELIGIBLE;
+        if (!retention.deliveryAvailable(recipient.userId(), event.id())) return Receipt.INELIGIBLE;
         if (notices.processed(event.id())) return Receipt.ALREADY_PROCESSED;
         var enabled = mail.enabledSince(recipient.userId(), Channel.SCORE);
         var previous = mail.latest(recipient.userId(), Channel.SCORE, target.mailGroupId());
@@ -93,7 +93,9 @@ public class ResultNoticeIntake {
     Receipt store(ResultNotificationEvent event, Recipient recipient, ResultNoticeEventFacts.Fact fact) {
         Channel channel = mailChannel(event.kind());
         notices.lockRecipient(recipient.userId());
-        if (!retention.available(recipient.userId(), event.id())) return Receipt.INELIGIBLE;
+        boolean available = channel == null ? retention.available(recipient.userId(), event.id())
+                : retention.deliveryAvailable(recipient.userId(), event.id());
+        if (!available) return Receipt.INELIGIBLE;
         if (notices.processed(event.id())) return Receipt.ALREADY_PROCESSED;
         notices.saveNotice(recipient, new Notice(event.id(), recipient.attemptId(), event.targetId(),
                 event.kind(), event.occurredAt(), null), fact == null ? null : fact.clarifiedEventId());

@@ -439,13 +439,25 @@ scope and declare unknown or incompletely classified scopes unavailable. Its win
 the installation, exact scope, snapshot, lineage, restore identity and authenticated
 commit history. Missing context or a gap keeps notification reads, intake and provider
 handoff closed for that scope. A verified empty window still needs a committed checkpoint.
-Replay checks the exact stored reference and version or independently verified snapshot
-absence. A missing diagnostic claim can belong to a delivery that was still pending in
-the snapshot. Diagnostic replay requires a closed parent at the captured version and
-completion time, with any manual send opportunity resolved. It leaves the checkpoint
-pending while the original delivery outcome needs reconciliation. It commits the action
-and checkpoint together and retains the original erasure time. Command timestamps
-must already have the microsecond precision used by the stored evidence.
+A completed erasure window allows permitted in-app reads and provider status lookups for
+existing handoffs. Mail intake, reservation and handoff also require independent evidence
+that delivery and intake facts for that same restore window have been reconciled. A mail item pending in the
+snapshot can already have been accepted by the provider. Empty or unrelated erasure
+history does not verify that outcome. Fence changes to delivery evidence against handoff.
+
+Replay checks the exact stored reference and version. Positive evidence of absence
+describes the original snapshot. If delivery reconciliation reconstructs the precise
+diagnostic record, replay can remove it after checking the current binding and completion
+time. A missing claim can belong to a delivery that was still pending in the snapshot.
+Diagnostic replay requires a closed parent at the captured version and completion time,
+with any manual send opportunity resolved. A mismatch leaves the scope closed.
+
+V216 records the recipient cancellation cursor with the restore checkpoint. Each page
+commits with its cursor, and the history position advances after the last page. An older
+checkpoint that already passed a recipient suppression can close an exact dependent
+delivery when its committed suppression proves the recorded cancellation time. Keep the
+mail subsystem fenced during active restore and migration. Replay retains original erasure
+times. Command timestamps use the microsecond precision of the stored evidence.
 See [deletion coverage](durability-and-recovery.md#deletion-coverage).
 
 The default application has no managed retention or production restore adapter. Activation

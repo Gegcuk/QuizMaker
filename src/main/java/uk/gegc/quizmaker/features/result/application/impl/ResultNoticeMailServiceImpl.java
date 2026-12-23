@@ -198,7 +198,7 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
     }
 
     private Reservation reserve(ResultNoticeMail work, boolean manual) {
-        ResultEventException.require(retention.available(work.recipientId(), work.eventId()), UNAVAILABLE);
+        ResultEventException.require(retention.deliveryAvailable(work.recipientId(), work.eventId()), UNAVAILABLE);
         UUID actor = null;
         if (manual) {
             actor = authenticated();
@@ -232,7 +232,7 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
         }
         var now = clock.instant();
         var operator = mail.manualActor(work.id());
-        if (!retention.available(work.recipientId(), work.eventId()) || !stillEligible(work) || operator.filter(actor -> !operatorGranted(work, actor)).isPresent()) {
+        if (!retention.deliveryAvailable(work.recipientId(), work.eventId()) || !stillEligible(work) || operator.filter(actor -> !operatorGranted(work, actor)).isPresent()) {
             return stopBeforeHandoff(work, work.cancelBeforeHandoff(now), now);
         }
         try {
@@ -299,7 +299,7 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
     }
 
     private Handoff prepareHandoff(ResultNoticeMail work, ResultNoticeEventFacts.Fact fact, Instant now) {
-        if (!retention.available(work.recipientId(), fact.event().id())) {
+        if (!retention.deliveryAvailable(work.recipientId(), fact.event().id())) {
             return stopBeforeHandoff(work, work.cancelBeforeHandoff(now), now);
         }
         if (mail.manualActor(work.id()).isEmpty() && work.expired(now)) {
@@ -431,6 +431,8 @@ public class ResultNoticeMailServiceImpl implements ResultNoticeMailService {
 
     private ResultNoticeMail findForReconciliation(UUID id) {
         var work = find(id);
+        // Status lookup for an existing handoff can help establish delivery evidence.
+        // It cannot reserve a new claim or hand a message to the provider.
         retention.requireReady(work.recipientId());
         return work;
     }

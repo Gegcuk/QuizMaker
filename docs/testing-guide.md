@@ -3629,6 +3629,20 @@ Known pending deliveries must close on the original suppression clock and become
 eligible for diagnostics cleanup after 90 days. Uncertain handoffs remain protected.
 Reject sub-microsecond notice and claim targets before repository work.
 
+Cover different restore gates with pending-mail snapshots from before provider acceptance.
+Exercise both an empty erasure history and an unrelated erasure. Verify that completed
+erasure replay allows permitted reads while mail stays unavailable until trusted evidence
+certifies the exact restored queue. After reconciliation, a fresh eligible notice can send
+and the accepted delivery stays closed.
+
+Replay recipient suppression over more than 100 deliveries. Verify the persisted cursor
+after the first page, rollback after a reached checkpoint write, and the original
+cancellation time on the last delivery before its diagnostic record is removed. Exercise
+the V215 checkpoint shape and preserve its position when migrating to V216. Restore a
+pending snapshot whose diagnostics were absent, apply its confirmed terminal delivery
+facts, and verify that both claim and delivery detail replay succeed when the current
+version matches. A changed completion time keeps replay pending.
+
 ## Durable first-release events (#837)
 
 On JDK 17, run `ResultNotificationEventTest` first, then

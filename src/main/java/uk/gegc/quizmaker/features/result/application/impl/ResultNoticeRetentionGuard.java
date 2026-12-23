@@ -47,7 +47,7 @@ public class ResultNoticeRetentionGuard {
         return windows.stream().allMatch(window -> {
             var checkpoint = checkpoints.get(window.restoreId());
             return checkpoint != null && checkpoint.binding().equals(binding(window))
-                    && checkpoint.position() == window.through();
+                    && checkpoint.position() == window.through() && checkpoint.cancellationCommand() == null;
         });
     }
 
@@ -55,8 +55,23 @@ public class ResultNoticeRetentionGuard {
         ResultEventException.require(complete(windows(recipient)), UNAVAILABLE);
     }
 
+    void requireDeliveryReady(UUID recipient) {
+        var windows = windows(recipient);
+        ResultEventException.require(complete(windows)
+                && windows.stream().allMatch(window -> control.orElseThrow().deliveryReconciled(window)), UNAVAILABLE);
+    }
+
     boolean available(UUID recipient, UUID eventId) {
         requireReady(recipient);
+        return visible(recipient, eventId);
+    }
+
+    boolean deliveryAvailable(UUID recipient, UUID eventId) {
+        requireDeliveryReady(recipient);
+        return visible(recipient, eventId);
+    }
+
+    private boolean visible(UUID recipient, UUID eventId) {
         if (managed) {
             ResultEventException.require(authority.isPresent()
                     && authority.orElseThrow().displayAllowed(recipient, eventId), UNAVAILABLE);

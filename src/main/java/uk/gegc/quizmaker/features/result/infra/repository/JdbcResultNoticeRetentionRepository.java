@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.result.infra.repository;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -153,6 +154,24 @@ public class JdbcResultNoticeRetentionRepository implements ResultNoticeRetentio
                 """.formatted(delivery, eventMatch, TERMINAL), parameters(command));
     }
 
+    @Override public boolean closeSuppressedReplayDelivery(Command command) {
+        // A V215 checkpoint could already have passed a recipient suppression after just
+        // its first page. Finish an exact dependent delivery using that committed marker.
+        var target = command.target();
+        boolean claim = target.kind() == Kind.CLAIM_DETAIL;
+        UUID delivery = claim ? target.reference() : target.id();
+        String eventMatch = claim ? "" : " AND m.event_id=UUID_TO_BIN(:reference)";
+        boolean matches = exists("""
+                SELECT EXISTS(SELECT 1 FROM result_notice_mail m
+                    %s
+                    WHERE m.id=UUID_TO_BIN(:delivery) AND m.recipient_id=UUID_TO_BIN(:recipient)
+                        AND m.source_version=:version AND m.ended_at IS NULL %s
+                        AND m.state IN ('PENDING','CLAIMED') AND %s = :at)
+                """.formatted(SUPPRESSION_JOINS, eventMatch, SUPPRESSED_AT),
+                parameters(command).addValue("delivery", delivery.toString()));
+        return matches && cancelSuppressed(command.scope().recipient(), List.of(delivery)) == 1;
+    }
+
     @Override public Optional<UUID> deliveryForNotice(UUID recipient, UUID eventId) {
         return jdbc.query("""
                 SELECT BIN_TO_UUID(id) delivery FROM result_notice_mail
@@ -275,31 +294,43 @@ public class JdbcResultNoticeRetentionRepository implements ResultNoticeRetentio
         var parameters = new MapSqlParameterSource();
         var keys = binaryKeys("restore", restoreIds, parameters);
         return jdbc.query("""
-                SELECT BIN_TO_UUID(restore_id) restore_id,window_binding,applied_position
+                SELECT BIN_TO_UUID(restore_id) restore_id,window_binding,applied_position,
+                       BIN_TO_UUID(cancellation_command) cancellation_command,BIN_TO_UUID(after_delivery) after_delivery
                 FROM result_notice_restore_checkpoint WHERE restore_id IN (
                 """ + keys + ")", parameters, rows -> {
             var checkpoints = new HashMap<UUID, Checkpoint>();
             while (rows.next()) {
-                checkpoints.put(uuid(rows, "restore_id"), new Checkpoint(rows.getString(2), rows.getLong(3)));
+                checkpoints.put(uuid(rows, "restore_id"), new Checkpoint(rows.getString("window_binding"),
+                        rows.getLong("applied_position"), uuid(rows, "cancellation_command"), uuid(rows, "after_delivery")));
             }
             return checkpoints;
         });
     }
 
-    @Override public void advance(UUID restoreId, Checkpoint checkpoint) {
-        var parameters = Map.of("id", restoreId.toString(), "binding", checkpoint.binding(), "position", checkpoint.position());
-        if (jdbc.update("""
-                INSERT INTO result_notice_restore_checkpoint VALUES (UUID_TO_BIN(:id),:binding,:position)
-                AS incoming ON DUPLICATE KEY UPDATE applied_position=IF(
-                    result_notice_restore_checkpoint.window_binding=incoming.window_binding
-                    AND result_notice_restore_checkpoint.applied_position < incoming.applied_position,
-                    incoming.applied_position, result_notice_restore_checkpoint.applied_position)
-                """, parameters) == 0) {
-            throw new IllegalStateException("Notification recovery checkpoint did not advance");
+    @Override public void saveCheckpoint(UUID restoreId, Optional<Checkpoint> previous, Checkpoint checkpoint) {
+        var parameters = new MapSqlParameterSource("id", restoreId.toString())
+                .addValue("binding", checkpoint.binding()).addValue("position", checkpoint.position())
+                .addValue("command", Objects.toString(checkpoint.cancellationCommand(), null))
+                .addValue("delivery", Objects.toString(checkpoint.afterDelivery(), null));
+        if (previous.isEmpty()) {
+            jdbc.update("""
+                    INSERT INTO result_notice_restore_checkpoint
+                        (restore_id,window_binding,applied_position,cancellation_command,after_delivery)
+                    VALUES (UUID_TO_BIN(:id),:binding,:position,UUID_TO_BIN(:command),UUID_TO_BIN(:delivery))
+                    """, parameters);
+            return;
         }
-        if (checkpoint(restoreId).filter(checkpoint::equals).isEmpty()) {
-            throw new IllegalStateException("Notification recovery checkpoint binding changed");
-        }
+
+        var prior = previous.orElseThrow();
+        int updated = jdbc.update("""
+                UPDATE result_notice_restore_checkpoint
+                SET applied_position=:position,cancellation_command=UUID_TO_BIN(:command),after_delivery=UUID_TO_BIN(:delivery)
+                WHERE restore_id=UUID_TO_BIN(:id) AND window_binding=:binding AND applied_position=:priorPosition
+                    AND cancellation_command<=>UUID_TO_BIN(:priorCommand) AND after_delivery<=>UUID_TO_BIN(:priorDelivery)
+                """, parameters.addValue("priorPosition", prior.position())
+                .addValue("priorCommand", Objects.toString(prior.cancellationCommand(), null))
+                .addValue("priorDelivery", Objects.toString(prior.afterDelivery(), null)));
+        if (updated != 1) throw new IllegalStateException("Notification recovery checkpoint changed");
     }
 
     private static String binaryKeys(String prefix, List<UUID> ids, MapSqlParameterSource parameters) {
