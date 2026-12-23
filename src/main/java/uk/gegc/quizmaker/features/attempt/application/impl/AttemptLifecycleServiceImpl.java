@@ -63,6 +63,11 @@ public class AttemptLifecycleServiceImpl implements AttemptLifecycleService {
     }
 
     @Override
+    public boolean startedInCurrentTransaction(UUID attemptId) {
+        return UncommittedAttemptStarts.contains(attemptId);
+    }
+
+    @Override
     public LifecycleRead read(LifecycleReference reference) {
         if (reference == LifecycleReference.Legacy.NO_TARGET_STATE) {
             record("read", "legacy", null);

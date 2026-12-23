@@ -20,6 +20,9 @@ public interface AttemptLifecycleService {
     /** Creates an ungraded state inside the caller's transaction that also binds its activity policy. */
     LifecycleState initializeUngraded(UUID attemptId);
 
+    /** True only for a canonical start performed in the live caller transaction. */
+    boolean startedInCurrentTransaction(UUID attemptId);
+
     /** Ordinary snapshot read; missing target state is an error, never implicit legacy. */
     LifecycleRead read(LifecycleReference reference);
 
