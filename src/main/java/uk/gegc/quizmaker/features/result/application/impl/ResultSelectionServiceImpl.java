@@ -4,8 +4,11 @@ import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
 import org.springframework.dao.DuplicateKeyException;
@@ -75,8 +78,10 @@ public class ResultSelectionServiceImpl implements ResultSelectionService {
             var original = new Version(release.id(), resultId, 1, Disposition.RELEASED, grade.basisPoints());
             results.insertFirst(scopeId, original, grade);
             if (risk.isPresent()) results.settleRisk(grade.attemptId());
-            committed("release", "applied");
-            afterCommit(() -> releaseLag(release.releasedAt()));
+            afterCommit(() -> {
+                count("release", "applied");
+                releaseLag(release.releasedAt());
+            });
             return new Location(scopeId, scope, resultId);
         });
     }
@@ -223,7 +228,26 @@ public class ResultSelectionServiceImpl implements ResultSelectionService {
 
     private static void afterCommit(Runnable action) {
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override public void afterCommit() { action.run(); }
+            private Set<Object> laterSavepoints;
+            private boolean discarded;
+
+            @Override public void savepoint(Object savepoint) {
+                if (discarded) return;
+                if (laterSavepoints == null) laterSavepoints = Collections.newSetFromMap(new IdentityHashMap<>());
+                laterSavepoints.add(savepoint);
+            }
+
+            @Override public void savepointRollback(Object savepoint) {
+                // Only savepoints created after registration include this action's work.
+                if (laterSavepoints == null || !laterSavepoints.contains(savepoint)) {
+                    discarded = true;
+                    laterSavepoints = null;
+                }
+            }
+
+            @Override public void afterCommit() {
+                if (!discarded) action.run();
+            }
         });
     }
 

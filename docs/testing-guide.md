@@ -5049,10 +5049,13 @@ a real answer in the start transaction, exact replay after commit, same-clock 80
 corrected version. A practice publication later associated with an assignment leaves no
 selection writes. The scheduled positive control imports only after the actual worker
 commits. Telemetry assertions distinguish applied, stale and replayed versions, score ties,
-drift repair versus a clean rebuild, and first-import lag. They do not claim that a participant can enable risk mode through D38,
-that manual grading corrections are connected, or that certificate issuance and
-notifications consume the selection. There is no changed HTTP contract to verify
-through Postman for this slice.
+drift repair versus a clean rebuild, and first-import lag. A JDBC caller rolls back to
+two real MySQL savepoints and commits the outer transaction. The test verifies that
+imports and telemetry before the rollback boundary survive, while rolled-back imports,
+replays, and lag measurements are discarded. An exact retry then records one import
+and one lag measurement. Participant risk-mode activation, manual grading correction
+wiring, and selection consumers for certificates and notifications retain separate
+integration gates. The internal selection tests use the service boundary.
 
 ## Separate attempt API versions (#904)
 

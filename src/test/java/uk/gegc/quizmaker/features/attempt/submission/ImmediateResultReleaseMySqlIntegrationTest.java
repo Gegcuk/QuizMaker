@@ -660,6 +660,52 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         assertThat(count("result_selection_version")).isEqualTo(2);
     }
 
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void resultSelectionMetricsFollowSavepointRollback(boolean preserveEarlierImport) {
+        var first = fixture(2, 2, 1);
+        var earlier = results.finalizeSubmission(first.submission());
+        releases.release(first.submission());
+        var second = submitSelectionAttempt(startSelectionAttempt(earlier.quizRevisionId(), false), 2);
+        var later = results.finalizeSubmission(second.submission());
+        releases.release(second.submission());
+
+        var jdbcManager = new DataSourceTransactionManager(source);
+        var projection = reconstructedSelection(jdbcManager);
+        var transaction = AttemptTransactions.readCommitted(jdbcManager);
+        var applied = selectionCount("release", "applied");
+        var replayed = selectionCount("release", "replayed");
+        var lag = metrics.timer("quizmaker.result.selection.release.lag", "version", "1");
+        var lagMeasurements = lag.count();
+        long retained = preserveEarlierImport ? 1 : 0;
+
+        transaction.executeWithoutResult(status -> {
+            if (preserveEarlierImport) projection.projectReleased(earlier.id());
+            var beforeImport = status.createSavepoint();
+            var provisional = projection.projectReleased(later.id());
+            assertThat(sql.queryForObject("SELECT COUNT(*) FROM result_selection_version", Long.class)).isEqualTo(retained + 1);
+            var afterImport = status.createSavepoint();
+            assertThat(projection.projectReleased(later.id())).isEqualTo(provisional);
+            status.rollbackToSavepoint(afterImport);
+            status.releaseSavepoint(afterImport);
+            assertThat(sql.queryForObject("SELECT COUNT(*) FROM result_selection_version", Long.class)).isEqualTo(retained + 1);
+            status.rollbackToSavepoint(beforeImport);
+            status.releaseSavepoint(beforeImport);
+        });
+
+        assertThat(count("result_selection_version")).isEqualTo(retained);
+        org.assertj.core.api.SoftAssertions.assertSoftly(check -> {
+            check.assertThat(selectionCount("release", "applied")).as("committed imports").isEqualTo(applied + retained);
+            check.assertThat(selectionCount("release", "replayed")).as("committed replays").isEqualTo(replayed);
+            check.assertThat(lag.count()).as("committed lag measurements").isEqualTo(lagMeasurements + retained);
+        });
+
+        var committed = projection.projectReleased(later.id());
+        assertThat(projection.read(committed).orElseThrow().best().resultId()).isEqualTo(later.id());
+        assertThat(count("result_selection_version")).isEqualTo(retained + 1);
+        assertThat(selectionCount("release", "applied")).isEqualTo(applied + retained + 1);
+        assertThat(lag.count()).isEqualTo(lagMeasurements + retained + 1);
+    }
+
     @Test void resultSelectionSerializesAnExactConcurrentImportOnItsScope() throws Exception {
         var attempt = fixture(2, 2, 1);
         var result = results.finalizeSubmission(attempt.submission());
@@ -965,7 +1011,10 @@ class ImmediateResultReleaseMySqlIntegrationTest {
     }
 
     private ResultSelectionService reconstructedSelection() {
-        var independent = new DataSourceTransactionManager(source);
+        return reconstructedSelection(new DataSourceTransactionManager(source));
+    }
+
+    private ResultSelectionService reconstructedSelection(PlatformTransactionManager independent) {
         return new ResultSelectionServiceImpl(new JdbcResultSelectionRepository(named()),
                 transactional(ResultReleaseRepository.class, new JdbcResultReleaseRepository(named()), independent),
                 lifecycle, fixtureClock, independent, metrics);
