@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.learning;
 
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import uk.gegc.quizmaker.features.learning.application.impl.LearningActor;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -427,7 +428,7 @@ class LearningSessionMySqlIntegrationTest {
                         """, (row, index) -> UUID.fromString(row.getString(1)), username).stream().findFirst();
             }
         };
-        return new LearningSessionServiceImpl(store, org.mockito.Mockito.mock(uk.gegc.quizmaker.features.learning.domain.repository.LearningCommandBudget.class), identity,
+        return new LearningSessionServiceImpl(store, org.mockito.Mockito.mock(uk.gegc.quizmaker.features.learning.domain.repository.LearningCommandBudget.class), new LearningActor(identity, java.util.Optional.empty()),
                 List.of((learner, ref) -> access.get() && permitted.contains(ref)), clock, metrics, transactions);
     }
 

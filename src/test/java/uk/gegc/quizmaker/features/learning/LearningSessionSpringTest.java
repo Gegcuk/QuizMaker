@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.learning;
 
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import uk.gegc.quizmaker.features.learning.application.impl.LearningActor;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.aop.support.AopUtils;
@@ -77,7 +78,7 @@ class LearningSessionSpringTest {
         @Bean LearningSessionService sessions(LearningSessionRepository repository, AuthenticatedUserLookup users,
                 java.util.List<LearningSessionSourceVerifier> sources, SimpleMeterRegistry metrics,
                 PlatformTransactionManager manager) {
-            return new LearningSessionServiceImpl(repository, org.mockito.Mockito.mock(uk.gegc.quizmaker.features.learning.domain.repository.LearningCommandBudget.class), users, sources, Clock.fixed(TIME, ZoneOffset.UTC), metrics, manager);
+            return new LearningSessionServiceImpl(repository, org.mockito.Mockito.mock(uk.gegc.quizmaker.features.learning.domain.repository.LearningCommandBudget.class), new LearningActor(users, java.util.Optional.empty()), sources, Clock.fixed(TIME, ZoneOffset.UTC), metrics, manager);
         }
     }
 

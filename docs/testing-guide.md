@@ -2881,6 +2881,30 @@ Malformed start JSON is rejected with a valid due item present, and fresh databa
 prove that the budget, sessions and schedule are unchanged.
 Run the standard four-worker clean verification after the focused tests.
 
+## Private Learning erasure and restore (#1048)
+
+Use JDK 17, the offline fixture environment and a disposable MySQL 8.4 instance.
+
+```sh
+./mvnw -o test -Dtest=LearningRetentionMySqlIntegrationTest
+python3 tools/testing/context_benchmark.py verify --workers 4 \
+  --output /private/tmp/quizmaker-1048-verify-RUN
+```
+
+The MySQL fixture uses real publications, FSRS and custom reviews, a nested set, and the
+Learning HTTP boundaries. Compare counts for an eligible private graph before and after
+erasure, verify another learner can commit while the first graph is locked, and inject a
+failure after a reached delete to observe rollback from a separate transaction. Advance
+past a bounded batch, retry its exact step, and preserve the original audit and timestamps.
+
+Restore older committed Learning rows from a separate snapshot catalog. Load the previously
+committed erasure fact from outside the restored database, create a fresh executor, and
+exercise session resume, answer replay, and plan and set reads through the application.
+Check missing coverage, incomplete coverage, verified erasure, and explicitly verified
+empty coverage. Repeating a complete replay keeps the original erasure time and backup
+deadline. The fixture exercises forwarding and replay of local evidence without certifying
+any installation backup inventory or authorizing public activation.
+
 ## Private nested Learning sets and selections (#841)
 
 Start with `LearningSetTest`, `LearningSetOpenApiTest` and `LearningSetMySqlIntegrationTest`.

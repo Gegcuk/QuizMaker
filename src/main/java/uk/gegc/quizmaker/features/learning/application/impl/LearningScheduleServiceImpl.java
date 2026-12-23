@@ -2,9 +2,6 @@ package uk.gegc.quizmaker.features.learning.application.impl;
 
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.security.access.prepost.PreAuthorize;
-import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
-import org.springframework.security.core.context.SecurityContextHolder;
-import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.*;
 import org.springframework.transaction.support.*;
@@ -14,7 +11,6 @@ import uk.gegc.quizmaker.features.learning.domain.model.LearningSchedule.*;
 import uk.gegc.quizmaker.features.learning.domain.repository.LearningScheduleRepository;
 import uk.gegc.quizmaker.features.learning.domain.repository.LearningScheduleRepository.Key;
 import uk.gegc.quizmaker.features.learning.infra.scheduling.FsrsStateFormat;
-import uk.gegc.quizmaker.features.user.application.AuthenticatedUserLookup;
 import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
 
 import java.time.*;
@@ -29,7 +25,7 @@ import static uk.gegc.quizmaker.features.learning.domain.model.LearningScheduleE
 @PreAuthorize("isAuthenticated()")
 public class LearningScheduleServiceImpl implements LearningScheduleService {
     private final LearningScheduleRepository repository;
-    private final AuthenticatedUserLookup users;
+    private final LearningActor actor;
     private final List<LearningSessionSourceVerifier> sources;
     private final List<LearningSessionCompletionVerifier> completions;
     private final LearningSessionService sessions;
@@ -39,11 +35,11 @@ public class LearningScheduleServiceImpl implements LearningScheduleService {
     private final TransactionTemplate transaction;
     private final FsrsStateFormat format = new FsrsStateFormat();
 
-    public LearningScheduleServiceImpl(LearningScheduleRepository repository, AuthenticatedUserLookup users,
+    public LearningScheduleServiceImpl(LearningScheduleRepository repository, LearningActor actor,
             List<LearningSessionSourceVerifier> sources, List<LearningSessionCompletionVerifier> completions,
             LearningSessionService sessions, LearningSchedulingStrategy strategy, Clock clock,
             MeterRegistry metrics, PlatformTransactionManager manager) {
-        this.repository = repository; this.users = users; this.sources = List.copyOf(sources);
+        this.repository = repository; this.actor = actor; this.sources = List.copyOf(sources);
         this.completions = List.copyOf(completions); this.sessions = sessions; this.strategy = strategy;
         this.clock = clock; this.metrics = metrics;
         transaction = new TransactionTemplate(manager);
@@ -53,7 +49,7 @@ public class LearningScheduleServiceImpl implements LearningScheduleService {
     @Override public Result execute(Command command) {
         return run(operation(command), () -> {
             validate(command);
-            var key = authorize(command.source(), command.questionRevisionId());
+            var key = authorize(command.source(), command.questionRevisionId(), true);
             String input = input(command);
             UUID reservation = UUID.randomUUID();
             var receipt = repository.reserve(key, command.id(), reservation, input);
@@ -104,30 +100,31 @@ public class LearningScheduleServiceImpl implements LearningScheduleService {
             }
             verifySnapshot(key, next);
             repository.complete(key, command.id(), reservation, next);
+            actor.changed(key.learnerId());
             return new Result(next, false);
         });
     }
 
     @Override public Snapshot read(LearningSession.Source source, UUID questionRevisionId) {
         return run("read", () -> {
-            var key = authorize(source, questionRevisionId);
+            var key = authorize(source, questionRevisionId, false);
             var saved = repository.find(key).orElseThrow(() -> new LearningScheduleException(UNAVAILABLE));
             verifySnapshot(key, saved);
             return saved;
         });
     }
 
-    private Key authorize(LearningSession.Source source, UUID question) {
+    private Key authorize(LearningSession.Source source, UUID question, boolean mutation) {
         require(source != null && question != null, INVALID_INPUT);
-        var authentication = SecurityContextHolder.getContext().getAuthentication();
-        require(authentication instanceof UsernamePasswordAuthenticationToken && authentication.isAuthenticated()
-                && authentication.getPrincipal() instanceof UserDetails, UNAUTHENTICATED);
-        var principal = (UserDetails) authentication.getPrincipal();
-        String name = principal.getUsername();
-        require(name != null && !name.isBlank() && name.length() <= 50 && name.equals(authentication.getName())
-                && principal.isEnabled() && principal.isAccountNonLocked() && principal.isAccountNonExpired()
-                && principal.isCredentialsNonExpired(), UNAUTHENTICATED);
-        UUID learner = users.lockActiveUserId(name).orElseThrow(() -> new LearningScheduleException(UNAVAILABLE));
+        UUID learner;
+        try { learner = mutation ? actor.write() : actor.lock(); }
+        catch (LearningSessionException failure) {
+            throw new LearningScheduleException(switch (failure.reason()) {
+                case UNAUTHENTICATED -> UNAUTHENTICATED;
+                case PERSISTENCE_UNAVAILABLE -> PERSISTENCE_UNAVAILABLE;
+                default -> UNAVAILABLE;
+            });
+        }
         require(sources.size() == 1 && sources.get(0).allows(learner, source), SOURCE_UNAVAILABLE);
         var key = new Key(learner, source, question);
         require(repository.sourceExists(key), SOURCE_UNAVAILABLE);

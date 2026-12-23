@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.learning;
 
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import uk.gegc.quizmaker.features.learning.application.impl.LearningActor;
 import org.junit.jupiter.api.*;
 import org.springframework.aop.support.AopUtils;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
@@ -51,7 +52,7 @@ class LearningScheduleSpringTest {
                 List<LearningSessionSourceVerifier> sources, List<LearningSessionCompletionVerifier> completions,
                 LearningSessionService sessions, LearningSchedulingStrategy strategy, SimpleMeterRegistry metrics,
                 PlatformTransactionManager manager) {
-            return new LearningScheduleServiceImpl(repository, users, sources, completions, sessions, strategy,
+            return new LearningScheduleServiceImpl(repository, new LearningActor(users, java.util.Optional.empty()), sources, completions, sessions, strategy,
                     Clock.fixed(TIME, ZoneOffset.UTC), metrics, manager);
         }
     }

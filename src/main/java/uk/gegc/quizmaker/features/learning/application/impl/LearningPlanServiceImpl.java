@@ -14,7 +14,6 @@ import uk.gegc.quizmaker.features.learning.domain.model.LearningSession.Source;
 import uk.gegc.quizmaker.features.learning.domain.repository.*;
 import uk.gegc.quizmaker.features.learning.domain.repository.LearningScheduleRepository.*;
 import uk.gegc.quizmaker.features.learning.infra.scheduling.LearningPlanFormat;
-import uk.gegc.quizmaker.features.user.application.AuthenticatedUserLookup;
 import uk.gegc.quizmaker.shared.exception.*;
 import java.time.*;
 import java.time.temporal.ChronoUnit;
@@ -35,7 +34,7 @@ public class LearningPlanServiceImpl implements LearningPlanService {
     private final boolean customReviewsEnabled;
     private final LearningScheduleService fsrs;
     private final LearningSchedulingStrategy calculation;
-    private final AuthenticatedUserLookup users;
+    private final LearningActor actor;
     private final List<LearningSessionSourceVerifier> authorities;
     private final LearningCommandBudget budget;
     private final LearningDueSelectionConfig limits;
@@ -44,13 +43,13 @@ public class LearningPlanServiceImpl implements LearningPlanService {
     private final TransactionTemplate transaction;
     private final LearningPlanFormat format = new LearningPlanFormat();
     public LearningPlanServiceImpl(LearningPlanRepository plans, LearningScheduleRepository schedules,
-            LearningScheduleService fsrs, LearningSchedulingStrategy calculation, AuthenticatedUserLookup users,
+            LearningScheduleService fsrs, LearningSchedulingStrategy calculation, LearningActor actor,
             List<LearningSessionSourceVerifier> authorities, LearningCommandBudget budget, LearningDueSelectionConfig limits,
             Clock clock, MeterRegistry metrics, PlatformTransactionManager manager,
             uk.gegc.quizmaker.features.question.application.PublishedQuestionContractService bindings,LearningStudyRepository preparation,
             @org.springframework.beans.factory.annotation.Value("${quizmaker.learning.custom-reviews-enabled:false}") boolean customReviewsEnabled) {
         this.bindings=bindings; this.preparation=preparation; this.customReviewsEnabled=customReviewsEnabled;
-        this.plans=plans; this.schedules=schedules; this.fsrs=fsrs; this.calculation=calculation; this.users=users;
+        this.plans=plans; this.schedules=schedules; this.fsrs=fsrs; this.calculation=calculation; this.actor=actor;
         this.authorities=List.copyOf(authorities); this.budget=budget; this.limits=limits; this.clock=clock; this.metrics=metrics;
         transaction=new TransactionTemplate(manager); transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
     }
@@ -78,14 +77,14 @@ public class LearningPlanServiceImpl implements LearningPlanService {
             plans.save(learner,next,false); return new Acknowledgement(c.commandId(),next,null,null);
         });
     }
-    @Override public View read(UUID id) { require(id!=null,INVALID_INPUT); return run("read",() -> owned(LearningActor.lock(users),id,false)); }
+    @Override public View read(UUID id) { require(id!=null,INVALID_INPUT); return run("read",() -> owned(actor.lock(),id,false)); }
     @Override public PlanPage list(int limit,UUID after) {
-        return run("list",() -> { bound(limit); var rows=plans.plans(LearningActor.lock(users),limit+1,after);
+        return run("list",() -> { bound(limit); var rows=plans.plans(actor.lock(),limit+1,after);
             var page=rows.subList(0,Math.min(rows.size(),limit)); return new PlanPage(page,rows.size()>limit?page.get(page.size()-1).planId():null); });
     }
     @Override public VersionPage history(UUID id,int limit,long after) {
         require(id!=null && after>=0,INVALID_INPUT);
-        return run("history",() -> { bound(limit); UUID learner=LearningActor.lock(users); owned(learner,id,false);
+        return run("history",() -> { bound(limit); UUID learner=actor.lock(); owned(learner,id,false);
             var rows=plans.versions(learner,id,limit+1,after); var page=rows.subList(0,Math.min(rows.size(),limit));
             return new VersionPage(page,rows.size()>limit?page.get(page.size()-1).version():null); });
     }
@@ -192,7 +191,7 @@ public class LearningPlanServiceImpl implements LearningPlanService {
                                     Function<UUID,Acknowledgement> work) {
         String canonical=format.encode(Arrays.asList(op,input));
         return run(op,() -> {
-            UUID learner=source==null?LearningActor.lock(users):authorize(source,question);
+            UUID learner=source==null?actor.write():authorize(source,question,true);
             if(plan!=null) owned(learner,plan,false);
             budget.chargeIfNew(learner,() -> plans.receipt(learner,command).isPresent());
             var old=plans.receipt(learner,command);
@@ -200,11 +199,17 @@ public class LearningPlanServiceImpl implements LearningPlanService {
                 require(old.get().input().equals(canonical) && old.get().result().commandId().equals(command),CONFLICT);
                 var ack=old.get().result(); if(ack.plan()!=null) owned(learner,ack.plan().planId(),false); return ack;
             }
-            var ack=work.apply(learner); plans.record(learner,command,canonical,ack,now()); return ack;
+            var ack=work.apply(learner); plans.record(learner,command,canonical,ack,now());
+            actor.changed(learner);
+            return ack;
         });
     }
     private UUID authorize(Source source,UUID question) {
-        require(source!=null,INVALID_INPUT); UUID learner=LearningActor.lock(users);
+        return authorize(source, question, false);
+    }
+
+    private UUID authorize(Source source,UUID question,boolean mutation) {
+        require(source!=null,INVALID_INPUT); UUID learner=mutation ? actor.write() : actor.lock();
         require(authorities.size()==1 && authorities.get(0).allows(learner,source),SOURCE_UNAVAILABLE);
         if(question!=null) require(schedules.sourceExists(new Key(learner,source,question)),SOURCE_UNAVAILABLE);
         return learner;

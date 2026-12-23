@@ -21,7 +21,6 @@ import uk.gegc.quizmaker.features.learning.domain.model.LearningSession.Source;
 import uk.gegc.quizmaker.features.learning.domain.repository.*;
 import uk.gegc.quizmaker.features.learning.domain.repository.LearningScheduleRepository.*;
 import uk.gegc.quizmaker.features.learning.infra.scheduling.LearningPlanFormat;
-import uk.gegc.quizmaker.features.user.application.AuthenticatedUserLookup;
 import static uk.gegc.quizmaker.features.learning.domain.model.LearningSessionException.Reason.*;
 import static uk.gegc.quizmaker.features.learning.domain.model.LearningSessionException.require;
 
@@ -38,7 +37,7 @@ public class LearningCycleServiceImpl implements LearningCycleService {
     private final LearningScheduleService fsrs;
     private final LearningSessionService sessions;
     private final List<LearningSessionCompletionVerifier> completions;
-    private final AuthenticatedUserLookup users;
+    private final LearningActor actor;
     private final List<LearningSessionSourceVerifier> authorities;
     private final LearningCommandBudget budget;
     private final LearningDueSelectionConfig limits;
@@ -54,16 +53,17 @@ public class LearningCycleServiceImpl implements LearningCycleService {
         return selection.findMixed(learner,source,now(),take);
     }
     @Override public void capture(Source source,UUID question,Expected expected,UUID sessionId,boolean practice) {
-        var key=key(source,question); var current=snapshot(key,true);
+        var key=key(source,question,true); var current=snapshot(key,true);
         require(current.expected().equals(expected) && (practice || !current.completed() && !current.paused()),STALE_REVIEW);
         var session=sessions.read(sessionId);
         require(session.learnerId().equals(key.learnerId()) && (session.setId() != null || session.source().equals(source))
                 && slots.sessionContains(key,sessionId),UNAVAILABLE);
         slots.captureCycle(key,expected,sessionId);
+        actor.changed(key.learnerId());
     }
     @Override public Instant rate(Source source,UUID question,Expected expected,Rating rating,UUID command,boolean requireDue) {
         require(expected!=null && command!=null && rating!=null,INVALID_INPUT);
-        var key=key(source,question); var current=snapshot(key,true);
+        var key=key(source,question,true); var current=snapshot(key,true);
         require(current.expected().equals(expected) && !current.completed()
                 && (!requireDue || !current.dueAt().isAfter(now())),STALE_REVIEW);
         var header=slots.lockCycle(key).orElseThrow(() -> new LearningSessionException(UNAVAILABLE));
@@ -73,23 +73,25 @@ public class LearningCycleServiceImpl implements LearningCycleService {
         var at=now(); var transition=calculation.review(definition,before,rating,at,
                 stage -> store.stage(cycle.cycleId(),stage));
         store.change(key,cycle,before,transition.state(),command,rating.name(),transition.generated(),at);
+        actor.changed(key.learnerId());
         return transition.state().completed()?null:transition.state().dueAt();
     }
     @Override public void release(Source source,UUID question,Expected expected,UUID sessionId) {
-        var key=key(source,question); var current=snapshot(key,true);
+        var key=key(source,question,true); var current=snapshot(key,true);
         require(current.expected().equals(expected),STALE_REVIEW);
         var session=sessions.read(sessionId);
         require(session.learnerId().equals(key.learnerId()) && (session.setId() != null || session.source().equals(source))
                 && slots.sessionContains(key,sessionId) && completions.size()==1
                 && completions.get(0).completed(session),CONFLICT);
         slots.releaseCycle(key,expected,sessionId);
+        actor.changed(key.learnerId());
     }
     @Override public Preview preview(Source source,UUID question,String zone) {
         var key=key(source,question); snapshot(key,false); return preview(key,zone);
     }
     @Override public Acknowledgement confirm(UUID command,Preview preview,boolean confirmed) {
         require(command!=null && preview!=null && confirmed,INVALID_INPUT);
-        var key=key(preview.source(),preview.questionRevisionId());
+        var key=key(preview.source(),preview.questionRevisionId(),true);
         String input=format.encode(Arrays.asList("timezone",preview));
         budget.chargeIfNew(key.learnerId(),() -> {
             if(plans.receipt(key.learnerId(),command).isPresent()) return true;
@@ -115,7 +117,9 @@ public class LearningCycleServiceImpl implements LearningCycleService {
                 preview.nextDueAt(),preview.timeZone(),before.completed());
         store.change(key,cycle,before,after,command,"TIMEZONE",null,now());
         var result=new Acknowledgement(command,null,null,custom(key));
-        plans.record(key.learnerId(),command,input,result,now()); return result;
+        plans.record(key.learnerId(),command,input,result,now());
+        actor.changed(key.learnerId());
+        return result;
     }
     private Preview preview(Key key,String zone) {
         require(zone!=null,INVALID_INPUT);
@@ -143,13 +147,21 @@ public class LearningCycleServiceImpl implements LearningCycleService {
     private Definition definition(Key key,Cycle cycle) { return plans.version(key.learnerId(),cycle.planId(),cycle.planVersion())
             .orElseThrow(() -> new LearningSessionException(CORRUPT)).definition(); }
     private Key key(Source source,UUID question) {
-        require(question!=null,INVALID_INPUT); var key=new Key(authorize(source),source,question);
+        return key(source, question, false);
+    }
+
+    private Key key(Source source,UUID question,boolean mutation) {
+        require(question!=null,INVALID_INPUT); var key=new Key(authorize(source,mutation),source,question);
         require(slots.sourceExists(key),SOURCE_UNAVAILABLE); return key;
     }
     private UUID authorize(Source source) {
+        return authorize(source, false);
+    }
+
+    private UUID authorize(Source source,boolean mutation) {
         require(TransactionSynchronizationManager.isActualTransactionActive() && !TransactionSynchronizationManager.isCurrentTransactionReadOnly()
                 && Objects.equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel(),TransactionDefinition.ISOLATION_READ_COMMITTED),UNSUPPORTED_TRANSACTION);
-        require(source!=null,INVALID_INPUT); UUID learner=LearningActor.lock(users);
+        require(source!=null,INVALID_INPUT); UUID learner=mutation ? actor.write() : actor.lock();
         require(authorities.size()==1 && authorities.get(0).allows(learner,source),SOURCE_UNAVAILABLE); return learner;
     }
     private Instant now() { return clock.instant().truncatedTo(ChronoUnit.MICROS); }

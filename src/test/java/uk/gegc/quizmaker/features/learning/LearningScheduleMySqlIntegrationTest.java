@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.learning;
 
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import uk.gegc.quizmaker.features.learning.application.impl.LearningActor;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -95,7 +96,7 @@ class LearningScheduleMySqlIntegrationTest {
                         (r, n) -> UUID.fromString(r.getString(1)), name).stream().findFirst();
             }
         };
-        sessions = new LearningSessionServiceImpl(new JdbcLearningSessionRepository(new NamedParameterJdbcTemplate(sql)), org.mockito.Mockito.mock(uk.gegc.quizmaker.features.learning.domain.repository.LearningCommandBudget.class), users,
+        sessions = new LearningSessionServiceImpl(new JdbcLearningSessionRepository(new NamedParameterJdbcTemplate(sql)), org.mockito.Mockito.mock(uk.gegc.quizmaker.features.learning.domain.repository.LearningCommandBudget.class), new LearningActor(users, java.util.Optional.empty()),
                 List.of(this::allows), Clock.fixed(TIME, ZoneOffset.UTC), metrics, manager);
         schedules = schedules(repository, Clock.fixed(TIME.plusNanos(789), ZoneOffset.UTC));
         login("anna");
@@ -382,7 +383,7 @@ class LearningScheduleMySqlIntegrationTest {
         rejected(() -> schedules.execute(restart(initial)), ACTIVE_SESSION);
         var release = new Release(1, UUID.randomUUID(), ref(revision), question(0), initial.expected(), session.id());
         rejected(() -> schedules.execute(release), SESSION_INCOMPLETE);
-        var noCompletionAdapter = new LearningScheduleServiceImpl(repository, users, List.of(this::allows), List.of(), sessions,
+        var noCompletionAdapter = new LearningScheduleServiceImpl(repository, new LearningActor(users, java.util.Optional.empty()), List.of(this::allows), List.of(), sessions,
                 new FsrsSchedulingStrategyImpl(), Clock.fixed(TIME, ZoneOffset.UTC), metrics, manager);
         rejected(() -> noCompletionAdapter.execute(release), SESSION_INCOMPLETE);
         // Explicit fixture for the separately owned #650 completion contract, not a lifecycle write.
@@ -790,7 +791,7 @@ class LearningScheduleMySqlIntegrationTest {
             @Override public Optional<UUID> lockActiveUserId(String name) { throw new AssertionError("selection must not lock identity"); }
         };
         return new LearningDueSelectionServiceImpl(new JdbcLearningDueSelectionRepository(new NamedParameterJdbcTemplate(sql)),
-                identities, List.of(this::allows), config, clock, metrics, manager);
+                new LearningActor(identities, Optional.empty()), List.of(this::allows), config, clock, metrics, manager);
     }
     static LearningDueSelectionService.Select select(LearningSession.Source ref, int size, LearningDueSelection.Cursor after) {
         return new LearningDueSelectionService.Select(1, ref, size, after);
@@ -807,7 +808,7 @@ class LearningScheduleMySqlIntegrationTest {
     }
 
     LearningScheduleService schedules(JdbcLearningScheduleRepository store, Clock clock) {
-        return new LearningScheduleServiceImpl(store, users, List.of(this::allows),
+        return new LearningScheduleServiceImpl(store, new LearningActor(users, java.util.Optional.empty()), List.of(this::allows),
                 List.of(session -> completedSessions.contains(session.id())), sessions,
                 new FsrsSchedulingStrategyImpl(), clock, metrics, manager);
     }

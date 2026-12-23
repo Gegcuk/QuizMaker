@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.learning;
 
 import io.micrometer.core.instrument.MeterRegistry;
+import uk.gegc.quizmaker.features.learning.application.impl.LearningActor;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.*;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
@@ -43,7 +44,7 @@ class LearningHistorySelectionTest {
         service = service(metrics);
     }
     LearningHistorySelectionService service(MeterRegistry meter) {
-        return new LearningHistorySelectionServiceImpl(users,List.of(access),List.of(mistakes),List.of(unseen),config,
+        return new LearningHistorySelectionServiceImpl(new LearningActor(users, java.util.Optional.empty()),List.of(access),List.of(mistakes),List.of(unseen),config,
                 Clock.fixed(TIME.plusNanos(123),ZoneOffset.UTC),meter,manager);
     }
     @AfterEach void clear() { SecurityContextHolder.clearContext(); TransactionSynchronizationManager.clear(); metrics.close(); }
@@ -119,7 +120,7 @@ class LearningHistorySelectionTest {
         }
     }
     @Test void missingAdapterIsUnavailableAndFailuresAreSanitizedBeforeTransactionProxy() {
-        var absent=new LearningHistorySelectionServiceImpl(users,List.of(access),List.of(),List.of(),config,
+        var absent=new LearningHistorySelectionServiceImpl(new LearningActor(users, java.util.Optional.empty()),List.of(access),List.of(),List.of(),config,
                 Clock.fixed(TIME,ZoneOffset.UTC),metrics,manager);
         assertThat(absent.select(request(Mode.INCORRECT_ONLY,1,null)).availability()).isEqualTo(Availability.SOURCE_UNAVAILABLE);
         when(mistakes.mistakes(ANNA,SOURCE,-1,2)).thenThrow(new IllegalStateException("private-answer-token"));

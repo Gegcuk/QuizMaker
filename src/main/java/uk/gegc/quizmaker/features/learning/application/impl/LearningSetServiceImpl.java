@@ -13,7 +13,6 @@ import uk.gegc.quizmaker.features.learning.domain.model.LearningSet.*;
 import uk.gegc.quizmaker.features.learning.domain.model.LearningSession.Source;
 import uk.gegc.quizmaker.features.learning.domain.repository.*;
 import uk.gegc.quizmaker.features.learning.infra.scheduling.LearningPlanFormat;
-import uk.gegc.quizmaker.features.user.application.AuthenticatedUserLookup;
 import uk.gegc.quizmaker.shared.exception.*;
 import java.nio.charset.StandardCharsets;
 import java.time.*;
@@ -28,7 +27,7 @@ import static uk.gegc.quizmaker.features.learning.domain.model.LearningSessionEx
 @PreAuthorize("isAuthenticated()")
 public class LearningSetServiceImpl implements LearningSetService {
     private final LearningSetRepository repository;
-    private final AuthenticatedUserLookup users;
+    private final LearningActor actor;
     private final List<LearningSessionSourceVerifier> sources;
     private final LearningCommandBudget budget;
     private final LearningDueSelectionConfig limits;
@@ -38,12 +37,12 @@ public class LearningSetServiceImpl implements LearningSetService {
     private final LearningPlanFormat format=new LearningPlanFormat();
     private final boolean custom;
 
-    public LearningSetServiceImpl(LearningSetRepository repository, AuthenticatedUserLookup users,
+    public LearningSetServiceImpl(LearningSetRepository repository, LearningActor actor,
             List<LearningSessionSourceVerifier> sources, LearningCommandBudget budget,
             LearningDueSelectionConfig limits, Clock clock, MeterRegistry metrics, PlatformTransactionManager manager,
             @Value("${quizmaker.learning.custom-plans-enabled:false}") boolean customPlans,
             @Value("${quizmaker.learning.custom-reviews-enabled:false}") boolean customReviews) {
-        this.repository=repository; this.users=users; this.sources=List.copyOf(sources); this.budget=budget;
+        this.repository=repository; this.actor=actor; this.sources=List.copyOf(sources); this.budget=budget;
         this.limits=limits; this.clock=clock; this.metrics=metrics; custom=customPlans && customReviews;
         transaction=new TransactionTemplate(manager); transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
     }
@@ -73,12 +72,12 @@ public class LearningSetServiceImpl implements LearningSetService {
     }
     @Override public View read(UUID setId) {
         require(setId!=null,INVALID_INPUT);
-        return run("read",false,() -> { UUID learner=LearningActor.lock(users); repository.lockGraph(learner,false); return owned(learner,setId,false); });
+        return run("read",false,() -> { UUID learner=actor.lock(); repository.lockGraph(learner,false); return owned(learner,setId,false); });
     }
     @Override public SetPage list(int limit,UUID after) {
         bound(limit);
         return run("list",false,() -> {
-            UUID learner=LearningActor.lock(users); repository.lockGraph(learner,false);
+            UUID learner=actor.lock(); repository.lockGraph(learner,false);
             var found=repository.list(learner,limit+1,after); var page=page(found,limit);
             return new SetPage(page,found.size()>limit?page.get(page.size()-1).setId():null);
         });
@@ -87,7 +86,7 @@ public class LearningSetServiceImpl implements LearningSetService {
         bound(limit); require(setId!=null,INVALID_INPUT); Scope scope=new Scope(setId,null);
         Cursor cursor=cursor(after,scope,null);
         return run("members",false,() -> {
-            UUID learner=LearningActor.lock(users); long graph=repository.lockGraph(learner,false);
+            UUID learner=actor.lock(); long graph=repository.lockGraph(learner,false);
             owned(learner,setId,false); checkGraph(cursor,graph);
             var found=repository.members(learner,setId,limit+1,cursor==null?null:cursor.memberKey()); var page=page(found,limit);
             String next=found.size()>limit?token(new Cursor(1,scope,null,graph,null,null,null,null,page.get(page.size()-1).key())):null;
@@ -97,7 +96,7 @@ public class LearningSetServiceImpl implements LearningSetService {
     @Override public ItemPage items(Scope scope,Window window,int limit,String after) {
         bound(limit); require(scope!=null && window!=null,INVALID_INPUT); Cursor cursor=cursor(after,scope,window);
         return run("items",false,() -> {
-            UUID learner=LearningActor.lock(users); long graph=repository.lockGraph(learner,false);
+            UUID learner=actor.lock(); long graph=repository.lockGraph(learner,false);
             if(scope.setId()!=null) owned(learner,scope.setId(),false);
             else authorize(learner,new Member(Kind.QUIZ,null,scope.source(),null));
             checkGraph(cursor,graph);
@@ -113,7 +112,7 @@ public class LearningSetServiceImpl implements LearningSetService {
         require(setId != null, INVALID_INPUT);
         bound(limit);
         return run("select_due", false, () -> {
-            UUID learner = LearningActor.lock(users);
+            UUID learner = actor.lock();
             repository.lockGraph(learner, false);
             owned(learner, setId, false);
             var selected = repository.items(learner, new Scope(setId, null), Window.DUE, now(), limit, null, custom);
@@ -131,7 +130,7 @@ public class LearningSetServiceImpl implements LearningSetService {
     @Override public void requireItem(UUID setId, Source source, UUID question) {
         require(setId != null && source != null && question != null, INVALID_INPUT);
         run("select_one", false, () -> {
-            UUID learner = LearningActor.lock(users);
+            UUID learner = actor.lock();
             repository.lockGraph(learner, false);
             owned(learner, setId, false);
             authorize(learner, new Member(Kind.QUESTION, null, source, question));
@@ -144,7 +143,7 @@ public class LearningSetServiceImpl implements LearningSetService {
         require(command!=null && (op.equals("create") || setId!=null),INVALID_INPUT);
         String canonical=format.encode(Arrays.asList(op,setId,input));
         return run(op,true,() -> {
-            UUID learner=LearningActor.lock(users);
+            UUID learner=actor.write();
             if(added!=null && added.source()!=null) authorize(learner,added);
             budget.chargeIfNew(learner,() -> repository.receipt(learner,command).isPresent());
             long graph=repository.lockGraph(learner,true);
@@ -156,7 +155,9 @@ public class LearningSetServiceImpl implements LearningSetService {
             }
             require(graph<Long.MAX_VALUE,CONFLICT);
             var ack=new Acknowledgement(command,work.apply(learner),repository.advanceGraph(learner));
-            repository.record(learner,command,canonical,ack,now()); return ack;
+            repository.record(learner,command,canonical,ack,now());
+            actor.changed(learner);
+            return ack;
         });
     }
     private void authorize(UUID learner,Member member) {

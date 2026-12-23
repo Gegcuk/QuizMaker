@@ -8425,6 +8425,40 @@ authorization. Final release visits the completed form's captures once per item.
 personal data and future retention ownership apply to the new Learning evidence.
 
 <a id="learning-first-conformance"></a>
+### Private Learning erasure and replay (#1048)
+
+`LearningRetention` owns the private graph of one learner for an explicitly confirmed,
+installation-scoped request. The graph includes session and enrollment receipts, retained
+forms and history references, active and superseded schedule cycles, FSRS and custom state,
+private plans and bindings, and nested Learning sets. It preserves shared publications,
+question revisions, assessment results, publication preparation and the separate command budget.
+There is no age-based erasure. The installation must resolve protection and authorization for
+the whole graph. An active session, unsupported stored strategy or inconsistent ownership leaves
+that graph pending. Independently authorized learner graphs can proceed separately.
+
+Preview reads the graph's version and per-family counts. Confirmation binds that version.
+A private Learning mutation changes the version in its own transaction. The executor uses
+the same learner fence, applies at most one bounded row batch per step in foreign-key order,
+and commits the change, progress, receipt and execution audit together. A partially applied
+operation keeps the graph fenced until completion. An exact step retry returns the original committed receipt
+after checking current authority. A changed graph requires another preview and confirmation.
+
+The restore authority supplies verified coverage for the exact installation, snapshot,
+lineage and learner. Verified empty coverage is explicit. Missing or incomplete proof blocks
+access. A proved whole-graph erasure committed after the snapshot also covers the older
+versions in that snapshot. Reconciliation records a bounded checkpoint and opens reads and
+writes only after completing that exact window. The local database keeps the original
+working erasure timestamps and an earliest applicable backup deadline. Coverage and
+actual backup expiry need independent installation evidence under #845.
+
+The operation is internal and disabled without the installation authority and recovery
+control. Installation readiness requires `quizmaker.learning.retention-managed=true` on every
+Learning reader and writer and during recovery, upgraded writers, and an independently
+retained committed journal with completeness and lineage verification. Keep restored Learning
+unavailable until that control can identify the installation and its exact coverage. #851
+owns account-level coordination, and the existing Learning HTTP contracts and public
+activation gates remain in place.
+
 ### First single-quiz Learning conformance and activation boundary (#667)
 
 `LearningConformanceMySqlIntegrationTest` runs the production application context with

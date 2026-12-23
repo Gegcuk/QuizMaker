@@ -53,6 +53,7 @@ import uk.gegc.quizmaker.features.auth.application.AuthSessionService;
 import uk.gegc.quizmaker.features.result.application.AutomaticResultService;
 import uk.gegc.quizmaker.features.result.application.ImmediateResultReleaseService;
 import uk.gegc.quizmaker.features.learning.application.LearningHistorySelectionService;
+import uk.gegc.quizmaker.features.learning.application.impl.LearningActor;
 import uk.gegc.quizmaker.features.learning.domain.model.LearningHistorySelection;
 import uk.gegc.quizmaker.features.learning.domain.model.LearningHistorySelection.Mode;
 import uk.gegc.quizmaker.features.learning.domain.model.LearningHistorySelection.Availability;
@@ -2413,7 +2414,7 @@ class LearningConformanceMySqlIntegrationTest {
         var config=new uk.gegc.quizmaker.features.learning.config.LearningDueSelectionConfig(); config.setMaxBatchSize(20);
         var meter=new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
         try {
-            var measured=new uk.gegc.quizmaker.features.learning.application.impl.LearningHistorySelectionServiceImpl(lookup,
+            var measured=new uk.gegc.quizmaker.features.learning.application.impl.LearningHistorySelectionServiceImpl(new LearningActor(lookup, java.util.Optional.empty()),
                     List.of(new uk.gegc.quizmaker.features.learning.infra.repository.JdbcPublishedLearningSourceVerifier(jdbc)),
                     List.of(adapter),List.of(adapter),config,applicationClock,meter,new org.springframework.jdbc.datasource.DataSourceTransactionManager(observed));
             assertThatThrownBy(() -> asPrincipal(anna,() -> measured.select(historyRequest(source,Mode.UNSEEN_ONLY,0,null))))

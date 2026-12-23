@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.learning;
 
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import uk.gegc.quizmaker.features.learning.application.impl.LearningActor;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -109,8 +110,8 @@ class LearningPlanMySqlIntegrationTest {
             public Optional<UUID> lockActiveUserId(String name) { return sql.query("SELECT BIN_TO_UUID(user_id) FROM users WHERE username=? AND is_active=TRUE AND is_deleted=FALSE FOR SHARE",(r,n)->UUID.fromString(r.getString(1)),name).stream().findFirst(); }
         };
         authority=new JdbcPublishedLearningSourceVerifier(sql); schedules=new JdbcLearningScheduleRepository(new NamedParameterJdbcTemplate(sql));
-        sessions=new LearningSessionServiceImpl(new JdbcLearningSessionRepository(new NamedParameterJdbcTemplate(sql)),org.mockito.Mockito.mock(uk.gegc.quizmaker.features.learning.domain.repository.LearningCommandBudget.class),users,List.of(authority),clock,metrics,manager);
-        fsrs=new LearningScheduleServiceImpl(schedules,users,List.of(authority),List.of(s->completedSessions.contains(s.id())),sessions,new FsrsSchedulingStrategyImpl(),clock,metrics,manager);
+        sessions=new LearningSessionServiceImpl(new JdbcLearningSessionRepository(new NamedParameterJdbcTemplate(sql)),org.mockito.Mockito.mock(uk.gegc.quizmaker.features.learning.domain.repository.LearningCommandBudget.class),new LearningActor(users, java.util.Optional.empty()),List.of(authority),clock,metrics,manager);
+        fsrs=new LearningScheduleServiceImpl(schedules,new LearningActor(users, java.util.Optional.empty()),List.of(authority),List.of(s->completedSessions.contains(s.id())),sessions,new FsrsSchedulingStrategyImpl(),clock,metrics,manager);
         var rate=new LearningCommandRateConfig(); budget=new JdbcLearningCommandBudget(sql,clock,rate);
         limits=new LearningDueSelectionConfig(); limits.setMaxBatchSize(100);
         repository=new JdbcLearningPlanRepository(new NamedParameterJdbcTemplate(sql)); service=service(repository);
@@ -125,7 +126,7 @@ class LearningPlanMySqlIntegrationTest {
         assertThat(count("spaced_repetition_entry")).isZero(); assertThat(count("repetition_review_log")).isZero();
         assertThat(count("attempt_automatic_result")).isZero(); assertThat(count("attempts")).isZero(); metrics.close();
     }
-    LearningPlanService service(LearningPlanRepository store) { return new LearningPlanServiceImpl(store,schedules,fsrs,new FsrsSchedulingStrategyImpl(),users,List.of(authority),budget,limits,clock,metrics,manager,this::preparedBindings,new JdbcLearningStudyRepository(sql),false); }
+    LearningPlanService service(LearningPlanRepository store) { return new LearningPlanServiceImpl(store,schedules,fsrs,new FsrsSchedulingStrategyImpl(),new LearningActor(users, java.util.Optional.empty()),List.of(authority),budget,limits,clock,metrics,manager,this::preparedBindings,new JdbcLearningStudyRepository(sql),false); }
     // This suite starts with committed bindings. The #840 HTTP suite proves real first preparation.
     List<QuestionContractBinding> preparedBindings(UUID quiz,UUID requestedRevision) {
         assertThat(quiz).isEqualTo(ref.quizId()); assertThat(requestedRevision).isEqualTo(ref.quizRevisionId());
@@ -374,7 +375,7 @@ class LearningPlanMySqlIntegrationTest {
                 return active;
             }
         };
-        var reader=new LearningPlanServiceImpl(repository,readingSchedules,fsrs,new FsrsSchedulingStrategyImpl(),users,
+        var reader=new LearningPlanServiceImpl(repository,readingSchedules,fsrs,new FsrsSchedulingStrategyImpl(),new LearningActor(users, java.util.Optional.empty()),
                 List.of(authority),budget,limits,clock,metrics,manager,this::preparedBindings,new JdbcLearningStudyRepository(sql),false);
         var mvc=mvc(reader); var target=initial==Strategy.FSRS?Strategy.CUSTOM:Strategy.FSRS;
         var command=new LearningPlanService.Change(UUID.randomUUID(),ref,question(0),Action.SWITCH,target,before.expected(),true,
@@ -521,7 +522,7 @@ class LearningPlanMySqlIntegrationTest {
         var command=new LearningScheduleService.Rate(1,UUID.randomUUID(),ref,question(0),initial.expected(),LearningSchedule.Rating.GOOD);
         var accepted=fsrs.execute(command).snapshot();
         var custom=change(service.cycle(ref,question(0)),Strategy.CUSTOM,Action.SWITCH);
-        var restarted=new LearningScheduleServiceImpl(new JdbcLearningScheduleRepository(new NamedParameterJdbcTemplate(sql)),users,
+        var restarted=new LearningScheduleServiceImpl(new JdbcLearningScheduleRepository(new NamedParameterJdbcTemplate(sql)),new LearningActor(users, java.util.Optional.empty()),
                 List.of(authority),List.of(s->false),sessions,new FsrsSchedulingStrategyImpl(),clock,metrics,manager);
         var replay=restarted.execute(command);
         assertThat(replay.replayed()).isTrue(); assertThat(replay.snapshot()).isEqualTo(accepted);
@@ -532,7 +533,7 @@ class LearningPlanMySqlIntegrationTest {
         var p=plan("Mixed quiz"); defaults(p);
         for(int i=0;i<2;i++) fsrs.execute(new LearningScheduleService.Enroll(1,UUID.randomUUID(),ref,question(i),FsrsManifest.approved()));
         var due=new LearningDueSelectionServiceImpl(new JdbcLearningDueSelectionRepository(new NamedParameterJdbcTemplate(sql)),
-                users,List.of(authority),limits,clock,metrics,manager);
+                new LearningActor(users, java.util.Optional.empty()),List.of(authority),limits,clock,metrics,manager);
         var request=new LearningDueSelectionService.Select(1,ref,10,null);
         assertThat(due.select(request).items()).hasSize(2);
         change(service.cycle(ref,question(0)),Strategy.CUSTOM,Action.SWITCH);

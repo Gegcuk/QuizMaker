@@ -27,7 +27,6 @@ import uk.gegc.quizmaker.features.learning.domain.model.LearningSession.Source;
 import uk.gegc.quizmaker.features.learning.domain.repository.*;
 import uk.gegc.quizmaker.features.question.application.PublishedQuestionContractService;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ContractResolutionException;
-import uk.gegc.quizmaker.features.user.application.AuthenticatedUserLookup;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -42,7 +41,7 @@ import static uk.gegc.quizmaker.features.learning.domain.model.LearningSessionEx
 @Transactional(isolation = Isolation.READ_COMMITTED)
 @ConditionalOnProperty(name = "quizmaker.learning.sessions-enabled", havingValue = "true")
 public class LearningStudyServiceImpl implements LearningStudyService {
-    private final AuthenticatedUserLookup users;
+    private final LearningActor actor;
     private final List<LearningSessionSourceVerifier> authorities;
     private final LearningCommandBudget budget;
     private final LearningStudyRepository repository;
@@ -67,7 +66,7 @@ public class LearningStudyServiceImpl implements LearningStudyService {
             require(command != null && command.source() != null && command.commandId() != null
                     && command.questions() != null && !command.questions().isEmpty(), INVALID_INPUT);
             var source = command.source();
-            UUID learner = LearningActor.lock(users);
+            UUID learner = actor.write();
             require(authorities.size() == 1 && authorities.get(0).allows(learner, source), SOURCE_UNAVAILABLE);
             UUID key = command.commandId();
             budget.chargeIfNew(learner, () -> repository.enrollment(learner, key).isPresent());
@@ -93,6 +92,7 @@ public class LearningStudyServiceImpl implements LearningStudyService {
                 enrolled.add(new EnrolledItem(question, current.cycleId(), current.cycleVersion()));
             }
             repository.recordEnrollment(learner, key, source.quizRevisionId(), enrolled);
+            actor.changed(learner);
             return new Observed<>(new Enrollment(source, enrolled), "enrolled");
         });
     }
@@ -116,7 +116,7 @@ public class LearningStudyServiceImpl implements LearningStudyService {
                 require(command.questionRevisionId() == null && command.selectedPublication() == null, INVALID_INPUT);
                 require(historyMode == null || !nested && command.mode() == Mode.PRACTICE, INVALID_INPUT);
             }
-            if (nested) budget.lockForMutation(LearningActor.lock(users));
+            if (nested) budget.lockForMutation(actor.write());
             boolean newStartsAllowed = !nested || environment.getProperty("quizmaker.learning.nested-sessions-enabled", Boolean.class, false)
                     && environment.getProperty("quizmaker.learning.sets-enabled", Boolean.class, false);
             if (historyMode != null) {
@@ -284,6 +284,7 @@ public class LearningStudyServiceImpl implements LearningStudyService {
             require(command != null && command.sessionId() != null && command.commandId() != null
                     && command.expectedVersion() > 0 && command.sourceItemId() != null && command.rating() != null
                     && command.response() != null && command.response().isObject(), INVALID_INPUT);
+            actor.write();
             var session = sessions.read(command.sessionId());
             UUID learner = session.learnerId();
             LearningForm nestedForm = null;
@@ -337,6 +338,7 @@ public class LearningStudyServiceImpl implements LearningStudyService {
             var next = progress(form, position + 1, false);
             var result = new LearningReview.Acknowledgement(session.id(), command.commandId(), item.reference(), next, nextDue);
             repository.recordResponse(learner, form.id(), command.rating(), fingerprint, response, result);
+            actor.changed(learner);
             if (next.completed() && start.historySelection() == null) release(session, form);
             return new Observed<>(result, next.completed() ? "completed" : "accepted");
         });

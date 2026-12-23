@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.learning;
 
 import org.junit.jupiter.api.*;
+import uk.gegc.quizmaker.features.learning.application.impl.LearningActor;
 import org.springframework.transaction.*;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import uk.gegc.quizmaker.features.learning.application.*;
@@ -19,7 +20,7 @@ class LearningSetTest {
     final LearningDueSelectionConfig limits=new LearningDueSelectionConfig();
     final LearningSetRepository repository=mock(LearningSetRepository.class);
     final AuthenticatedUserLookup users=mock(AuthenticatedUserLookup.class);
-    final LearningSetService service=new LearningSetServiceImpl(repository,users,List.of(),mock(LearningCommandBudget.class),limits,
+    final LearningSetService service=new LearningSetServiceImpl(repository,new LearningActor(users, java.util.Optional.empty()),List.of(),mock(LearningCommandBudget.class),limits,
             Clock.fixed(Instant.EPOCH,ZoneOffset.UTC),new io.micrometer.core.instrument.simple.SimpleMeterRegistry(),mock(PlatformTransactionManager.class),true,true);
     final UUID id=UUID.randomUUID();
     final LearningSession.Source source=new LearningSession.Source(1,UUID.randomUUID(),UUID.randomUUID(),1);

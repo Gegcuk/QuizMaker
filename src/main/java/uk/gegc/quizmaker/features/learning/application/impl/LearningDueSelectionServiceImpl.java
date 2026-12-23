@@ -2,9 +2,6 @@ package uk.gegc.quizmaker.features.learning.application.impl;
 
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.security.access.prepost.PreAuthorize;
-import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
-import org.springframework.security.core.context.SecurityContextHolder;
-import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.*;
 import org.springframework.transaction.support.*;
@@ -13,7 +10,6 @@ import uk.gegc.quizmaker.features.learning.config.LearningDueSelectionConfig;
 import uk.gegc.quizmaker.features.learning.domain.model.*;
 import uk.gegc.quizmaker.features.learning.domain.model.LearningDueSelection.*;
 import uk.gegc.quizmaker.features.learning.domain.repository.LearningDueSelectionRepository;
-import uk.gegc.quizmaker.features.user.application.AuthenticatedUserLookup;
 import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
 
 import java.time.*;
@@ -27,17 +23,17 @@ import static uk.gegc.quizmaker.features.learning.domain.model.LearningScheduleE
 @PreAuthorize("isAuthenticated()")
 public class LearningDueSelectionServiceImpl implements LearningDueSelectionService {
     private final LearningDueSelectionRepository repository;
-    private final AuthenticatedUserLookup users;
+    private final LearningActor actor;
     private final List<LearningSessionSourceVerifier> sources;
     private final LearningDueSelectionConfig config;
     private final Clock clock;
     private final MeterRegistry metrics;
     private final TransactionTemplate transaction;
 
-    public LearningDueSelectionServiceImpl(LearningDueSelectionRepository repository, AuthenticatedUserLookup users,
+    public LearningDueSelectionServiceImpl(LearningDueSelectionRepository repository, LearningActor actor,
             List<LearningSessionSourceVerifier> sources, LearningDueSelectionConfig config, Clock clock,
             MeterRegistry metrics, PlatformTransactionManager manager) {
-        this.repository = repository; this.users = users; this.sources = List.copyOf(sources);
+        this.repository = repository; this.actor = actor; this.sources = List.copyOf(sources);
         this.config = config; this.clock = clock; this.metrics = metrics;
         transaction = new TransactionTemplate(manager);
         transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
@@ -110,15 +106,14 @@ public class LearningDueSelectionServiceImpl implements LearningDueSelectionServ
     }
 
     private UUID actor() {
-        var authentication = SecurityContextHolder.getContext().getAuthentication();
-        require(authentication instanceof UsernamePasswordAuthenticationToken && authentication.isAuthenticated()
-                && authentication.getPrincipal() instanceof UserDetails, UNAUTHENTICATED);
-        var principal = (UserDetails) authentication.getPrincipal();
-        String name = principal.getUsername();
-        require(name != null && !name.isBlank() && name.length() <= 50 && name.equals(authentication.getName())
-                && principal.isEnabled() && principal.isAccountNonLocked() && principal.isAccountNonExpired()
-                && principal.isCredentialsNonExpired(), UNAUTHENTICATED);
-        return users.findActiveUserId(name).orElseThrow(() -> new LearningScheduleException(UNAVAILABLE));
+        try { return actor.find(); }
+        catch (LearningSessionException failure) {
+            throw new LearningScheduleException(switch (failure.reason()) {
+                case UNAUTHENTICATED -> UNAUTHENTICATED;
+                case PERSISTENCE_UNAVAILABLE -> PERSISTENCE_UNAVAILABLE;
+                default -> UNAVAILABLE;
+            });
+        }
     }
 
     private static boolean validTime(Instant time) {
