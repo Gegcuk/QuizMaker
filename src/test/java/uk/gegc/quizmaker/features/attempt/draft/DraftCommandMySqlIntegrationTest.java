@@ -46,13 +46,23 @@ import uk.gegc.quizmaker.features.attempt.api.OfflineDraftReplayController;
 import uk.gegc.quizmaker.features.attempt.api.OfflineDraftReplayErrorHandler;
 import uk.gegc.quizmaker.features.attempt.api.OfflineFinalReplayController;
 import uk.gegc.quizmaker.features.attempt.api.OfflineFinalReplayErrorHandler;
+import uk.gegc.quizmaker.features.attempt.api.OfflinePackageDownloadController;
+import uk.gegc.quizmaker.features.attempt.api.OfflinePackageDownloadErrorHandler;
 import uk.gegc.quizmaker.features.attempt.application.*;
+import uk.gegc.quizmaker.features.attempt.application.offline.OfflineContractException;
+import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageCrypto;
+import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageStore;
+import uk.gegc.quizmaker.features.attempt.audit.application.ExecutionAuditService;
+import uk.gegc.quizmaker.features.attempt.audit.application.impl.ExecutionAuditServiceImpl;
+import uk.gegc.quizmaker.features.attempt.audit.infra.JdbcExecutionAuditRepository;
+import uk.gegc.quizmaker.features.attempt.support.OfflineRetentionTestInstallation;
 import uk.gegc.quizmaker.features.attempt.application.impl.*;
 import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageContract.Limits;
 import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageKeys;
 import uk.gegc.quizmaker.features.attempt.application.offline.OfflineReplaySequenceStore;
 import uk.gegc.quizmaker.features.attempt.config.OfflineDraftReplayProperties;
 import uk.gegc.quizmaker.features.attempt.config.OfflineFinalReplayProperties;
+import uk.gegc.quizmaker.features.attempt.config.OfflinePackageDownloadProperties;
 import uk.gegc.quizmaker.features.attempt.domain.model.command.AttemptCommands.Type;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle.Execution;
 import uk.gegc.quizmaker.features.attempt.infra.offline.AesGcmOfflinePackageCrypto;
@@ -95,6 +105,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.draft.AnswerDraft.Referen
 import uk.gegc.quizmaker.features.question.domain.model.contract.ContractVersion;
 import static uk.gegc.quizmaker.features.attempt.domain.model.draft.AnswerDraftException.Reason.*;
 import static org.assertj.core.api.Assertions.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 
 /** Real authorized publication/start, commands, receipts, storage, acceptance and submission; only external storage is fake. */
@@ -129,6 +140,8 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
         ExecutionTraceServiceImpl.class, JdbcExecutionTraceRepository.class,
         CommandReceiptServiceImpl.class, JdbcCommandReceiptRepository.class, OfflinePackageServiceImpl.class,
         JdbcOfflinePackageStore.class, JdbcOfflineReplaySequenceStore.class, AesGcmOfflinePackageCrypto.class,
+        OfflineRetentionGuard.class, JdbcOfflineRetentionRepository.class,
+        ExecutionAuditServiceImpl.class, JdbcExecutionAuditRepository.class,
         DraftCommandMySqlIntegrationTest.Config.class})
 class DraftCommandMySqlIntegrationTest {
     @ParameterizedTest @ValueSource(ints = {-1, 1, 4, 8, 2})
@@ -169,6 +182,7 @@ class DraftCommandMySqlIntegrationTest {
 
     static final String SCHEMA = "answer_drafts_" + UUID.randomUUID().toString().replace("-", "");
     static JdbcTemplate admin;
+    static DriverManagerDataSource adminSource;
     static boolean schemaCreated;
     @DynamicPropertySource static void database(DynamicPropertyRegistry p) {
         String port = System.getenv().getOrDefault("TEST_MYSQL_PORT", "3306");
@@ -177,7 +191,8 @@ class DraftCommandMySqlIntegrationTest {
         String options = "?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC&connectTimeout=5000&socketTimeout=30000";
         String user = System.getenv().getOrDefault("TEST_MYSQL_ADMIN_USERNAME", "root");
         String password = System.getenv().getOrDefault("TEST_MYSQL_ADMIN_PASSWORD", "root");
-        admin = new JdbcTemplate(new DriverManagerDataSource(base + options, user, password));
+        adminSource = new DriverManagerDataSource(base + options, user, password);
+        admin = new JdbcTemplate(adminSource);
         admin.execute("CREATE DATABASE " + SCHEMA + " CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci");
         schemaCreated = true;
         p.add("spring.datasource.url", () -> base + SCHEMA + options);
@@ -246,11 +261,13 @@ class DraftCommandMySqlIntegrationTest {
     @Autowired AttemptLifecycleService lifecycle;
     @Autowired OfflinePackageService packages;
     @Autowired OfflineReplaySequenceStore sequences;
+    @Autowired JdbcOfflineRetentionRepository offlineRetentionStore;
     @Autowired SimpleMeterRegistry metrics;
     @Autowired AdjustableClock clock;
     static final List<QuestionType> FAMILIES = List.of(QuestionType.MCQ_SINGLE, QuestionType.MCQ_MULTI,
             QuestionType.TRUE_FALSE, QuestionType.FILL_GAP, QuestionType.ORDERING);
-    static final List<String> TARGET_TABLES = List.of("attempt_offline_replay_sequence", "attempt_offline_package", "attempt_offline_package_used",
+    static final List<String> TARGET_TABLES = List.of("attempt_offline_security_event", "attempt_offline_removal",
+            "attempt_offline_restore_checkpoint", "attempt_offline_replay_sequence", "attempt_offline_package", "attempt_offline_package_used",
             "attempt_timing", "attempt_start_binding", "attempt_allowance_scope", "attempt_unclassified_publication", "attempt_draft_command_result", "attempt_answer_draft", "attempt_result_release", "attempt_result_created", "attempt_automatic_grade", "attempt_automatic_result", "attempt_finalization_intent", "attempt_submission", "attempt_accepted_response", "attempt_trace_event", "attempt_trace_identity", "attempt_trace_stream",
             "attempt_command_receipt", "attempt_participant_subject", "attempt_lifecycle_state", "attempt_form_option",
             "attempt_form_item_option_order", "attempt_form_option_order", "attempt_form_item", "attempt_form_selection", "attempt_form", "attempt_policy_snapshot");
@@ -297,7 +314,11 @@ class DraftCommandMySqlIntegrationTest {
     private record OfflineFixture(Fixture attempt, UUID packageId, Instant expiresAt) { }
 
     private OfflineFixture offlineFixture() {
-        var started = starts.start(command(prepared(), AnswerOrder.AUTHORED, "offline-start"));
+        return offlineFixture(prepared(), "offline-start");
+    }
+
+    private OfflineFixture offlineFixture(UUID revision, String key) {
+        var started = starts.start(command(revision, AnswerOrder.AUTHORED, key));
         var item = delivery.read(started.attemptId()).form().items().get(2);
         var issued = packages.issue(new OfflinePackageService.Command(started.attemptId(), started.formId(),
                 started.stateVersion(), UUID.randomUUID()), new Limits(50, 64_000));
@@ -315,7 +336,12 @@ class DraftCommandMySqlIntegrationTest {
 
     private OfflineDraftReplayService replayService(DraftCommandService canonical, OfflineReplaySequenceStore storage,
                                                      Clock clock, int requestsPerWindow, AuthRateLimitProperties properties) {
-        return new OfflineDraftReplayServiceImpl(packages, canonical, storage, context.getBean(AuthenticatedSubjectResolver.class),
+        return replayService(packages, canonical, storage, clock, requestsPerWindow, properties);
+    }
+
+    private OfflineDraftReplayService replayService(OfflinePackageService source, DraftCommandService canonical,
+            OfflineReplaySequenceStore storage, Clock clock, int requestsPerWindow, AuthRateLimitProperties properties) {
+        return new OfflineDraftReplayServiceImpl(source, canonical, storage, context.getBean(AuthenticatedSubjectResolver.class),
                 new MySqlAuthRateLimitStore(sql, json, manager, properties, clock),
                 new OfflineDraftReplayProperties(50, 64_000, requestsPerWindow, 60), properties, manager, clock, metrics);
     }
@@ -507,7 +533,7 @@ class DraftCommandMySqlIntegrationTest {
         assertThat(sql.queryForObject("SELECT @@transaction_isolation", String.class)).isEqualTo("REPEATABLE-READ");
         assertThat(recreated().read(ownerId, fixture.attempt().reference()).orElseThrow().version()).isEqualTo(1);
 
-        var restarted = replayService(restarted(), new JdbcOfflineReplaySequenceStore(sql), clock, 20);
+        var restarted = replayService(restarted(), new JdbcOfflineReplaySequenceStore(sql, offlineRetentionStore, clock), clock, 20);
         var changed = offlineDraft(fixture, 1, 0, Type.SAVE_DRAFT, first.commandId(), false);
         assertThatThrownBy(() -> restarted.replay(batch(fixture, changed)))
                 .isInstanceOfSatisfying(OfflineDraftReplayService.Failure.class,
@@ -523,6 +549,8 @@ class DraftCommandMySqlIntegrationTest {
         for (var table : List.of("attempt_accepted_response", "attempt_lifecycle_state", "attempt_submission", "attempt_offline_package")) {
             assertThat(after.get(table)).isEqualTo(before.get(table));
         }
+        assertThat(offlineEventKinds()).containsExactlyInAnyOrder("ISSUED", "COMMAND_APPLIED",
+                "COMMAND_APPLIED", "COMMAND_APPLIED");
     }
 
     @Test void rollbackAfterRealSequenceInsertDiscardsDraftAndBothReceipts() {
@@ -682,7 +710,7 @@ class DraftCommandMySqlIntegrationTest {
             assertThat(original.findValues("response")).isEmpty();
 
             var before = targetSnapshot();
-            var restarted = finalReplayHttp(finalReplay(new JdbcOfflineReplaySequenceStore(sql), 20, properties), validators.getValidator());
+            var restarted = finalReplayHttp(finalReplay(new JdbcOfflineReplaySequenceStore(sql, offlineRetentionStore, clock), 20, properties), validators.getValidator());
             var retry = postFinalQueue(restarted, fixture, body);
             assertThat(retry.getStatus()).isEqualTo(200);
             var expected = (ObjectNode) original.deepCopy();
@@ -950,6 +978,791 @@ class DraftCommandMySqlIntegrationTest {
                 failure -> assertThat(failure.progress()).isNull());
         assertThat(count("attempt_accepted_response")).isEqualTo(1);
         assertThat(count("attempt_offline_replay_sequence")).isEqualTo(2);
+    }
+
+    private static final List<String> OFFLINE_RESTORE_TABLES = List.of("attempt_offline_package_used",
+            "attempt_offline_package", "attempt_offline_replay_sequence", "attempt_offline_security_event",
+            "attempt_offline_removal", "attempt_offline_restore_checkpoint", "attempt_offline_restored_security_scope");
+
+    @Test void snapshotBeforeIssuanceRestoresSingleUseFromIndependentHistoryEvenWithoutRemovals() {
+        var start = starts.start(command(prepared(), AnswerOrder.AUTHORED, "before-offline-issuance"));
+        var request = new OfflinePackageService.Command(start.attemptId(), start.formId(), start.stateVersion(), UUID.randomUUID());
+        var limits = new Limits(50, 64_000);
+        var snapshot = SCHEMA + "_before_issue";
+        var archive = SCHEMA + "_issued";
+        try {
+            captureOfflineSnapshot(snapshot, OFFLINE_RESTORE_TABLES);
+            var issued = packages.issue(request, limits);
+            assertThat(packages.issue(request, limits).header()).isEqualTo(issued.header());
+            captureOfflineSnapshot(archive, List.of("attempt_offline_package", "attempt_offline_package_used",
+                    "attempt_offline_security_event"));
+            var archiveSql = archivedOffline(archive);
+            assertThat(archiveSql.queryForObject("SELECT COUNT(*) FROM attempt_offline_package_used", Integer.class))
+                    .isEqualTo(1);
+            var issuance = archivedIssuance(archiveSql, issued.header().packageId());
+            var events = new JdbcOfflineRetentionRepository(archiveSql).events(issuance.packageId(), null, 10);
+            assertThat(events).extracting(JdbcOfflineRetentionRepository.SecurityEvent::kind).containsExactly("ISSUED");
+            restoreOfflineSnapshot(snapshot, OFFLINE_RESTORE_TABLES);
+            assertThat(count("attempt_offline_package_used")).isZero();
+            assertThat(count("attempt_offline_package")).isZero();
+            assertThat(count("attempt_offline_removal")).isZero();
+
+            var installation = new OfflineRetentionTestInstallation();
+            var scope = installation.allow(start.attemptId(), ownerId);
+            var retention = managedOfflineRetention(installation);
+            var managed = managedOfflinePackages(installation);
+            var incomplete = recoveryWindow(scope, 0, null);
+            installation.windows.put(start.attemptId(), incomplete);
+            double failures = restoreFailures();
+            offlineFailure(() -> retention.replay(scope, 0), OfflineContractException.Reason.UNAVAILABLE);
+            assertThat(restoreFailures()).isEqualTo(failures + 1);
+            assertThat(metrics.get("quizmaker.offline.retention").tags("operation", "restore", "outcome", "FAILED")
+                    .counter().getId().getTags()).hasSize(2);
+            assertThat(count("attempt_offline_restore_checkpoint")).isZero();
+            offlineFailure(() -> managed.issue(request, limits), OfflineContractException.Reason.UNAVAILABLE);
+
+            var verified = new OfflineRestoreControl.Window(incomplete.restoreId(), incomplete.snapshotId(),
+                    incomplete.lineageId(), incomplete.evidenceId(), scope, 0,
+                    new OfflineRestoreControl.Operations(UUID.randomUUID(), Optional.of(issuance), 0, events.size()));
+            installation.windows.put(start.attemptId(), verified);
+            offlineFailure(() -> retention.replay(scope, 0), OfflineContractException.Reason.UNAVAILABLE);
+            assertThat(count("attempt_offline_restore_checkpoint")).isZero();
+            installSecurityProof(installation, verified.operations(), events);
+            var eventStep = retention.replay(scope, 0);
+            assertThat(eventStep.complete()).isFalse();
+            assertThat(offlineRetentionStore.events(issuance.packageId(), null, 10)).isEqualTo(events);
+            assertThat(retention.replay(scope, eventStep.position()).complete()).isTrue();
+            assertThat(retention.replay(scope, 0)).isEqualTo(eventStep);
+            assertThat(count("attempt_offline_package_used")).isEqualTo(1);
+            assertThat(restoreAuditCount(verified.operations().evidenceId())).isEqualTo(2);
+            offlineFailure(() -> managedOfflinePackages(installation).issue(request, limits), OfflineContractException.Reason.EXPIRED);
+            assertThat(count("attempt_offline_package")).isZero();
+        } finally {
+            admin.execute("DROP DATABASE IF EXISTS " + archive);
+            admin.execute("DROP DATABASE IF EXISTS " + snapshot);
+        }
+    }
+
+    @Test void snapshotBeforeDraftRestoresOriginalSequenceWithoutApplyingEitherCommandAgain() {
+        var fixture = offlineFixture();
+        var start = fixture.attempt().start();
+        var packageId = fixture.packageId();
+        var snapshot = SCHEMA + "_before_draft";
+        var archive = SCHEMA + "_draft_bound";
+        var original = offlineDraft(fixture, 1, 0, Type.SAVE_DRAFT, UUID.randomUUID(), true);
+        var competing = offlineDraft(fixture, 1, 1, Type.SAVE_DRAFT, UUID.randomUUID(), false);
+        var originalRequest = batch(fixture, original);
+        var competingRequest = batch(fixture, competing);
+        try {
+            captureOfflineSnapshot(snapshot, OFFLINE_RESTORE_TABLES);
+            var online = replayService(commands, sequences, clock, 20);
+            var acknowledged = online.replay(originalRequest).receipts().get(0);
+            assertThat(acknowledged.replayed()).isFalse();
+            draftReplayFailure(online, competingRequest, OfflineDraftReplayService.Reason.CONFLICT);
+            var committed = targetSnapshot();
+            var savedDraft = recreated().read(ownerId, fixture.attempt().reference()).orElseThrow();
+            assertThat(savedDraft.version()).isEqualTo(1);
+            captureOfflineSnapshot(archive, List.of("attempt_offline_package", "attempt_offline_replay_sequence",
+                    "attempt_offline_security_event"));
+            var archiveSql = archivedOffline(archive);
+            var issuance = archivedIssuance(archiveSql, packageId);
+            var journal = new JdbcOfflineRetentionRepository(archiveSql);
+            var events = journal.events(packageId, null, 10);
+            assertThat(events).extracting(JdbcOfflineRetentionRepository.SecurityEvent::kind)
+                    .containsExactlyInAnyOrder("ISSUED", "COMMAND_APPLIED");
+            UUID boundCommand = journal.sequenceCommand(packageId, 1).orElseThrow();
+            assertThat(boundCommand).isEqualTo(original.commandId());
+            restoreOfflineSnapshot(snapshot, OFFLINE_RESTORE_TABLES);
+            assertThat(count("attempt_offline_removal")).isZero();
+            assertThat(count("attempt_offline_replay_sequence")).isZero();
+            assertThat(recreated().read(ownerId, fixture.attempt().reference())).contains(savedDraft);
+
+            var installation = new OfflineRetentionTestInstallation();
+            var scope = installation.allow(start.attemptId(), ownerId);
+            var operations = new OfflineRestoreControl.Operations(UUID.randomUUID(), Optional.of(issuance), 1, events.size());
+            var window = recoveryWindow(scope, 0, operations);
+            installation.windows.put(start.attemptId(), window);
+            var retention = managedOfflineRetention(installation);
+            var offline = replayService(managedOfflinePackages(installation), commands, sequences, clock, 20, replayQuotaProperties());
+            offlineFailure(() -> retention.replay(scope, 0), OfflineContractException.Reason.UNAVAILABLE);
+            draftReplayFailure(offline, competingRequest, OfflineDraftReplayService.Reason.FAILED);
+            assertThat(count("attempt_offline_restore_checkpoint")).isZero();
+            assertThat(count("attempt_offline_replay_sequence")).isZero();
+
+            installation.readSequence = number -> new OfflineRestoreControl.Sequence(UUID.randomUUID(), packageId, number,
+                    boundCommand);
+            offlineFailure(() -> retention.replay(scope, 0), OfflineContractException.Reason.UNAVAILABLE);
+            assertThat(count("attempt_offline_restore_checkpoint")).isZero();
+            installation.readSequence = number -> new OfflineRestoreControl.Sequence(operations.evidenceId(), packageId,
+                    number, boundCommand);
+
+            var reachedCheckpoint = new AtomicBoolean();
+            observer().beforeSql = (statement, connection) -> {
+                if (statement.contains("INSERT INTO attempt_offline_restore_checkpoint")) {
+                    assertThat(offlineRetentionStore.sequenceCommand(packageId, 1)).contains(boundCommand);
+                    assertThat(restoreAuditCount(operations.evidenceId())).isEqualTo(1);
+                    reachedCheckpoint.set(true);
+                    throw new SQLException("Injected sequence restore checkpoint failure");
+                }
+            };
+            try { offlineFailure(() -> retention.replay(scope, 0), OfflineContractException.Reason.UNAVAILABLE); }
+            finally { observer().reset(); }
+            assertThat(reachedCheckpoint).isTrue();
+            assertThat(count("attempt_offline_restore_checkpoint")).isZero();
+            assertThat(count("attempt_offline_replay_sequence")).isZero();
+            assertThat(restoreAuditCount(operations.evidenceId())).isZero();
+
+            var sequenceStep = retention.replay(scope, 0);
+            assertThat(sequenceStep.complete()).isFalse();
+            assertThat(offlineRetentionStore.sequenceCommand(packageId, 1)).contains(boundCommand);
+            draftReplayFailure(offline, originalRequest, OfflineDraftReplayService.Reason.FAILED);
+            installSecurityProof(installation, operations, events);
+            assertThat(finishOfflineRecovery(retention, scope, sequenceStep.position()).complete()).isTrue();
+            assertThat(retention.replay(scope, 0)).isEqualTo(sequenceStep);
+            assertThat(restoreAuditCount(operations.evidenceId())).isEqualTo(2);
+            draftReplayFailure(offline, competingRequest, OfflineDraftReplayService.Reason.CONFLICT);
+            var corrected = offline.replay(originalRequest).receipts().get(0);
+            assertThat(corrected.replayed()).isTrue();
+            assertThat(corrected).usingRecursiveComparison().ignoringFields("replayed").isEqualTo(acknowledged);
+            assertThat(count("attempt_offline_replay_sequence")).isEqualTo(1);
+            assertThat(recreated().read(ownerId, fixture.attempt().reference())).contains(savedDraft);
+            assertThat(offlineRetentionStore.events(packageId, null, 10)).isEqualTo(events);
+            var after = targetSnapshot();
+            for (var table : List.of("attempt_command_receipt", "attempt_draft_command_result",
+                    "attempt_lifecycle_state")) {
+                assertThat(after.get(table)).isEqualTo(committed.get(table));
+            }
+        } finally {
+            admin.execute("DROP DATABASE IF EXISTS " + archive);
+            admin.execute("DROP DATABASE IF EXISTS " + snapshot);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void restoreVerifiesIssuanceBeforeEachRemoval(boolean includesMetadataRemoval) {
+        Instant originalClock = clock.now;
+        var start = starts.start(command(prepared(), AnswerOrder.AUTHORED, "before-corrupt-offline-restore"));
+        var limits = new Limits(50, 64_000);
+        var issued = packages.issue(new OfflinePackageService.Command(start.attemptId(), start.formId(),
+                start.stateVersion(), UUID.randomUUID()), limits);
+        UUID packageId = issued.header().packageId();
+        UUID damagedForm = UUID.randomUUID();
+        var installation = new OfflineRetentionTestInstallation();
+        var scope = installation.allow(start.attemptId(), ownerId);
+        var retention = managedOfflineRetention(installation);
+        var snapshot = SCHEMA + "_before_gc";
+        var archive = SCHEMA + "_offline_gc_log";
+        try {
+            captureOfflineSnapshot(snapshot, OFFLINE_RESTORE_TABLES);
+            captureOfflineSnapshot(archive, List.of("attempt_offline_package", "attempt_offline_security_event"));
+            clock.now = issued.header().expiresAt();
+            var expiry = new OfflineRetentionService.Command(UUID.randomUUID(), scope, new OfflineRetentionService.Target(
+                    packageId, 1, OfflineRetentionService.Action.EXPIRE_PAYLOAD, issued.header().expiresAt(), null));
+            assertThat(retention.remove(expiry).outcome()).isEqualTo(OfflineRetentionService.Outcome.APPLIED);
+            var history = new ArrayList<UUID>();
+            history.add(expiry.id());
+            if (includesMetadataRemoval) {
+                clock.now = clock.now.plus(Duration.ofDays(30));
+                var metadata = new OfflineRetentionService.Command(UUID.randomUUID(), scope, new OfflineRetentionService.Target(
+                        packageId, 1, OfflineRetentionService.Action.REMOVE_METADATA, issued.header().expiresAt(), null));
+                assertThat(retention.remove(metadata).outcome()).isEqualTo(OfflineRetentionService.Outcome.APPLIED);
+                history.add(metadata.id());
+            }
+            sql.execute("CREATE TABLE " + archive + ".attempt_offline_removal LIKE attempt_offline_removal");
+            copyOfflineFixtureRows("attempt_offline_removal", archive + ".", "");
+            var archiveSql = archivedOffline(archive);
+            var journal = new JdbcOfflineRetentionRepository(archiveSql);
+            var changes = history.stream().map(id -> journal.change(start.attemptId(), id).orElseThrow()).toList();
+            var events = journal.events(packageId, null, 10);
+            var issuance = archivedIssuance(archiveSql, packageId);
+            var operations = new OfflineRestoreControl.Operations(UUID.randomUUID(), Optional.of(issuance), 0, events.size());
+            var window = recoveryWindow(scope, changes.size(), operations);
+            installation.windows.put(start.attemptId(), window);
+            installation.readEntry = position -> new OfflineRestoreControl.Entry(window.evidenceId(), position,
+                    changes.get(Math.toIntExact(position - 1)), false, null);
+            installSecurityProof(installation, operations, events);
+
+            restoreOfflineSnapshot(snapshot, OFFLINE_RESTORE_TABLES);
+            setOfflineFixtureForm(packageId, damagedForm);
+            assertDamagedRestoreLeavesPackageUntouched(retention, window, issued, damagedForm, 0);
+            offlineFailure(() -> managedOfflinePackages(installation).verify(start.attemptId(), packageId, limits),
+                    OfflineContractException.Reason.UNAVAILABLE);
+            assertThat(restoreAuditCount(expiry.id())).isEqualTo(1);
+
+            setOfflineFixtureForm(packageId, issuance.formId());
+            var first = retention.replay(scope, 0);
+            assertThat(first.outcome()).isEqualTo(OfflineRetentionService.Outcome.APPLIED);
+            assertThat(first.position()).isEqualTo(1);
+            assertThat(payloadAvailable(start.attemptId())).isFalse();
+            long next = first.position();
+            if (includesMetadataRemoval) {
+                UUID metadataId = history.get(1);
+                // Each replay step commits separately. Recheck before the subsequent metadata delete.
+                setOfflineFixtureForm(packageId, damagedForm);
+                assertDamagedRestoreLeavesPackageUntouched(retention, window, issued, damagedForm, 1);
+                assertThat(restoreAuditCount(metadataId)).isEqualTo(1);
+                setOfflineFixtureForm(packageId, issuance.formId());
+                next = retention.replay(scope, next).position();
+            }
+            assertThat(finishOfflineRecovery(retention, scope, next).complete()).isTrue();
+            assertThat(retention.replay(scope, 0)).isEqualTo(first);
+            assertThat(count("attempt_offline_package")).isEqualTo(includesMetadataRemoval ? 0 : 1);
+        } finally {
+            clock.now = originalClock;
+            admin.execute("DROP DATABASE IF EXISTS " + archive);
+            admin.execute("DROP DATABASE IF EXISTS " + snapshot);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void restoredSecurityEventsRemainEligibleWithoutPackageMetadata(boolean retiredBeforeRestore) {
+        Instant originalClock = clock.now;
+        var start = starts.start(command(prepared(), AnswerOrder.AUTHORED, "before-revoked-package"));
+        var request = new OfflinePackageService.Command(start.attemptId(), start.formId(), start.stateVersion(), UUID.randomUUID());
+        var limits = new Limits(50, 64_000);
+        var snapshot = SCHEMA + "_before_revoke";
+        var archive = SCHEMA + "_revoke_evidence";
+        try {
+            captureOfflineSnapshot(snapshot, OFFLINE_RESTORE_TABLES);
+            var issued = packages.issue(request, limits);
+            UUID packageId = issued.header().packageId();
+            clock.now = originalClock.plusSeconds(1);
+            packages.revoke(start.attemptId(), packageId);
+            var revoked = offlineRetentionStore.events(packageId, null, 10).stream()
+                    .filter(event -> event.kind().equals("REVOKED")).findFirst().orElseThrow();
+            var issuedEvent = offlineRetentionStore.events(packageId, null, 10).stream()
+                    .filter(event -> event.kind().equals("ISSUED")).findFirst().orElseThrow();
+            var installation = new OfflineRetentionTestInstallation();
+            var scope = installation.allow(start.attemptId(), ownerId);
+            var retention = managedOfflineRetention(installation);
+            var deadline = revoked.at().plus(Duration.ofDays(90));
+            var removeRevoked = securityRemoval(scope, revoked);
+            if (retiredBeforeRestore) {
+                clock.now = deadline;
+                assertThat(retention.remove(removeRevoked).outcome()).isEqualTo(OfflineRetentionService.Outcome.APPLIED);
+            }
+            captureOfflineSnapshot(archive, List.of("attempt_offline_removal", "attempt_offline_package",
+                    "attempt_offline_security_event"));
+            var archiveSql = archivedOffline(archive);
+            var archiveRepository = new JdbcOfflineRetentionRepository(archiveSql);
+            UUID revocationId = UUID.fromString(archiveSql.queryForObject("""
+                    SELECT BIN_TO_UUID(operation_id) FROM attempt_offline_removal WHERE action='REVOKE'
+                    """, String.class));
+            var revocation = archiveRepository.change(start.attemptId(), revocationId).orElseThrow();
+            var alreadyRetired = archiveRepository.change(start.attemptId(), removeRevoked.id());
+            assertThat(alreadyRetired.isPresent()).isEqualTo(retiredBeforeRestore);
+            var events = archiveRepository.events(packageId, null, 10);
+            var operations = new OfflineRestoreControl.Operations(UUID.randomUUID(),
+                    Optional.of(archivedIssuance(archiveSql, packageId)), 0, events.size());
+            restoreOfflineSnapshot(snapshot, OFFLINE_RESTORE_TABLES);
+            assertThat(count("attempt_offline_package")).isZero();
+            assertThat(count("attempt_offline_package_used")).isZero();
+            assertThat(offlineRetentionStore.events(packageId, null, 10)).isEmpty();
+
+            var window = recoveryWindow(scope, retiredBeforeRestore ? 2 : 1, operations);
+            installation.windows.put(start.attemptId(), window);
+            installation.readEntry = position -> new OfflineRestoreControl.Entry(window.evidenceId(), position,
+                    position == 1 ? revocation : alreadyRetired.orElseThrow(), true, null);
+            installSecurityProof(installation, operations, events);
+            long position = 0;
+            long finalStep = window.changes() + operations.retainedEvents();
+            while (position < finalStep) {
+                var result = retention.replay(scope, position);
+                assertThat(result.complete()).isFalse();
+                assertThat(result.position()).isEqualTo(++position);
+            }
+            var reached = new AtomicBoolean();
+            observer().beforeSql = (statement, connection) -> {
+                if (statement.contains("INSERT INTO attempt_offline_restore_checkpoint")) {
+                    assertThat(offlineRetentionStore.restoredSecurityScope(start.attemptId()))
+                            .contains(new JdbcOfflineRetentionRepository.RestoredSecurityScope(scope, packageId));
+                    reached.set(true);
+                    throw new SQLException("Injected restored scope checkpoint failure");
+                }
+            };
+            try { offlineFailure(() -> retention.replay(scope, finalStep), OfflineContractException.Reason.UNAVAILABLE); }
+            finally { observer().reset(); }
+            assertThat(reached).isTrue();
+            assertThat(offlineRetentionStore.restoredSecurityScope(start.attemptId())).isEmpty();
+            assertThat(offlineRetentionStore.checkpoint(window.restoreId(), start.attemptId()).orElseThrow().position())
+                    .isEqualTo(finalStep);
+            assertThat(retention.replay(scope, finalStep).complete()).isTrue();
+            assertThat(offlineRetentionStore.events(packageId, null, 10)).isEqualTo(events);
+            assertThat(offlineRetentionStore.removedMetadata(scope, packageId)).isFalse();
+            offlineFailure(() -> managedOfflinePackages(installation).issue(request, limits), OfflineContractException.Reason.EXPIRED);
+
+            if (!retiredBeforeRestore) {
+                clock.now = deadline.minus(1, java.time.temporal.ChronoUnit.MICROS);
+                assertThat(retention.remove(removeRevoked).outcome()).isEqualTo(OfflineRetentionService.Outcome.PENDING);
+                assertThat(offlineRetentionStore.event(revoked.id())).contains(revoked);
+                clock.now = deadline;
+                var wrongScope = new OfflineRetentionService.Scope(UUID.randomUUID(), start.attemptId(), ownerId);
+                installation.allowed.add(wrongScope);
+                assertThat(retention.remove(securityRemoval(wrongScope, revoked)).outcome())
+                        .isEqualTo(OfflineRetentionService.Outcome.PENDING);
+                assertThat(retention.preview(scope, packageId, null, 10).eligible()).contains(removeRevoked.target());
+                assertThat(retention.remove(removeRevoked).outcome()).isEqualTo(OfflineRetentionService.Outcome.APPLIED);
+            }
+            assertThat(offlineRetentionStore.event(revoked.id())).isEmpty();
+            assertThat(offlineRetentionStore.restoredSecurityScope(start.attemptId())).isPresent();
+            var removeIssued = securityRemoval(scope, issuedEvent);
+            reached.set(false);
+            observer().beforeSql = (statement, connection) -> {
+                if (statement.contains("INSERT INTO execution_audit_fact")) {
+                    assertThat(offlineRetentionStore.event(issuedEvent.id())).isEmpty();
+                    assertThat(offlineRetentionStore.restoredSecurityScope(start.attemptId())).isEmpty();
+                    reached.set(true);
+                    throw new SQLException("Injected restored event cleanup audit failure");
+                }
+            };
+            try { offlineFailure(() -> retention.remove(removeIssued), OfflineContractException.Reason.UNAVAILABLE); }
+            finally { observer().reset(); }
+            assertThat(reached).isTrue();
+            assertThat(offlineRetentionStore.event(issuedEvent.id())).contains(issuedEvent);
+            assertThat(offlineRetentionStore.restoredSecurityScope(start.attemptId())).isPresent();
+            assertThat(retention.remove(removeIssued).outcome()).isEqualTo(OfflineRetentionService.Outcome.APPLIED);
+            assertThat(retention.remove(removeIssued).outcome()).isEqualTo(OfflineRetentionService.Outcome.APPLIED);
+            assertThat(retention.replay(scope, finalStep).complete()).isTrue();
+            assertThat(offlineRetentionStore.events(packageId, null, 10)).isEmpty();
+            assertThat(offlineRetentionStore.restoredSecurityScope(start.attemptId())).isEmpty();
+            assertThat(count("attempt_offline_package")).isZero();
+            assertThat(count("attempt_offline_package_used")).isEqualTo(1);
+        } finally {
+            clock.now = originalClock;
+            admin.execute("DROP DATABASE IF EXISTS " + archive);
+            admin.execute("DROP DATABASE IF EXISTS " + snapshot);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void restoredRevocationUsesCommittedIndependentEvidenceAndPreservesCanonicalAnswer(boolean legacyJournal) throws Exception {
+        Instant originalClock = clock.now;
+        var fixture = offlineFixture();
+        var start = fixture.attempt().start();
+        var packageId = fixture.packageId();
+        var limits = new Limits(50, 64_000);
+        var answer = finalBatch(fixture, queuedAnswer(fixture, 1, true));
+        var initialReplay = finalReplay(sequences, 20, replayQuotaProperties());
+        assertThat(initialReplay.replay(answer).receipts()).singleElement()
+                .satisfies(receipt -> assertThat(receipt.replayed()).isFalse());
+        assertThat(initialReplay.replay(answer).receipts()).singleElement()
+                .satisfies(receipt -> assertThat(receipt.replayed()).isTrue());
+        assertThat(offlineEventKinds()).containsExactlyInAnyOrder("ISSUED", "COMMAND_APPLIED");
+
+        var reissue = new OfflinePackageService.Command(start.attemptId(), start.formId(), start.stateVersion(), UUID.randomUUID());
+        var coreBefore = targetSnapshot();
+        var snapshot = SCHEMA + "_offline_snapshot";
+        var archive = SCHEMA + "_offline_archive";
+        var restoredTables = new ArrayList<>(OFFLINE_RESTORE_TABLES);
+        restoredTables.addAll(List.of("attempt_accepted_response", "attempt_command_receipt"));
+        try {
+            captureOfflineSnapshot(snapshot, restoredTables);
+
+            // Capture committed production output via a fresh transaction, then replace the working rows.
+            packages.revoke(start.attemptId(), packageId);
+            packages.revoke(start.attemptId(), packageId);
+            assertThat(offlineEventKinds()).containsExactlyInAnyOrder("ISSUED", "COMMAND_APPLIED", "REVOKED");
+            captureOfflineSnapshot(archive, List.of("attempt_offline_removal", "attempt_offline_package",
+                    "attempt_offline_security_event", "attempt_offline_replay_sequence"));
+            var archiveSql = archivedOffline(archive);
+            var journal = new JdbcOfflineRetentionRepository(archiveSql);
+            var originalId = UUID.fromString(archiveSql.queryForObject(
+                    "SELECT BIN_TO_UUID(operation_id) FROM attempt_offline_removal", String.class));
+            var revokedId = UUID.fromString(archiveSql.queryForObject("""
+                    SELECT BIN_TO_UUID(event_id) FROM attempt_offline_security_event WHERE kind='REVOKED'
+                    """, String.class));
+            assertThat(journal.change(start.attemptId(), originalId).orElseThrow().command().target().eventId())
+                    .isEqualTo(revokedId);
+            if (legacyJournal) {
+                // The original V219 writer stored the event separately without its ID on the removal fact.
+                archiveSql.update("UPDATE attempt_offline_removal SET event_id=NULL");
+            }
+            var original = journal.change(start.attemptId(), originalId).orElseThrow();
+            var originalEvent = journal.event(revokedId).orElseThrow();
+            clock.now = originalClock.plusSeconds(60);
+            restoreOfflineSnapshot(snapshot, restoredTables);
+            assertThat(count("attempt_offline_removal")).isZero();
+            assertThat(payloadAvailable(start.attemptId())).isTrue();
+            assertThat(initialReplay.replay(answer).receipts()).singleElement()
+                    .satisfies(receipt -> assertThat(receipt.replayed()).isTrue());
+
+            var installation = new OfflineRetentionTestInstallation();
+            var scope = installation.allow(start.attemptId(), ownerId);
+            var freshPackages = managedOfflinePackages(installation);
+            var replayProperties = replayQuotaProperties();
+            var freshReplay = new OfflineFinalReplayServiceImpl(freshPackages, responses, submissions, sequences,
+                    context.getBean(AuthenticatedSubjectResolver.class),
+                    new MySqlAuthRateLimitStore(sql, json, manager, replayProperties, clock),
+                    new OfflineFinalReplayProperties(50, 64_000, 20, 60), replayProperties, manager, clock, metrics);
+            var retention = managedOfflineRetention(installation);
+            var download = new OfflinePackageDownloadServiceImpl(freshPackages, context.getBean(AuthenticatedSubjectResolver.class),
+                    new MySqlAuthRateLimitStore(sql, json, manager, replayProperties, clock), metrics,
+                    new OfflinePackageDownloadProperties(50, 64_000, 20, 60), replayProperties);
+            var http = MockMvcBuilders.standaloneSetup(new OfflinePackageDownloadController(download))
+                    .setControllerAdvice(new OfflinePackageDownloadErrorHandler()).build();
+            var url = "/api/v2/attempts/{attemptId}/offline-packages/{packageId}";
+
+            installation.unavailable.add(start.attemptId());
+            assertThatThrownBy(() -> freshPackages.issue(reissue, limits)).isInstanceOfSatisfying(
+                    OfflineContractException.class, failure -> assertThat(failure.reason()).isEqualTo(
+                            OfflineContractException.Reason.UNAVAILABLE));
+            finalReplayRejected(freshReplay, answer, OfflineFinalReplayService.Reason.FAILED,
+                    failure -> assertThat(failure.progress()).isNull());
+            var fenced = http.perform(get(url, start.attemptId(), packageId)).andReturn().getResponse();
+            assertThat(fenced.getStatus()).isEqualTo(503);
+            assertThat(fenced.getContentType()).startsWith("application/problem+json");
+            assertThat(fenced.getHeader("QuizMaker-Offline-Manifest-Version")).isNull();
+            installation.unavailable.clear();
+
+            var retainedEvents = journal.events(packageId, null, 10);
+            var operations = new OfflineRestoreControl.Operations(UUID.randomUUID(),
+                    Optional.of(archivedIssuance(archiveSql, packageId)), 1, retainedEvents.size());
+            installSecurityProof(installation, operations, retainedEvents);
+            var window = recoveryWindow(scope, 1, operations);
+            installation.windows.put(start.attemptId(), window);
+            assertThatThrownBy(() -> retention.replay(scope, 0)).isInstanceOfSatisfying(
+                    OfflineContractException.class, failure -> assertThat(failure.reason()).isEqualTo(
+                            OfflineContractException.Reason.UNAVAILABLE));
+            assertThat(count("attempt_offline_restore_checkpoint")).isZero();
+            installation.readEntry = position -> new OfflineRestoreControl.Entry(UUID.randomUUID(), position,
+                    original, false, null);
+            assertThatThrownBy(() -> retention.replay(scope, 0)).isInstanceOfSatisfying(
+                    OfflineContractException.class, failure -> assertThat(failure.reason()).isEqualTo(
+                            OfflineContractException.Reason.UNAVAILABLE));
+            assertThat(count("attempt_offline_restore_checkpoint")).isZero();
+            assertThat(payloadAvailable(start.attemptId())).isTrue();
+            installation.readEntry = position -> {
+                assertThat(position).isEqualTo(1);
+                return new OfflineRestoreControl.Entry(window.evidenceId(), position, original, false,
+                        legacyJournal ? originalEvent.id() : null);
+            };
+            UUID originalCommand = journal.sequenceCommand(packageId, 1).orElseThrow();
+            installation.readSequence = position -> new OfflineRestoreControl.Sequence(operations.evidenceId(),
+                    packageId, position, originalCommand);
+
+            // Fail after restoring the revocation and observing its journal, before the checkpoint can commit.
+            var reached = new AtomicBoolean();
+            observer().beforeSql = (statement, connection) -> {
+                if (statement.contains("INSERT INTO attempt_offline_restore_checkpoint")) {
+                    assertThat(sql.queryForObject("SELECT payload_available FROM attempt_offline_package", Boolean.class)).isFalse();
+                    assertThat(count("attempt_offline_removal")).isEqualTo(1);
+                    assertThat(offlineRetentionStore.event(revokedId)).contains(originalEvent);
+                    reached.set(true);
+                    throw new java.sql.SQLException("Injected recovery checkpoint failure");
+                }
+            };
+            try { assertThatThrownBy(() -> retention.replay(scope, 0)).isInstanceOf(OfflineContractException.class); }
+            finally { observer().reset(); }
+            assertThat(reached).isTrue();
+            assertThat(count("attempt_offline_restore_checkpoint")).isZero();
+            assertThat(count("attempt_offline_removal")).isZero();
+            assertThat(payloadAvailable(start.attemptId())).isTrue();
+            assertThat(offlineRetentionStore.event(revokedId)).isEmpty();
+
+            var applied = retention.replay(scope, 0);
+            assertThat(applied.complete()).isFalse();
+            assertThat(applied.original()).isEqualTo(OfflineRetentionService.Working.applied(original.removedAt()));
+            var sequenceStep = retention.replay(scope, applied.position());
+            assertThat(sequenceStep.complete()).isFalse();
+            assertThat(finishOfflineRecovery(retention, scope, sequenceStep.position()).complete()).isTrue();
+            assertThat(retention.replay(scope, 0)).isEqualTo(applied);
+            assertThat(retention.replay(scope, 0)).isEqualTo(applied);
+            assertThat(count("attempt_offline_removal")).isEqualTo(1);
+            assertThat(count("attempt_offline_package_used")).isEqualTo(1);
+            assertThat(offlineRetentionStore.packageState(start.attemptId()).orElseThrow().revokedAt())
+                    .isEqualTo(original.removedAt());
+            assertThatThrownBy(() -> freshPackages.issue(reissue, limits)).isInstanceOfSatisfying(
+                    OfflineContractException.class, failure -> assertThat(failure.reason()).isEqualTo(
+                            OfflineContractException.Reason.DENIED));
+            finalReplayRejected(freshReplay, answer, OfflineFinalReplayService.Reason.UNAVAILABLE,
+                    failure -> assertThat(failure.progress()).isNull());
+            var revoked = http.perform(get(url, start.attemptId(), packageId)).andReturn().getResponse();
+            assertThat(revoked.getStatus()).isEqualTo(404);
+            assertThat(revoked.getContentType()).startsWith("application/problem+json");
+            assertThat(revoked.getHeader("QuizMaker-Offline-Manifest-Version")).isNull();
+            assertThat(count("attempt_offline_replay_sequence")).isEqualTo(1);
+            assertThat(offlineEventKinds()).containsExactlyInAnyOrder("ISSUED", "COMMAND_APPLIED", "REVOKED");
+            assertThat(offlineRetentionStore.event(revokedId)).contains(originalEvent);
+            clock.now = fixture.expiresAt().plus(Duration.ofDays(30));
+            var metadata = retention.preview(scope, packageId, null, 1).eligible().get(0);
+            assertThat(metadata.action()).isEqualTo(OfflineRetentionService.Action.REMOVE_METADATA);
+            assertThat(retention.remove(new OfflineRetentionService.Command(UUID.randomUUID(), scope, metadata)).outcome())
+                    .isEqualTo(OfflineRetentionService.Outcome.APPLIED);
+            assertThat(count("attempt_offline_replay_sequence")).isZero();
+            assertThat(count("attempt_offline_package_used")).isEqualTo(1);
+            assertThat(offlineEventKinds()).containsExactlyInAnyOrder("ISSUED", "COMMAND_APPLIED", "REVOKED");
+            var eventDeadline = originalEvent.at().plus(Duration.ofDays(90));
+            clock.now = eventDeadline.minus(1, java.time.temporal.ChronoUnit.MICROS);
+            assertThat(retention.preview(scope, packageId, null, 10).eligible())
+                    .noneMatch(target -> revokedId.equals(target.eventId()));
+            clock.now = eventDeadline;
+            var eligibleEvent = retention.preview(scope, packageId, null, 10).eligible().stream()
+                    .filter(target -> revokedId.equals(target.eventId())).findFirst().orElseThrow();
+            assertThat(retention.remove(new OfflineRetentionService.Command(UUID.randomUUID(), scope, eligibleEvent)).outcome())
+                    .isEqualTo(OfflineRetentionService.Outcome.APPLIED);
+            assertThat(offlineRetentionStore.event(revokedId)).isEmpty();
+            assertThat(offlineEventKinds()).containsExactlyInAnyOrder("ISSUED", "COMMAND_APPLIED");
+            var after = targetSnapshot();
+            for (var table : List.of("attempt_accepted_response", "attempt_command_receipt", "attempt_lifecycle_state")) {
+                assertThat(after.get(table)).isEqualTo(coreBefore.get(table));
+            }
+        } finally {
+            clock.now = originalClock;
+            admin.execute("DROP DATABASE IF EXISTS " + archive);
+            admin.execute("DROP DATABASE IF EXISTS " + snapshot);
+        }
+    }
+
+    @Test void cleanupSerializesWithReplayAndAnIndependentAttemptOnTheSameRevisionCommits() throws Exception {
+        var first = offlineFixture();
+        var firstAttempt = first.attempt().start();
+        String peerName = "offline-peer-" + UUID.randomUUID();
+        UUID peerId = user(peerName, true);
+        grant(peerId, "ATTEMPT_READ", "ATTEMPT_CREATE", "QUESTION_UPDATE", "QUESTION_ADMIN");
+        authenticate(peerName);
+        OfflineFixture peer;
+        try { peer = offlineFixture(firstAttempt.quizRevisionId(), "offline-peer"); }
+        finally { authenticate(username); }
+        var peerAttempt = peer.attempt().start();
+        var installation = new OfflineRetentionTestInstallation();
+        var scope = installation.allow(firstAttempt.attemptId(), ownerId);
+        var guard = new OfflineRetentionGuard(offlineRetentionStore, Optional.of(installation),
+                Optional.of(installation), true);
+        var atExpiry = Clock.fixed(first.expiresAt(), ZoneOffset.UTC);
+        var retention = new OfflineRetentionServiceImpl(offlineRetentionStore, context.getBean(OfflinePackageStore.class),
+                lifecycle, Optional.of(installation), Optional.of(installation), guard,
+                context.getBean(ExecutionAuditService.class), atExpiry, metrics, manager);
+        var target = retention.preview(scope, first.packageId(), null, 1).eligible().get(0);
+        var removal = new OfflineRetentionService.Command(UUID.randomUUID(), scope, target);
+        var replay = finalReplay(sequences, 20, replayQuotaProperties());
+
+        var cleared = new CountDownLatch(1);
+        var replayEnteringLock = new CountDownLatch(1);
+        var unlock = new CountDownLatch(1);
+        var blockedThread = new AtomicReference<Thread>();
+        var pool = Executors.newFixedThreadPool(3);
+        observer().beforeSql = (statement, connection) -> {
+            if (Thread.currentThread() == blockedThread.get() && statement.contains("FROM attempt_lifecycle_state")
+                    && statement.contains("FOR UPDATE")) replayEnteringLock.countDown();
+        };
+        try {
+            var cleanup = pool.submit(() -> tx.execute(status -> {
+                var result = retention.remove(removal);
+                assertThat(result.outcome()).isEqualTo(OfflineRetentionService.Outcome.APPLIED);
+                assertThat(payloadAvailable(firstAttempt.attemptId())).isFalse();
+                cleared.countDown();
+                awaitOfflineRetentionGate(unlock);
+                return result;
+            }));
+            assertThat(cleared.await(15, TimeUnit.SECONDS)).isTrue();
+            assertThat(payloadAvailable(firstAttempt.attemptId())).isTrue();
+            var competing = pool.submit(() -> {
+                blockedThread.set(Thread.currentThread());
+                authenticate(username);
+                try {
+                    finalReplayRejected(replay, finalBatch(first, queuedAnswer(first, 1, true)),
+                            OfflineFinalReplayService.Reason.UNAVAILABLE, failure -> assertThat(failure.progress()).isNull());
+                } finally { SecurityContextHolder.clearContext(); }
+            });
+            // Authentication and identity checks are complete. This replay has reached the shared lock.
+            assertThat(replayEnteringLock.await(15, TimeUnit.SECONDS)).isTrue();
+
+            var independent = pool.submit(() -> {
+                authenticate(peerName);
+                try { return replay.replay(finalBatch(peer, queuedAnswer(peer, 1, true))); }
+                finally { SecurityContextHolder.clearContext(); }
+            });
+            assertThat(independent.get(15, TimeUnit.SECONDS).receipts()).hasSize(1);
+            assertThat(sql.queryForObject("""
+                    SELECT COUNT(*) FROM attempt_accepted_response WHERE attempt_id=UUID_TO_BIN(?)
+                    """, Long.class, peerAttempt.attemptId().toString())).isEqualTo(1);
+            assertThat(competing.isDone()).isFalse();
+            assertThat(payloadAvailable(firstAttempt.attemptId())).isTrue();
+            unlock.countDown();
+            assertThat(cleanup.get(15, TimeUnit.SECONDS).removedAt()).isEqualTo(first.expiresAt());
+            competing.get(15, TimeUnit.SECONDS);
+            assertThat(payloadAvailable(firstAttempt.attemptId())).isFalse();
+            assertThat(count("attempt_accepted_response")).isEqualTo(1);
+            assertThat(count("attempt_offline_replay_sequence")).isEqualTo(1);
+            assertThat(count("attempt_offline_removal")).isEqualTo(1);
+        } finally {
+            unlock.countDown();
+            observer().reset();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(15, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private boolean payloadAvailable(UUID attempt) {
+        return Boolean.TRUE.equals(sql.queryForObject("""
+                SELECT payload_available FROM attempt_offline_package WHERE attempt_id=UUID_TO_BIN(?)
+                """, Boolean.class, attempt.toString()));
+    }
+
+    private static void awaitOfflineRetentionGate(CountDownLatch gate) {
+        try {
+            assertThat(gate.await(30, TimeUnit.SECONDS)).isTrue();
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(failure);
+        }
+    }
+
+    private OfflinePackageService managedOfflinePackages(OfflineRetentionTestInstallation installation) {
+        var guard = new OfflineRetentionGuard(offlineRetentionStore, Optional.of(installation),
+                Optional.of(installation), true);
+        return new OfflinePackageServiceImpl(context.getBean(AuthenticatedSubjectResolver.class),
+                context.getBean(uk.gegc.quizmaker.features.attempt.domain.repository.AcceptedResponseRepository.class),
+                lifecycle, access, context.getBean(AttemptReadFactsService.class), context.getBean(PolicySnapshotService.class),
+                context.getBean(PracticeLanguageProjection.class), context.getBean(OfflinePackageStore.class),
+                guard, context.getBean(OfflinePackageCrypto.class), clock, metrics, manager);
+    }
+
+    private OfflineRetentionService managedOfflineRetention(OfflineRetentionTestInstallation installation) {
+        var guard = new OfflineRetentionGuard(offlineRetentionStore, Optional.of(installation),
+                Optional.of(installation), true);
+        return new OfflineRetentionServiceImpl(offlineRetentionStore, context.getBean(OfflinePackageStore.class),
+                lifecycle, Optional.of(installation), Optional.of(installation), guard,
+                context.getBean(ExecutionAuditService.class), clock, metrics, manager);
+    }
+
+    private static OfflineRestoreControl.Window recoveryWindow(OfflineRetentionService.Scope scope, long changes,
+            OfflineRestoreControl.Operations operations) {
+        return new OfflineRestoreControl.Window(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
+                UUID.randomUUID(), scope, changes, operations);
+    }
+
+    private static void installSecurityProof(OfflineRetentionTestInstallation installation, OfflineRestoreControl.Operations operations,
+            List<JdbcOfflineRetentionRepository.SecurityEvent> events) {
+        installation.readSecurity = position -> {
+            var event = events.get(Math.toIntExact(position - 1));
+            return new OfflineRestoreControl.SecurityEvidence(operations.evidenceId(), position, event.id(),
+                    event.packageId(), event.version(), event.kind(), event.at());
+        };
+    }
+
+    private static OfflineRetentionService.Replay finishOfflineRecovery(OfflineRetentionService retention,
+            OfflineRetentionService.Scope scope, long position) {
+        for (int steps = 0; steps < 10; steps++) {
+            var result = retention.replay(scope, position);
+            assertThat(result.outcome()).isEqualTo(OfflineRetentionService.Outcome.APPLIED);
+            if (result.complete()) return result;
+            assertThat(result.position()).isEqualTo(++position);
+        }
+        throw new AssertionError("Offline recovery did not complete within the fixture's verified window");
+    }
+
+    private static OfflineRetentionService.Command securityRemoval(OfflineRetentionService.Scope scope,
+            JdbcOfflineRetentionRepository.SecurityEvent event) {
+        return new OfflineRetentionService.Command(UUID.randomUUID(), scope,
+                new OfflineRetentionService.Target(event.packageId(), event.version(),
+                        OfflineRetentionService.Action.REMOVE_SECURITY, event.at(), event.id()));
+    }
+
+    private void setOfflineFixtureForm(UUID packageId, UUID formId) {
+        assertThat(sql.update("""
+                UPDATE attempt_offline_package SET form_id=UUID_TO_BIN(?) WHERE package_id=UUID_TO_BIN(?)
+                """, formId.toString(), packageId.toString())).isEqualTo(1);
+    }
+
+    private void assertDamagedRestoreLeavesPackageUntouched(OfflineRetentionService retention, OfflineRestoreControl.Window window,
+            OfflinePackageService.Package issued, UUID damagedForm, long position) {
+        var touched = new AtomicBoolean();
+        observer().beforeSql = (statement, connection) -> {
+            if (statement.contains("UPDATE attempt_offline_package SET protected_payload=NULL")
+                    || statement.contains("DELETE FROM attempt_offline_package")) touched.set(true);
+        };
+        try { offlineFailure(() -> retention.replay(window.scope(), position), OfflineContractException.Reason.UNAVAILABLE); }
+        finally { observer().reset(); }
+        assertThat(touched).isFalse();
+        var header = issued.header();
+        assertThat(sql.queryForObject("""
+                SELECT BIN_TO_UUID(form_id) FROM attempt_offline_package WHERE package_id=UUID_TO_BIN(?)
+                """, String.class, header.packageId().toString())).isEqualTo(damagedForm.toString());
+        var bytes = sql.queryForObject("""
+                SELECT protected_payload FROM attempt_offline_package WHERE package_id=UUID_TO_BIN(?)
+                """, (row, index) -> row.getBytes(1), header.packageId().toString());
+        assertThat(bytes).isEqualTo(position == 0 ? issued.protectedBytes() : null);
+        assertThat(count("attempt_offline_removal")).isEqualTo(position);
+        assertThat(offlineRetentionStore.checkpoint(window.restoreId(), header.attemptId())
+                .map(JdbcOfflineRetentionRepository.Checkpoint::position).orElse(0L)).isEqualTo(position);
+        if (position == 0) assertThat(count("attempt_offline_restore_checkpoint")).isZero();
+    }
+
+    private void captureOfflineSnapshot(String catalog, List<String> tables) {
+        admin.execute("CREATE DATABASE " + catalog);
+        for (var table : tables) sql.execute("CREATE TABLE " + catalog + "." + table + " LIKE " + table);
+        tx.executeWithoutResult(status -> tables.forEach(table -> copyOfflineFixtureRows(table, catalog + ".", "")));
+    }
+
+    private void restoreOfflineSnapshot(String catalog, List<String> tables) {
+        tx.executeWithoutResult(status -> {
+            sql.execute("SET FOREIGN_KEY_CHECKS=0");
+            try {
+                for (var table : tables) {
+                    sql.update("DELETE FROM " + table);
+                    copyOfflineFixtureRows(table, "", catalog + ".");
+                }
+            } finally { sql.execute("SET FOREIGN_KEY_CHECKS=1"); }
+        });
+    }
+
+    private static JdbcTemplate archivedOffline(String catalog) {
+        var connection = new DriverManagerDataSource(adminSource.getUrl(), adminSource.getUsername(), adminSource.getPassword());
+        connection.setCatalog(catalog);
+        return new JdbcTemplate(connection);
+    }
+
+    private static OfflineRestoreControl.Issuance archivedIssuance(JdbcTemplate archive, UUID packageId) {
+        return archive.queryForObject("""
+                SELECT BIN_TO_UUID(package_id) package_id, BIN_TO_UUID(command_id) command_id, BIN_TO_UUID(form_id) form_id,
+                       manifest_version, issued_at, expires_at
+                FROM attempt_offline_package WHERE package_id=UUID_TO_BIN(?)
+                """, (row, index) -> new OfflineRestoreControl.Issuance(UUID.fromString(row.getString("package_id")),
+                UUID.fromString(row.getString("command_id")), UUID.fromString(row.getString("form_id")),
+                row.getInt("manifest_version"), row.getObject("issued_at", LocalDateTime.class).toInstant(ZoneOffset.UTC),
+                row.getObject("expires_at", LocalDateTime.class).toInstant(ZoneOffset.UTC)), packageId.toString());
+    }
+
+    private double restoreFailures() {
+        var counter = metrics.find("quizmaker.offline.retention").tags("operation", "restore", "outcome", "FAILED").counter();
+        return counter == null ? 0 : counter.count();
+    }
+
+    private long restoreAuditCount(UUID correlation) {
+        return sql.queryForObject("""
+                SELECT COUNT(*) FROM execution_audit_fact
+                WHERE correlation_id=UUID_TO_BIN(?) AND operation='ENFORCE_RETENTION'
+                """, Long.class, correlation.toString());
+    }
+
+    private static void offlineFailure(Runnable operation, OfflineContractException.Reason reason) {
+        assertThatThrownBy(operation::run).isInstanceOfSatisfying(OfflineContractException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(reason)).hasNoCause();
+    }
+
+    private static void draftReplayFailure(OfflineDraftReplayService replay, OfflineDraftReplayService.Request request,
+            OfflineDraftReplayService.Reason reason) {
+        assertThatThrownBy(() -> replay.replay(request)).isInstanceOfSatisfying(OfflineDraftReplayService.Failure.class,
+                failure -> assertThat(failure.reason()).isEqualTo(reason));
+    }
+
+    private void copyOfflineFixtureRows(String table, String destinationPrefix, String sourcePrefix) {
+        var columns = sql.queryForList("""
+                SELECT column_name FROM information_schema.columns
+                WHERE table_schema=DATABASE() AND table_name=? AND generation_expression=''
+                ORDER BY ordinal_position
+                """, String.class, table);
+        String projection = String.join(", ", columns);
+        sql.update("INSERT INTO " + destinationPrefix + table + " (" + projection + ") SELECT " + projection
+                + " FROM " + sourcePrefix + table);
+    }
+
+    private List<String> offlineEventKinds() {
+        return sql.queryForList("SELECT kind FROM attempt_offline_security_event", String.class);
     }
 
     private AuthRateLimitProperties replayQuotaProperties() {

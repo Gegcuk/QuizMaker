@@ -1,5 +1,7 @@
 package uk.gegc.quizmaker.features.attempt.infra.repository;
 
+import java.time.Clock;
+import java.time.temporal.ChronoUnit;
 import java.util.OptionalLong;
 import java.util.UUID;
 import org.springframework.dao.DataAccessException;
@@ -14,9 +16,13 @@ import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 @Transactional(propagation = Propagation.MANDATORY)
 public class JdbcOfflineReplaySequenceStore implements OfflineReplaySequenceStore {
     private final JdbcTemplate sql;
+    private final JdbcOfflineRetentionRepository retention;
+    private final Clock clock;
 
-    public JdbcOfflineReplaySequenceStore(JdbcTemplate sql) {
+    public JdbcOfflineReplaySequenceStore(JdbcTemplate sql, JdbcOfflineRetentionRepository retention, Clock clock) {
         this.sql = sql;
+        this.retention = retention;
+        this.clock = clock;
     }
 
     @Override public long next(UUID packageId) {
@@ -43,13 +49,7 @@ public class JdbcOfflineReplaySequenceStore implements OfflineReplaySequenceStor
     }
 
     @Override public void append(UUID packageId, long sequence, UUID commandId) {
-        try {
-            sql.update("""
-                    INSERT INTO attempt_offline_replay_sequence (package_id, sequence_number, command_id)
-                    VALUES (UUID_TO_BIN(?), ?, UUID_TO_BIN(?))
-                    """, packageId.toString(), sequence, commandId.toString());
-        } catch (DataAccessException failure) {
-            throw SafeDataAccess.sanitize(failure);
-        }
+        retention.insertSequence(packageId, sequence, commandId);
+        retention.recordAppliedCommand(packageId, clock.instant().truncatedTo(ChronoUnit.MICROS));
     }
 }

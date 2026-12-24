@@ -18,9 +18,5 @@ public interface OfflinePackageStore {
     /** Returns no payload for an absent package and rejects an oversized payload before transferring its bytes. */
     Optional<byte[]> readPayload(UUID attemptId, long maxBytes);
     void insert(Stored row, byte[] bytes);
-    void revoke(UUID attemptId, Instant revokedAt);
-
-    /** Bounded maintenance operations. The eligibility check independently enforces expiry at read time. */
-    int clearExpiredPayloads(Instant now, int limit);
-    int removeExpiredMetadata(Instant now, int limit);
+    void revoke(Stored row, Instant revokedAt);
 }

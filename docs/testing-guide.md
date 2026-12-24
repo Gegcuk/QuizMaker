@@ -2150,6 +2150,78 @@ check measures a host read across multiple Live sessions and two distinct public
 with different numbers of items. Finish with the standard four-worker clean verification.
 Postman coverage begins when an owning issue adds a public Live operation.
 
+## Offline package retention and recovery (#1051)
+
+Run the targeted MySQL scenarios with the offline environment and disposable
+MySQL, followed by the four-worker gate:
+
+```sh
+./mvnw -o test '-Dtest=AttemptStartMySqlIntegrationTest,DraftCommandMySqlIntegrationTest'
+python3 tools/testing/context_benchmark.py verify --workers 4 \
+  --output /private/tmp/quizmaker-1051-verify-RUN
+```
+
+The expiry fixture starts a real practice attempt and issues a real package.
+It verifies the saved expiry, the 30-day detail cutoff, the 90-day security
+cutoff, the single-use marker, and a reached failure between working removal
+and mandatory audit. It also loses the acknowledgement on both sides of
+commit. A fresh transaction distinguishes rollback from committed removal.
+Retrying the same command returns the original time once either case converges.
+Changed input or operator under the
+original command ID conflicts. The security preview reads a bounded page of
+one package with the same number of SQL statements as other packages are added.
+
+The recovery fixture commits an Offline answer, archives a pre-revocation
+snapshot, revokes through the application service and copies its committed
+removal evidence to a separate disposable catalog. It restores the earlier
+rows, uses fresh service instances and the independently read journal, and
+checks that incomplete coverage and a reached checkpoint failure keep the
+package fenced. Replaying the committed revocation twice preserves the original
+time and backup deadline, accepted answer, canonical receipt and marker. The
+original revocation event survives with its original ID and timestamp and
+expires at its original 90-day cutoff. An older V219 removal fact without an
+event ID uses the exact archived event.
+The real download boundary returns its existing 503 problem while coverage is
+pending and its existing 404 problem after the revocation is restored.
+
+Two additional fixtures confirm the independent operation history. A snapshot
+before issuance with zero removals keeps access closed until the archive
+confirms the issuance, then restores the single-use marker and prevents a
+second package. A snapshot before the first draft keeps the committed
+canonical receipt and restores the original sequence from a separate catalog.
+A checkpoint failure after inserting the sequence rolls it back. After recovery
+another command at the same sequence conflicts and the exact original command
+gets its original receipt. The test reads and compares the entire persisted draft.
+The original `ISSUED` and `COMMAND_APPLIED` events also survive the relevant
+earlier snapshots with their original IDs and timestamps. Missing evidence increments
+the bounded restore failure counter. Verified proof of no issuance opens only
+the exact checkpointed window. A truncated security proof leaves a package
+with a real restored event unavailable.
+
+The pre-issuance revocation fixture restores security history with no package
+row or metadata-removal receipt. The scoped binding and checkpoint roll back
+together on an injected failure. A different installation cannot remove the
+event. The correct scope removes it at the original 90-day boundary and
+releases the binding after the last event. A failed mandatory audit rolls
+back the deletion of both the event and the binding. A second fixture retires the event
+before restore and proves that committed removal is replayed before access
+opens. Repeating recovery leaves the retired event absent.
+
+The damaged-snapshot fixture restores the correct package ID with a different
+form ID. It captures real payload and metadata removals in the independent
+journal and checks that the replay reaches no destructive SQL and leaves the
+checkpoint, package row and bytes intact. The metadata-removal case also
+damages the restored row between committed steps. The next step blocks, and
+recovery resumes from the same checkpoint after the correct form is restored.
+
+In the concurrency fixture, one participant's cleanup holds the attempt root
+after clearing the bytes. Their queued answer reaches the competing lock,
+while another participant on the same revision commits and a fresh read sees
+the peer's answer. The waiting command is denied after cleanup commits.
+
+The test's installation authority is a local double. Production use requires an
+independently durable archive and verified coverage for the installed topology.
+
 ## Offline accepted-response and final-submit replay (#652)
 
 On JDK 17, use the fake provider environment and a disposable MySQL instance:
