@@ -81,9 +81,15 @@ class CiWorkflowContractTest(unittest.TestCase):
                          "github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'master'",
                          value(eligibility, "if", 4))
 
+    def test_production_rollouts_queue_multiple_candidates_without_interrupting_the_active_one(self):
+        deploy = block(self.deploy, "  deploy-backend:")
+        concurrency = block(deploy, "    concurrency:")
+        self.assertEqual("production-backend", value(concurrency, "group", 6))
+        self.assertEqual("false", value(concurrency, "cancel-in-progress", 6))
+        self.assertEqual("max", value(concurrency, "queue", 6))
+
     def test_running_release_is_checked_inside_the_lock_before_any_release_side_effect(self):
         deploy = block(self.deploy, "  deploy-backend:")
-        self.assertEqual("production-backend", value(deploy, "group", 6))
         checkout = block(deploy, "      - name: Checkout release guard and Git history")
         self.assertEqual("github.workflow_sha", value(checkout, "ref", 10))
         self.assertEqual("0", value(checkout, "fetch-depth", 10))
