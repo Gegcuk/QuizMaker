@@ -112,14 +112,17 @@ class CiWorkflowContractTest(unittest.TestCase):
         self.assertIn('docker inspect --type container --format \'{{.Image}}\' "$MYSQL_SERVICE_CONTAINER"', run)
         self.assertIn('--image "$mysql_image"', run)
 
-    def test_mysql_preflight_runs_before_env_replacement_and_backend_preflight(self):
+    def test_mysql_preflight_runs_before_replacing_compose_and_environment(self):
         rollout = block(self.deploy, "      - name: Roll out CI-verified backend")
         script = block(rollout, "          script: |")
-        guard = 'python3 -B verify_production_mysql.py .env "$candidate_env"'
-        replace = 'mv -- "$candidate_env" .env'
+        guard = 'mysql_target=$(python3 -B "$deployment_bundle/verify_production_mysql.py"'
+        replace_compose = 'mv -- "$deployment_bundle/docker-compose.yml" docker-compose.yml'
+        replace_env = 'mv -- "$candidate_env" .env'
         candidate = 'docker compose --env-file .env run --rm --no-deps quizmaker-backend --config-preflight'
-        self.assertLess(script.index(guard), script.index(replace))
-        self.assertLess(script.index(replace), script.index(candidate))
+        self.assertIn('.env "$candidate_env" "$deployment_bundle/docker-compose.yml")', script)
+        for replace in (replace_compose, replace_env):
+            self.assertLess(script.index(guard), script.index(replace))
+            self.assertLess(script.index(replace), script.index(candidate))
         self.assertIn('docker start "$mysql_container"', script)
         self.assertNotIn("up -d mysql", script)
         self.assertLess(self.deploy.index("      - name: Stage production MySQL preflight"),

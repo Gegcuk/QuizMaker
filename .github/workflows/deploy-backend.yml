@@ -137,7 +137,7 @@ jobs:
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SERVER_SSH_KEY }}
           source: deployment/*
-          target: /var/www/quizmaker-backend/
+          target: /var/www/quizmaker-backend/.deployments/${{ github.run_id }}-${{ github.run_attempt }}/
           strip_components: 1
           overwrite: true
 
@@ -147,21 +147,23 @@ jobs:
         uses: appleboy/ssh-action@v1.0.3
         env:
           RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+          DEPLOYMENT_ID: ${{ github.run_id }}-${{ github.run_attempt }}
         with:
           host: ${{ secrets.SERVER_HOST }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SERVER_SSH_KEY }}
-          envs: RELEASE_SHA
+          envs: RELEASE_SHA,DEPLOYMENT_ID
           command_timeout: 25m
           script: |
             set -Eeuo pipefail
             cd /var/www/quizmaker-backend
 
             umask 077
+            deployment_bundle=".deployments/$DEPLOYMENT_ID"
             candidate_env=$(mktemp .env.deploy.XXXXXXXX)
-            trap 'rm -f -- "$candidate_env"' EXIT
-            cat > "$candidate_env" <<'EOF'
-            BACKEND_IMAGE="quizmaker-backend:__RELEASE_SHA__"
+            trap 'rm -f -- "$candidate_env"; rm -rf -- "$deployment_bundle"' EXIT
+            printf 'BACKEND_IMAGE="quizmaker-backend:%s"\n' "$RELEASE_SHA" > "$candidate_env"
+            cat >> "$candidate_env" <<'EOF'
             DB_USERNAME="${{ secrets.DB_PROD_USERNAME || 'quizmaker_user' }}"
             DB_PASSWORD="${{ secrets.DB_PASSWORD }}"
             DB_ROOT_PASSWORD="${{ secrets.DB_ROOT_PASSWORD }}"
@@ -255,15 +257,16 @@ jobs:
             # Reservation TTL, estimate safety factor, and currency retain application defaults.
             BILLING_TOKEN_TO_LLM_RATIO="${{ secrets.BILLING_TOKEN_TO_LLM_RATIO || '1000' }}"
             EOF
-            sed -i "s/__RELEASE_SHA__/${RELEASE_SHA}/" "$candidate_env"
-            # Keep the active Compose override and validate the existing database before changing .env.
-            mysql_target=$(python3 -B verify_production_mysql.py .env "$candidate_env")
+            # Validate the staged Compose base with the active overrides before installing either file.
+            mysql_target=$(python3 -B "$deployment_bundle/verify_production_mysql.py" \
+              .env "$candidate_env" "$deployment_bundle/docker-compose.yml")
             read -r mysql_container mysql_status <<< "$mysql_target"
+            mv -- "$deployment_bundle/docker-compose.yml" docker-compose.yml
             mv -- "$candidate_env" .env
-            trap - EXIT
+            cp -Rp -- "$deployment_bundle/mysql-init" .
             release_image="quizmaker-backend:${RELEASE_SHA}"
-            docker load --input quizmaker-backend.tar
-            rm -f quizmaker-backend.tar
+            docker load --input "$deployment_bundle/quizmaker-backend.tar"
+            rm -f -- "$deployment_bundle/quizmaker-backend.tar"
             docker image inspect "$release_image" >/dev/null
             docker compose --env-file .env config --quiet
             # Run preflight through Compose so it receives precisely the environment

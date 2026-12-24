@@ -2,6 +2,7 @@
 """Carry the production Compose selection forward and verify the existing MySQL service."""
 
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -17,6 +18,10 @@ IMAGE_REFERENCES = {ref for repository in REPOSITORIES
                                 f"{repository}@{AMD64_MANIFEST}")}
 REPO_DIGESTS = {f"{repository}@{digest}" for repository in REPOSITORIES for digest in DIGESTS}
 DATA_DIRECTORY = "/var/lib/mysql"
+COMPOSE_SETTINGS = ("COMPOSE_FILE", "COMPOSE_PATH_SEPARATOR")
+BASE_FILES = ("compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml")
+OVERRIDE_FILES = ("compose.override.yml", "compose.override.yaml", "docker-compose.override.yml",
+                  "docker-compose.override.yaml")
 
 
 class GuardError(Exception):
@@ -31,29 +36,55 @@ def docker(args, operation):
     return result.stdout
 
 
-def compose(env_file, args, operation):
-    return docker(["compose", "--env-file", str(env_file), *args], operation)
+def compose(env_file, args, operation, options=()):
+    return docker(["compose", "--env-file", str(env_file), *options, *args], operation)
 
 
-def compose_file_selection(env_file):
-    environment = compose(env_file, ["config", "--environment"], "read the Compose file selection")
-    selections = [line.removeprefix("COMPOSE_FILE=") for line in environment.splitlines()
-                  if line.startswith("COMPOSE_FILE=")]
-    if len(selections) > 1:
-        raise GuardError("The Compose file selection is ambiguous")
-    return next(iter(selections), "")
+def compose_file_settings(env_file, options=()):
+    environment = compose(env_file, ["config", "--environment"], "read the Compose file selection", options)
+    settings = {}
+    for line in environment.splitlines():
+        key, _, value = line.partition("=")
+        if key in COMPOSE_SETTINGS:
+            if key in settings:
+                raise GuardError("The Compose file selection is ambiguous")
+            settings[key] = value
+    return settings
 
 
-def mysql_container(env_file):
+def candidate_compose_options(project_dir, staged_compose, settings):
+    installed_compose = project_dir / "docker-compose.yml"
+    selection = settings.get("COMPOSE_FILE")
+    if selection:
+        files = selection.split(settings.get("COMPOSE_PATH_SEPARATOR", os.pathsep))
+    else:
+        # Follow Compose's default base and override precedence in the production directory.
+        base = next((name for name in BASE_FILES if (project_dir / name).is_file()), None)
+        override = next((name for name in OVERRIDE_FILES if (project_dir / name).is_file()), None)
+        files = [name for name in (base, override) if name]
+    if not files or Path(os.path.abspath(project_dir / files[0])) != installed_compose:
+        raise GuardError("The installed docker-compose.yml must be the first production Compose file")
+    if staged_compose.samefile(installed_compose):
+        raise GuardError("A separate candidate Compose file is required")
+    if any((project_dir / override).resolve() == installed_compose.resolve() for override in files[1:]):
+        raise GuardError("The installed docker-compose.yml appears more than once in the Compose selection")
+
+    options = ["--project-directory", str(project_dir), "-f", str(staged_compose.resolve())]
+    for override in files[1:]:
+        options.extend(["-f", override])
+    return options
+
+
+def mysql_container(env_file, options=()):
     containers = compose(env_file, ["ps", "--all", "--quiet", "mysql"],
-                         "find the existing MySQL service container").split()
+                         "find the existing MySQL service container", options).split()
     if len(containers) != 1 or not re.fullmatch(r"[0-9a-f]{12,64}", containers[0]):
         raise GuardError("Expected one existing MySQL service container; recover the database separately")
     return containers[0]
 
 
-def configured_volume(env_file):
-    config = json.loads(compose(env_file, ["config", "--format", "json"], "resolve the MySQL service"))
+def configured_volume(env_file, options):
+    config = json.loads(compose(env_file, ["config", "--format", "json"], "resolve the MySQL service", options))
     service = config.get("services", {}).get("mysql", {})
     if service.get("image") not in IMAGE_REFERENCES:
         raise GuardError("Compose must select the approved MySQL 8.4.13 image")
@@ -66,20 +97,22 @@ def configured_volume(env_file):
     return volume["name"]
 
 
-def verify(current_env, candidate_env):
+def verify(current_env, candidate_env, staged_compose):
     if current_env.samefile(candidate_env):
         raise GuardError("A separate candidate environment file is required")
-    selection = compose_file_selection(current_env)
-    if selection:
+    settings = compose_file_settings(current_env)
+    options = candidate_compose_options(current_env.parent.resolve(), staged_compose, settings)
+    if settings:
         with candidate_env.open("a", encoding="utf-8") as candidate:
-            escaped = selection.replace("'", "\\'")
-            candidate.write(f"\nCOMPOSE_FILE='{escaped}'\n")
-        if compose_file_selection(candidate_env) != selection:
+            for key, value in settings.items():
+                escaped = value.replace("'", "\\'")
+                candidate.write(f"\n{key}='{escaped}'\n")
+        if compose_file_settings(candidate_env, options) != settings:
             raise GuardError("The candidate did not preserve the production Compose file selection")
 
-    volume = configured_volume(candidate_env)
+    volume = configured_volume(candidate_env, options)
     container = mysql_container(current_env)
-    if mysql_container(candidate_env) != container:
+    if mysql_container(candidate_env, options) != container:
         raise GuardError("The candidate Compose configuration selects a different MySQL service container")
     current, = json.loads(docker(["inspect", "--type", "container", container],
                                  "inspect the existing MySQL container"))
@@ -91,18 +124,27 @@ def verify(current_env, candidate_env):
     if (image.get("Os") != "linux" or image.get("Architecture") != "amd64"
             or not REPO_DIGESTS.intersection(image.get("RepoDigests") or [])):
         raise GuardError("The existing container is not backed by the approved amd64 MySQL 8.4.13 image")
-    status = current["State"]["Status"]
-    if status not in {"running", "exited"}:
-        raise GuardError("The verified MySQL container must be running or stopped normally")
+    state = current["State"]
+    status = state.get("Status")
+    if status == "running":
+        if (state.get("Health") or {}).get("Status") != "healthy":
+            raise GuardError("The running MySQL container must be healthy")
+    elif status == "exited":
+        exit_code = state.get("ExitCode")
+        if (type(exit_code) is not int or exit_code != 0
+                or state.get("OOMKilled") is not False or state.get("Error") != ""):
+            raise GuardError("The MySQL container did not stop cleanly; recover the database separately")
+    else:
+        raise GuardError("The verified MySQL container must be healthy or stopped normally")
     return container, status
 
 
 def main():
-    if len(sys.argv) != 3:
-        print("Usage: verify_production_mysql.py CURRENT_ENV CANDIDATE_ENV", file=sys.stderr)
+    if len(sys.argv) != 4:
+        print("Usage: verify_production_mysql.py CURRENT_ENV CANDIDATE_ENV STAGED_COMPOSE", file=sys.stderr)
         return 1
     try:
-        container, status = verify(Path(sys.argv[1]), Path(sys.argv[2]))
+        container, status = verify(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]))
     except GuardError as error:
         print(f"MySQL deployment preflight failed: {error}", file=sys.stderr)
         return 1
