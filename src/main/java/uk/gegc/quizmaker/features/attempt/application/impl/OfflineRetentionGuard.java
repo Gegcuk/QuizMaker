@@ -64,11 +64,12 @@ public class OfflineRetentionGuard {
                 window.evidenceId().toString(), window.scope().installationId().toString(),
                 window.scope().subjectId().toString(), Long.toString(window.changes()),
                 operations.evidenceId().toString(), Long.toString(operations.lastSequence()),
-                operations.issuance().map(issuance -> issuance.packageId().toString()).orElse("unissued"));
+                operations.issuance().map(issuance -> issuance.packageId().toString()).orElse("unissued"),
+                Long.toString(operations.retainedEvents()));
     }
 
     static long finish(Window window) {
-        return window.changes() + window.operations().lastSequence() + 1;
+        return window.changes() + window.operations().lastSequence() + window.operations().retainedEvents() + 1;
     }
 
     private static void validateOperations(Window window) {
@@ -76,8 +77,11 @@ public class OfflineRetentionGuard {
         require(operations != null && operations.evidenceId() != null && operations.issuance() != null
                 && operations.lastSequence() >= 0 && operations.lastSequence() < Long.MAX_VALUE - window.changes(),
                 UNAVAILABLE);
+        require(operations.retainedEvents() >= 0
+                && operations.retainedEvents() < Long.MAX_VALUE - window.changes() - operations.lastSequence(), UNAVAILABLE);
         if (operations.issuance().isEmpty()) {
-            require(operations.lastSequence() == 0 && window.changes() == 0, UNAVAILABLE);
+            require(operations.lastSequence() == 0 && operations.retainedEvents() == 0 && window.changes() == 0,
+                    UNAVAILABLE);
             return;
         }
         var issuance = operations.issuance().orElseThrow();

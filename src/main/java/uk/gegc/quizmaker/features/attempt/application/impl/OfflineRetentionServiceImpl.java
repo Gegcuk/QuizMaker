@@ -34,6 +34,7 @@ import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAudit;
 import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcOfflineRetentionRepository;
 import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcOfflineRetentionRepository.EventKind;
 import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcOfflineRetentionRepository.PackageState;
+import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcOfflineRetentionRepository.RestoredSecurityScope;
 import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcOfflineRetentionRepository.SecurityEvent;
 
 import static uk.gegc.quizmaker.features.attempt.application.offline.OfflineContractException.Reason.*;
@@ -137,6 +138,10 @@ public class OfflineRetentionServiceImpl implements OfflineRetentionService {
                 || !eligible(target, pkg) || !store.apply(scope, target, at)) {
             return Working.unsuccessful(Outcome.PENDING);
         }
+        if (target.action() == Action.REMOVE_SECURITY && pkg.isEmpty()
+                && !store.hasSecurityBetween(target.packageId(), null, null)) {
+            store.deleteRestoredSecurityScope(new RestoredSecurityScope(scope, target.packageId()));
+        }
         store.record(new Change(command, grant.actorId(), grant.policyVersion(), at));
         audit(command.id(), grant, scope);
         return Working.applied(at);
@@ -234,10 +239,50 @@ public class OfflineRetentionServiceImpl implements OfflineRetentionService {
             }
             return false;
         }
+        long securityPosition = ordinal - operations.lastSequence();
+        UUID previous = securityPosition == 1 ? null : securityEvent(window, securityPosition - 1).id();
+        if (securityPosition <= operations.retainedEvents()) {
+            var event = securityEvent(window, securityPosition);
+            require(previous == null || previous.toString().compareTo(event.id().toString()) < 0, UNAVAILABLE);
+            require(!store.hasSecurityBetween(issuance.packageId(), previous, event.id()), UNAVAILABLE);
+            return reconcileEvent(event);
+        }
+        require(!store.hasSecurityBetween(issuance.packageId(), previous, null), UNAVAILABLE);
+        return finishOperations(window, issuance, stored.isEmpty());
+    }
+
+    private SecurityEvent securityEvent(Window window, long position) {
+        var operations = window.operations();
+        var issuance = operations.issuance().orElseThrow();
+        var proof = restore.orElseThrow().securityEvent(window, position);
+        require(proof != null && operations.evidenceId().equals(proof.evidenceId()) && proof.position() == position
+                && proof.eventId() != null && issuance.packageId().equals(proof.packageId())
+                && issuance.manifestVersion() == proof.version() && proof.kind() != null && precise(proof.recordedAt()),
+                UNAVAILABLE);
+        var event = new SecurityEvent(proof.eventId(), proof.packageId(), proof.version(), proof.kind(), proof.recordedAt());
+        require(known(event), UNAVAILABLE);
+        return event;
+    }
+
+    private boolean finishOperations(Window window, Issuance issuance, boolean missingPackage) {
+        var scope = window.scope();
+        var operations = window.operations();
         require(!store.hasSequenceAfter(issuance.packageId(), operations.lastSequence()), UNAVAILABLE);
-        if (packages.used(scope.attemptId())) return false;
-        store.preserveSingleUse(scope.attemptId());
-        return true;
+        boolean missingMarker = !packages.used(scope.attemptId());
+        if (missingMarker) store.preserveSingleUse(scope.attemptId());
+        var expected = new RestoredSecurityScope(scope, issuance.packageId());
+        var existing = store.restoredSecurityScope(scope.attemptId());
+        require(existing.isEmpty() || existing.orElseThrow().equals(expected), UNAVAILABLE);
+        boolean needBinding = missingPackage && operations.retainedEvents() > 0;
+        if (needBinding && existing.isEmpty()) {
+            store.bindRestoredSecurityScope(expected);
+            return true;
+        }
+        if (!needBinding && existing.isPresent()) {
+            store.deleteRestoredSecurityScope(expected);
+            return true;
+        }
+        return missingMarker;
     }
 
     private static boolean matchesIssuance(Scope scope, Issuance issuance, OfflinePackageStore.Stored stored) {
@@ -261,10 +306,12 @@ public class OfflineRetentionServiceImpl implements OfflineRetentionService {
                 change.removedAt()));
     }
 
-    private void reconcileEvent(SecurityEvent event) {
+    private boolean reconcileEvent(SecurityEvent event) {
         var stored = store.event(event.id());
         require(stored.isEmpty() || event.equals(stored.orElseThrow()), UNAVAILABLE);
-        if (stored.isEmpty()) store.insertEvent(event);
+        if (stored.isPresent()) return false;
+        store.insertEvent(event);
+        return true;
     }
 
     private boolean applyReplay(Scope scope, Change change, boolean absent) {
@@ -301,7 +348,9 @@ public class OfflineRetentionServiceImpl implements OfflineRetentionService {
 
     private boolean bound(Scope scope, UUID packageId, Optional<PackageState> pkg) {
         return pkg.map(state -> supported(state) && packageMatches(scope, packageId, state))
-                .orElseGet(() -> store.removedMetadata(scope, packageId));
+                .orElseGet(() -> store.removedMetadata(scope, packageId)
+                        || store.restoredSecurityScope(scope.attemptId())
+                                .filter(new RestoredSecurityScope(scope, packageId)::equals).isPresent());
     }
 
     private static boolean packageMatches(Scope scope, UUID packageId, PackageState state) {

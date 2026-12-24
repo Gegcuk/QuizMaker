@@ -12,9 +12,9 @@ public interface OfflineRestoreControl {
      * Return empty only for a positively identified live or unaffected attempt. For restores,
      * verify the exact scope, snapshot, lineage, complete ordered removal history, and core
      * attempt recovery (answers, receipts and command uniqueness) before supplying a window.
-     * Independently certify the committed issuance and retained sequence history, including
-     * positive proof of no issuance or no bindings. A deletion coverage report alone cannot
-     * certify either. Pin the decision through the transaction and use preloaded evidence.
+     * Independently certify committed issuance, retained sequence bindings and the exact
+     * retained security journal after all committed removals. Empty histories require positive
+     * proof. Pin both proofs through the transaction and use preloaded evidence.
      */
     Optional<Window> lockWindow(UUID attemptId, UUID subjectId);
 
@@ -29,13 +29,20 @@ public interface OfflineRestoreControl {
     /** Return the verified command bound to this exact package and sequence in the operations proof. */
     Sequence sequence(Window window, long sequence);
 
+    /**
+     * Return the original retained event at this one-based position in ascending binary event
+     * ID order. Bind it to the operations proof. Events already retired in the source must
+     * be absent from this list, even if the snapshot still contains them.
+     */
+    SecurityEvidence securityEvent(Window window, long position);
+
     record Window(UUID restoreId, UUID snapshotId, UUID lineageId, UUID evidenceId, Scope scope, long changes,
                   Operations operations) {
         @Override public String toString() { return "OfflineRestoreWindow[redacted]"; }
     }
 
     /** Empty issuance is an authenticated positive fact. Retained sequences are contiguous from one. */
-    record Operations(UUID evidenceId, Optional<Issuance> issuance, long lastSequence) {
+    record Operations(UUID evidenceId, Optional<Issuance> issuance, long lastSequence, long retainedEvents) {
         @Override public String toString() { return "OfflineRestoreOperations[redacted]"; }
     }
 
@@ -46,6 +53,11 @@ public interface OfflineRestoreControl {
 
     record Sequence(UUID evidenceId, UUID packageId, long number, UUID commandId) {
         @Override public String toString() { return "OfflineRestoreSequence[redacted]"; }
+    }
+
+    record SecurityEvidence(UUID evidenceId, long position, UUID eventId, UUID packageId, int version, String kind,
+                            Instant recordedAt) {
+        @Override public String toString() { return "OfflineRestoreSecurityEvidence[redacted]"; }
     }
 
     record Entry(UUID evidenceId, long position, Change change, boolean verifiedAbsent, UUID revocationEventId) {

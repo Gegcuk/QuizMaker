@@ -2191,9 +2191,21 @@ second package. A snapshot before the first draft keeps the committed
 canonical receipt and restores the original sequence from a separate catalog.
 A checkpoint failure after inserting the sequence rolls it back. After recovery
 another command at the same sequence conflicts and the exact original command
-gets its original receipt with draft version one. Missing evidence increments
+gets its original receipt. The test reads and compares the entire persisted draft.
+The original `ISSUED` and `COMMAND_APPLIED` events also survive the relevant
+earlier snapshots with their original IDs and timestamps. Missing evidence increments
 the bounded restore failure counter. Verified proof of no issuance opens only
-the exact checkpointed window.
+the exact checkpointed window. A truncated security proof leaves a package
+with a real restored event unavailable.
+
+The pre-issuance revocation fixture restores security history with no package
+row or metadata-removal receipt. The scoped binding and checkpoint roll back
+together on an injected failure. A different installation cannot remove the
+event. The correct scope removes it at the original 90-day boundary and
+releases the binding after the last event. A failed mandatory audit rolls
+back the deletion of both the event and the binding. A second fixture retires the event
+before restore and proves that committed removal is replayed before access
+opens. Repeating recovery leaves the retired event absent.
 
 In the concurrency fixture, one participant's cleanup holds the attempt root
 after clearing the bytes. Their queued answer reaches the competing lock,

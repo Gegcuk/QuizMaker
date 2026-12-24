@@ -5,6 +5,7 @@ import java.sql.SQLException;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -40,6 +41,10 @@ public class JdbcOfflineRetentionRepository {
 
     public record Checkpoint(String binding, long position) {
         @Override public String toString() { return "OfflineRestoreCheckpoint[redacted]"; }
+    }
+
+    public record RestoredSecurityScope(Scope scope, UUID packageId) {
+        @Override public String toString() { return "OfflineRestoredSecurityScope[redacted]"; }
     }
 
     public UUID recordEvent(UUID packageId, int version, EventKind kind, Instant at) {
@@ -108,6 +113,52 @@ public class JdbcOfflineRetentionRepository {
     public Optional<SecurityEvent> event(UUID eventId) {
         return first(EVENT_COLUMNS + " WHERE event_id=UUID_TO_BIN(?)",
                 JdbcOfflineRetentionRepository::security, eventId.toString());
+    }
+
+    /** Indexed probe for any package event strictly between supplied boundaries. */
+    public boolean hasSecurityBetween(UUID packageId, UUID after, UUID before) {
+        var statement = new StringBuilder("""
+                SELECT 1 FROM attempt_offline_security_event WHERE package_id=UUID_TO_BIN(?)
+                """);
+        var args = new ArrayList<String>();
+        args.add(packageId.toString());
+        if (after != null) {
+            statement.append(" AND event_id>UUID_TO_BIN(?)");
+            args.add(after.toString());
+        }
+        if (before != null) {
+            statement.append(" AND event_id<UUID_TO_BIN(?)");
+            args.add(before.toString());
+        }
+        return first(statement.append(" LIMIT 1").toString(), (rs, n) -> true, args.toArray()).isPresent();
+    }
+
+    public Optional<RestoredSecurityScope> restoredSecurityScope(UUID attempt) {
+        return first("""
+                SELECT BIN_TO_UUID(installation_id) installation_id, BIN_TO_UUID(subject_id) subject_id,
+                       BIN_TO_UUID(package_id) package_id
+                FROM attempt_offline_restored_security_scope WHERE attempt_id=UUID_TO_BIN(?)
+                """, (rs, n) -> new RestoredSecurityScope(new Scope(uuid(rs, "installation_id"), attempt,
+                uuid(rs, "subject_id")), uuid(rs, "package_id")), attempt.toString());
+    }
+
+    public void bindRestoredSecurityScope(RestoredSecurityScope binding) {
+        var scope = binding.scope();
+        update("""
+                INSERT INTO attempt_offline_restored_security_scope (attempt_id, installation_id, subject_id, package_id)
+                VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?))
+                """, scope.attemptId().toString(), scope.installationId().toString(), scope.subjectId().toString(),
+                binding.packageId().toString());
+    }
+
+    public void deleteRestoredSecurityScope(RestoredSecurityScope binding) {
+        var scope = binding.scope();
+        update("""
+                DELETE FROM attempt_offline_restored_security_scope
+                WHERE attempt_id=UUID_TO_BIN(?) AND installation_id=UUID_TO_BIN(?) AND subject_id=UUID_TO_BIN(?)
+                  AND package_id=UUID_TO_BIN(?)
+                """, scope.attemptId().toString(), scope.installationId().toString(), scope.subjectId().toString(),
+                binding.packageId().toString());
     }
 
     public Optional<UUID> sequenceCommand(UUID packageId, long sequence) {

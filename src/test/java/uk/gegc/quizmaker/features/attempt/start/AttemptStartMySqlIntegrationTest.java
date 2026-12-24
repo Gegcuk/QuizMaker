@@ -4509,7 +4509,7 @@ class AttemptStartMySqlIntegrationTest {
         var restarted = new OfflinePackageServiceImpl(identity, acceptedResponses, lifecycle, attemptAccess, readFacts,
                 snapshots, languageProjection, offlineStore, guard, offlineCrypto, clock, metrics, manager);
         var retention = offlineRetention(installation);
-        var noIssuance = new OfflineRestoreControl.Operations(UUID.randomUUID(), Optional.empty(), 0);
+        var noIssuance = new OfflineRestoreControl.Operations(UUID.randomUUID(), Optional.empty(), 0, 0);
         var window = new OfflineRestoreControl.Window(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
                 UUID.randomUUID(), scope, 0, noIssuance);
         installation.windows.put(attempt.attemptId(), window);
@@ -4525,6 +4525,19 @@ class AttemptStartMySqlIntegrationTest {
         offlineRejected(() -> restarted.verify(attempt.attemptId(), packageId, OFFLINE_LIMITS),
                 OfflineContractException.Reason.UNAVAILABLE);
         offlineRejected(() -> retention.replay(scope, 0), OfflineContractException.Reason.UNAVAILABLE);
+
+        // The retained package has a real ISSUED event. A truncated proof cannot open it.
+        var header = original.header();
+        var issued = new OfflineRestoreControl.Issuance(packageId, request.commandId(), header.formId(),
+                header.version(), header.issuedAt(), header.expiresAt());
+        var truncated = new OfflineRestoreControl.Window(UUID.randomUUID(), window.snapshotId(), window.lineageId(),
+                UUID.randomUUID(), scope, 0,
+                new OfflineRestoreControl.Operations(UUID.randomUUID(), Optional.of(issued), 0, 0));
+        installation.windows.put(attempt.attemptId(), truncated);
+        offlineRejected(() -> retention.replay(scope, 0), OfflineContractException.Reason.UNAVAILABLE);
+        offlineRejected(() -> restarted.verify(attempt.attemptId(), packageId, OFFLINE_LIMITS),
+                OfflineContractException.Reason.UNAVAILABLE);
+        assertThat(offlineRetentionStore.checkpoint(truncated.restoreId(), attempt.attemptId())).isEmpty();
         assertThat(count("attempt_offline_restore_checkpoint")).isEqualTo(1);
         assertThat(count("attempt_offline_removal")).isZero();
     }

@@ -9748,11 +9748,11 @@ on each Offline writer and reader before relying on managed recovery. The
 trusted adapter supplies local, transaction-pinned authority and independent
 committed removal coverage, including the exact snapshot, lineage, attempt and
 the outcome of core recovery. It also certifies the exact issuance or positive
-proof of no issuance, plus the complete retained sequence bindings for the
-issued package. Proof of no removals does not settle this second history.
-Both histories are immutable within a restore window. New writers must be
-present on every node before the installation claims complete coverage. Historical telemetry and
-quota rows are not security-journal entries.
+proof of no issuance, the complete retained sequence bindings and the exact
+retained security events after all committed removals. The adapter pins these
+proofs for the restore window. New writers must be present on every node before
+the installation claims complete coverage. Historical telemetry and quota rows
+do not supply security-journal evidence.
 
 Each recovery step takes the same lifecycle lock and applies the next verified
 change to its exact package or event. Only independent absence evidence lets the
@@ -9764,15 +9764,22 @@ evidence. The normal event cutoff still applies.
 
 After the removal positions, each step checks one verified sequence binding
 against the restored row or inserts that exact binding if the artifact exists.
-This path leaves the underlying commands, responses, canonical receipts and
-security event writer out of execution. The terminal step verifies the
-sequence boundary and preserves the single-use marker even when the snapshot
-predates issuance. Each restored binding or marker commits with audit and
-the checkpoint. A missing package stays unavailable. A repeat returns the
-original result and does not reopen or rewrite a completed checkpoint. Older
-removal-only checkpoints require a fresh authenticated window with both
-histories before managed access can resume. Pending or conflicting recovery
-evidence keeps issuance, download and command replay unavailable for that attempt.
+Recovery then reconciles one retained security event per step in binary ID
+order. `ISSUED`, `COMMAND_APPLIED` and `REVOKED` use their original IDs and
+timestamps. A bounded index probe detects any extra event between proved IDs
+or after the last one. An erased event is excluded from the retained proof.
+The terminal step verifies the sequence boundary and preserves the single-use
+marker even when the snapshot predates issuance. Each restored record commits
+with audit and its checkpoint.
+
+If security events survive without package metadata, V220 binds them to the
+verified installation, attempt, subject and package. Scoped cleanup can then
+use each event's original 90-day cutoff. Cleanup drops the binding when it
+removes the last event and preserves the attempt's single-use marker. A missing
+package stays unavailable. Repeating a completed recovery returns the original
+result. Older checkpoints require a fresh authenticated window that also
+covers retained security events before managed access can resume. Pending or
+conflicting evidence keeps issuance, download and command replay unavailable.
 Installation backup durability, expiry and the client rollout are separate
 proofs under #845, #1058 and #691.
 
