@@ -71,7 +71,7 @@ def seed(root, catalog, documents):
     assignment, roster, key = (str(uuid.uuid4()) for _ in range(3))
     identifiers = ','.join(map(local.identifier, (assignment, teacher['id'], revision['quizRevisionId'], learner['id'], roster)))
     local.sql(f"""
-        CREATE TABLE fixture_scenario_scope (assignment_id BINARY(16) PRIMARY KEY, author_id BINARY(16) NOT NULL,
+        CREATE TABLE IF NOT EXISTS fixture_scenario_scope (assignment_id BINARY(16) PRIMARY KEY, author_id BINARY(16) NOT NULL,
             revision_id BINARY(16) NOT NULL, member_id BINARY(16) NOT NULL, roster_id BINARY(16) NOT NULL);
         INSERT INTO fixture_scenario_scope VALUES ({identifiers});
         """)
@@ -165,7 +165,7 @@ def main():
                 assignment, activity, learner, key = seed(root, catalog, documents)
                 installed = shutil.which('newman')
                 runner = [installed] if installed else ['npx', '--offline', '--yes', '--package', 'newman@6.2.1', 'newman']
-                execute(runner + ['run', str(local.ROOT / 'postman/QuizMaker.postman_collection.json'), '--folder', FOLDER,
+                execute(runner + ['run', str(local.ROOT / 'postman/QuizMaker.Recovery.postman_collection.json'), '--folder', FOLDER,
                                   '--environment', str(root / 'runner.private.json'), '--ignore-redirects',
                                   '--reporter-cli-no-console'], root / 'postman.log')
                 verify_restart(root, catalog, assignment, activity, learner, key)

@@ -16,20 +16,22 @@ FIXTURES = Path(__file__).resolve().parent
 sys.path.insert(0, str(FIXTURES.parents[1] / 'tools'))
 import local_api_fixtures as local
 
-if len(sys.argv) != 3 or sys.argv[1] not in ('prepare', 'seed', 'check', 'cleanup'):
-    raise SystemExit('Usage: practice_feedback.py prepare|seed|check|cleanup /private/tmp/quizmaker-{605,609}-...')
-ROOT = Path(sys.argv[2]).resolve()
-fixture_name = re.fullmatch(r'quizmaker-(605|609)-[A-Za-z0-9_-]+', ROOT.name)
-if ROOT.parent != Path('/private/tmp') or not fixture_name or not ROOT.is_dir():
-    raise SystemExit('Select a private scratch directory under /private/tmp with a quizmaker-605- or quizmaker-609- prefix.')
-ISSUE = fixture_name[1]
-PUBLIC_PRACTICE = ISSUE == '609'
-CATALOG_PATTERN = rf'quizmaker{ISSUE}[a-f0-9]{{12}}'
-if ROOT.stat().st_mode & 0o077:
-    raise SystemExit('Use a scratch directory with mode 700.')
+if __name__ == '__main__':
+    if len(sys.argv) != 3 or sys.argv[1] not in ('prepare', 'seed', 'check', 'cleanup'):
+        raise SystemExit('Usage: practice_feedback.py prepare|seed|check|cleanup /private/tmp/quizmaker-{605,609}-...')
+    ROOT = Path(sys.argv[2]).resolve()
+    fixture_name = re.fullmatch(r'quizmaker-(605|609)-[A-Za-z0-9_-]+', ROOT.name)
+    if ROOT.parent != Path('/private/tmp') or not fixture_name or not ROOT.is_dir():
+        raise SystemExit('Select a private scratch directory under /private/tmp with a quizmaker-605- or quizmaker-609- prefix.')
+    ISSUE = fixture_name[1]
+    PUBLIC_PRACTICE = ISSUE == '609'
+    CATALOG_PATTERN = rf'quizmaker{ISSUE}[a-f0-9]{{12}}'
+    if ROOT.stat().st_mode & 0o077:
+        raise SystemExit('Use a scratch directory with mode 700.')
 COMPOSE = ['docker', 'compose', '--env-file', str(local.ROOT / 'server/local/.env'),
            '-f', str(local.ROOT / 'server/local/compose.yaml')]
-STATE = ROOT / 'runtime.json'
+if __name__ == '__main__':
+    STATE = ROOT / 'runtime.json'
 
 
 def execute(args, log):
@@ -160,7 +162,8 @@ def seed():
     values = {'baseUrl': local.BASE_URL, 'practiceOwner': owner['username'], 'practicePassword': owner['password']}
     output = local.docker('exec', local.APP, 'java', '-Dloader.path=/q605/', '-Dloader.main=PracticeFeedbackFixture',
                           '-cp', '/app/app.jar', 'org.springframework.boot.loader.launch.PropertiesLauncher',
-                          catalog, quiz, publication['quizRevisionId'], str(publication['publicationVersion']), owner['username'])
+                          catalog, quiz, publication['quizRevisionId'], str(publication['publicationVersion']), owner['username'],
+                          *(['public'] if PUBLIC_PRACTICE else []))
     if PUBLIC_PRACTICE:
         local.require(output.splitlines().count('Q609_BOUND') == 1, 'Published practice bindings were not prepared.')
         values.update(practiceQuiz=quiz, practiceRevision=publication['quizRevisionId'],
@@ -191,10 +194,9 @@ def check_unbound_start(quiz, publication, token):
     print('The public start requires prepared question contracts (503 START_CONTRACT_UNAVAILABLE).')
 
 
-def check():
-    catalog = json.loads(STATE.read_text())['catalog']
+def counts(catalog):
     if PUBLIC_PRACTICE:
-        result = database("""
+        return database("""
             SELECT (SELECT COUNT(*) FROM attempt_start_binding WHERE public_practice=TRUE),
                    (SELECT COUNT(*) FROM attempt_trace_event WHERE event_type='HINT_REQUESTED'),
                    (SELECT COUNT(*) FROM attempt_accepted_response),
@@ -205,17 +207,22 @@ def check():
                    (SELECT COUNT(*) FROM attempt_result_notification_event),
                    (SELECT COUNT(*) FROM attempts);
             """, catalog)
-        local.require(result == ['1\t1\t2\t2\t1\t1\t1\t1\t0'], 'Unexpected durable public practice outcome.')
-        print('One public attempt, one hint, two scored answers and one released result. No legacy attempt.')
-        return
-    result = database("""
+    return database("""
         SELECT (SELECT COUNT(*) FROM attempt_trace_event WHERE event_type='HINT_REQUESTED'),
                (SELECT COUNT(*) FROM attempt_accepted_response),
                (SELECT COUNT(*) FROM attempt_practice_feedback),
                (SELECT COUNT(*) FROM attempt_submission);
         """, catalog)
-    local.require(result == ['1\t6\t6\t0'], 'Unexpected durable practice outcome.')
-    print('One hint use, six answers, six item scores and no terminal submission.')
+
+
+def check(baseline=None):
+    catalog = json.loads(STATE.read_text())['catalog']
+    expected = ['1\t1\t2\t2\t1\t1\t1\t1\t0'] if PUBLIC_PRACTICE else ['1\t6\t6\t0']
+    if baseline is not None:
+        from suite_runtime import expected_totals
+        expected = expected_totals(baseline, expected)
+    local.require(counts(catalog) == expected, 'Unexpected durable practice outcome.')
+    print('Verified practice hints, answers, feedback and submission state.')
 
 
 def cleanup():

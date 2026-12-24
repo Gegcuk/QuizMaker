@@ -11,11 +11,16 @@ import local_api_fixtures as fixtures
 
 
 class LocalFixtureSafetyTest(unittest.TestCase):
-    def test_public_environment_contains_only_an_empty_access_placeholder(self):
+    def test_public_environment_contains_only_loopback_and_empty_fixture_placeholders(self):
         environment = json.loads((fixtures.ROOT / 'postman/environments/Local-Docker.postman_environment.json').read_text())
         values = {entry['key']: entry['value'] for entry in environment['values']}
-        self.assertTrue(values.get('accessFixtureData') == '', 'Public Access fixture value must stay empty.')
-        self.assertEqual({'baseUrl', 'accessFixtureData'}, set(values))
+        placeholders = {'accessFixtureData', 'liveResponseFixtureData', 'liveLateAdmissionFixture',
+                        'liveCurrentQuestionFixture', 'liveStreamFixtureData'}
+        self.assertEqual(len(environment['values']), len(values), 'Duplicate public environment key.')
+        self.assertEqual({'baseUrl'} | placeholders, set(values))
+        self.assertTrue(values['baseUrl'] == fixtures.BASE_URL, 'The public environment must target local Docker.')
+        for key in placeholders:
+            self.assertTrue(values[key] == '', f'Public {key} must stay empty.')
 
     def test_access_data_pairs_author_with_another_owners_existing_quiz(self):
         state = {'users': {}, 'sets': {'http-basics': {'id': str(uuid.uuid4())}}}

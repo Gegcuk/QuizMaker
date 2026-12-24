@@ -166,19 +166,20 @@ def seed(root, catalog):
 
 
 def check(root, catalog):
-    local.require(database('SELECT COUNT(*) FROM quiz_publications;', catalog) == ['2'],
+    environment = json.loads((root / 'runner.private.json').read_text())
+    inputs = {value['key']: value['value'] for value in environment['values']}
+    quiz_id = local.identifier(inputs['q1067Quiz'])
+    local.require(database(f'SELECT COUNT(*) FROM quiz_publications WHERE quiz_id={quiz_id};', catalog) == ['2'],
                   'Expected exactly two committed publications after replay.')
-    rows = database("""
+    rows = database(f"""
         SELECT r.publication_version, q.difficulty_grade, BIN_TO_UUID(r.revision_id)
         FROM quiz_publication_receipts r JOIN quiz_revision_items i ON i.quiz_revision_id=r.revision_id
         JOIN question_revisions q ON q.id=i.question_revision_id
-        ORDER BY r.publication_version, i.authored_position;
+        WHERE r.quiz_id={quiz_id} ORDER BY r.publication_version, i.authored_position;
         """, catalog)
     history = [row.split('\t') for row in rows]
     local.require([row[:2] for row in history] == [['1', '5'], ['1', '1'], ['2', '2'], ['2', '1']],
                   'Unexpected committed question difficulty history.')
-    environment = json.loads((root / 'runner.private.json').read_text())
-    inputs = {value['key']: value['value'] for value in environment['values']}
     original_import = json.loads((root / IMPORT_FILES[1]).read_text())[0]
     original_question = local.identifier(inputs['q1067ImportedQuestion'])
     imported_quiz = local.identifier(original_import['id'])
@@ -263,7 +264,7 @@ def main():
                 seed(root, catalog)
                 installed = shutil.which('newman')
                 runner = [installed] if installed else ['npx', '--offline', '--yes', '--package', 'newman@6.2.1', 'newman']
-                execute(runner + ['run', str(local.ROOT / 'postman/QuizMaker.postman_collection.json'),
+                execute(runner + ['run', str(local.ROOT / 'postman/QuizMaker.Recovery.postman_collection.json'),
                                   '--folder', FOLDER, '--environment', str(root / 'runner.private.json'),
                                   '--working-dir', str(root), '--no-insecure-file-read',
                                   '--ignore-redirects', '--reporter-cli-no-console'], root / 'postman.log')

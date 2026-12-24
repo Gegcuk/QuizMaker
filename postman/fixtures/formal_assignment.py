@@ -112,7 +112,7 @@ def example(operation, name=None):
     return json.loads(value) if isinstance(value, str) else copy.deepcopy(value)
 
 
-def seed(root, catalog):
+def seed(root, catalog, *, shared=False):
     # All fixture setup targets the isolated catalog and the same localhost application as Postman.
     local.sql = lambda statement: database(statement, catalog)
     local.STATE_PATH = root / 'users.private.json'
@@ -122,6 +122,16 @@ def seed(root, catalog):
         if persona['key'] in ('author_a', 'author_b', 'reader'):
             local.seed_user(persona, state)
     author, foreign, learner = [state['users'][key] for key in ('author_a', 'author_b', 'reader')]
+    if shared:
+        # The shared verifier also requires the same local teacher grants as assigned scenarios.
+        name = local.text_literal('publication-' + uuid.uuid4().hex[:8])
+        local.sql(f"""
+            INSERT INTO roles(role_name,is_default) VALUES ({name},FALSE);
+            SET @role=LAST_INSERT_ID();
+            INSERT INTO role_permissions(role_id,permission_id)
+                SELECT @role,permission_id FROM permissions WHERE permission_name IN ('ASSIGNMENT_CREATE','ASSIGNMENT_PUBLISH');
+            INSERT INTO user_roles(user_id,role_id) VALUES ({local.identifier(author['id'])},@role);
+        """)
     assignment, roster = str(uuid.uuid4()), str(uuid.uuid4())
     group = copy.deepcopy(next(group for group in groups if group['ownerPersona'] == 'author_a'))
     originals = group['questions']
@@ -157,10 +167,11 @@ def seed(root, catalog):
     finally:
         local.api('POST', '/api/v1/auth/logout', token=token, expected=204)
     keys = ','.join(map(local.identifier, (assignment, author['id'], revision, learner['id'], roster)))
+    table, audience = ('fixture_scenario_scope', 'roster_id') if shared else ('fixture_formal_scope', 'audience_id')
     database(f"""
-        CREATE TABLE fixture_formal_scope (assignment_id BINARY(16) PRIMARY KEY, author_id BINARY(16) NOT NULL,
-            revision_id BINARY(16) NOT NULL, member_id BINARY(16) NOT NULL, audience_id BINARY(16) NOT NULL);
-        INSERT INTO fixture_formal_scope VALUES({keys});
+        CREATE TABLE IF NOT EXISTS {table} (assignment_id BINARY(16) PRIMARY KEY, author_id BINARY(16) NOT NULL,
+            revision_id BINARY(16) NOT NULL, member_id BINARY(16) NOT NULL, {audience} BINARY(16) NOT NULL);
+        INSERT INTO {table} VALUES({keys});
         """, catalog)
     data = {'baseUrl': local.BASE_URL, 'assignmentId': assignment, 'quizRevisionId': revision,
             'sourceVersionId': roster, 'memberId': learner['id'], 'earlyConfig': release_ids[0],

@@ -25,8 +25,8 @@ PRACTICE_ENVIRONMENT = {
 }
 
 
-def verify_restart(root, catalog, account, command):
-    counters = """
+def count_query(revisions=None):
+    return f"""
         SELECT (SELECT COUNT(*) FROM learning_session_response),
                (SELECT COUNT(*) FROM learning_session_start),
                (SELECT COUNT(*) FROM learning_schedule_cycle),
@@ -34,9 +34,17 @@ def verify_restart(root, catalog, account, command):
                (SELECT COUNT(*) FROM learning_enrollment),
                (SELECT COUNT(*) FROM learning_review_event),
                (SELECT COUNT(*) FROM learning_history_result),
-               (SELECT COUNT(*) FROM attempt_result_release);
+               (SELECT COUNT(*) FROM attempt_result_release r
+                JOIN attempt_automatic_result a ON a.id=r.result_id {fixture.result_scope(revisions)});
         """
+
+
+def verify_restart(root, catalog, account, command, baseline=None, *, revisions=None):
+    counters = count_query(revisions)
     expected = ['1\t3\t0\t0\t0\t0\t1\t1']
+    if baseline is not None:
+        from suite_runtime import expected_totals
+        expected = expected_totals(baseline, expected)
     fixture.local.require(fixture.database(counters, catalog) == expected,
                           'Expected three valid starts, one Learning answer, one released mistake and no schedule changes.')
     row, = fixture.database(f"""
@@ -92,10 +100,10 @@ def main():
             fixture.local.save_private(root / 'attempts-v2.json',
                                        fixture.local.api('GET', '/v3/api-docs/attempts-v2'))
             if sys.argv[1] == 'run':
-                account, command = fixture.seed(root, catalog, issue=ISSUE)
+                account, command, _ = fixture.seed(root, catalog, issue=ISSUE)
                 executable = shutil.which('newman')
                 runner = [executable] if executable else ['npx', '--offline', '--yes', '--package', 'newman@6.2.1', 'newman']
-                fixture.execute(runner + ['run', str(fixture.local.ROOT / 'postman/QuizMaker.postman_collection.json'),
+                fixture.execute(runner + ['run', str(fixture.local.ROOT / 'postman/QuizMaker.Recovery.postman_collection.json'),
                                           '--folder', FOLDER, '--environment', str(root / 'runner.private.json'),
                                           '--working-dir', str(root), '--delay-request', '200',
                                           '--no-insecure-file-read', '--ignore-redirects',

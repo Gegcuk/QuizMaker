@@ -21,8 +21,10 @@ import java.util.UUID;
 public final class PracticeFeedbackFixture {
     public static void main(String[] args) {
         String catalog = args[0];
-        boolean publicPractice = catalog.matches("quizmaker609[a-f0-9]{12}");
-        if (!(publicPractice || catalog.matches("quizmaker605[a-f0-9]{12}")) || !System.getenv("SPRING_DATASOURCE_URL")
+        boolean suite = catalog.matches("quizmaker_suite_[a-f0-9]{12}") && catalog.equals(System.getenv("QUIZMAKER_SUITE_CATALOG"));
+        boolean publicPractice = catalog.matches("quizmaker609[a-f0-9]{12}")
+                || (suite && args.length == 6 && "public".equals(args[5]));
+        if (!(suite || publicPractice || catalog.matches("quizmaker605[a-f0-9]{12}")) || !System.getenv("SPRING_DATASOURCE_URL")
                 .startsWith("jdbc:mysql://mysql:3306/" + catalog + "?"))
             throw new IllegalStateException("A disposable practice fixture catalog is required.");
         var quiz = UUID.fromString(args[1]);

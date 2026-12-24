@@ -151,10 +151,10 @@ def seed(root, catalog, spec):
     assignment, roster = str(uuid.uuid4()), str(uuid.uuid4())
     keys = ','.join(map(local.identifier, (assignment, author['id'], revision, learner['id'], roster)))
     database(f"""
-        CREATE TABLE fixture_scenario_scope (assignment_id BINARY(16) PRIMARY KEY, author_id BINARY(16) NOT NULL,
+        CREATE TABLE IF NOT EXISTS fixture_scenario_scope (assignment_id BINARY(16) PRIMARY KEY, author_id BINARY(16) NOT NULL,
             revision_id BINARY(16) NOT NULL, member_id BINARY(16) NOT NULL, roster_id BINARY(16) NOT NULL);
         INSERT INTO fixture_scenario_scope VALUES ({keys});
-        CREATE TABLE fixture_scenario_history_grant (assignment_id BINARY(16) PRIMARY KEY, actor_id BINARY(16) NOT NULL);
+        CREATE TABLE IF NOT EXISTS fixture_scenario_history_grant (assignment_id BINARY(16) PRIMARY KEY, actor_id BINARY(16) NOT NULL);
         INSERT INTO fixture_scenario_history_grant VALUES ({local.identifier(assignment)}, {local.identifier(author['id'])});
         """, catalog)
     deadline = (datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=1)).isoformat().replace('+00:00', 'Z')
@@ -331,7 +331,7 @@ def verify_active_restart(root, catalog, specs, teacher, learner, revision, dead
 
 def run_collection(root):
     command = ['npx', '--offline', '--yes', '--package', 'newman@6.2.1', 'newman', 'run',
-               str(local.ROOT / 'postman/QuizMaker.postman_collection.json'), '--folder', FOLDER,
+               str(local.ROOT / 'postman/QuizMaker.Recovery.postman_collection.json'), '--folder', FOLDER,
                '--environment', str(root / 'runner.private.json'), '--ignore-redirects', '--reporter-cli-no-console']
     result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=240)
     (root / 'postman.log').write_text(REPORT_UUID.sub('[redacted-id]', result.stdout))

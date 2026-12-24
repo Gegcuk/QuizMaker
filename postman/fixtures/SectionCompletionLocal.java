@@ -33,7 +33,7 @@ import java.util.*;
 public final class SectionCompletionLocal {
     public static void main(String[] args) throws Exception {
         String url = System.getenv("SPRING_DATASOURCE_URL");
-        if (url == null || !url.matches("jdbc:mysql://mysql:3306/quizmaker_1080_[a-f0-9]{12}\\?.+"))
+        if (url == null || !url.matches("jdbc:mysql://mysql:3306/quizmaker_(?:1080|suite)_[a-f0-9]{12}\\?.+"))
             throw new IllegalStateException("A disposable #1080 catalog is required.");
         var quiz = UUID.fromString(args[0]);
         var owner = UUID.fromString(args[1]);

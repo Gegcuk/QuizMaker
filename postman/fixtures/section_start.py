@@ -175,11 +175,11 @@ def launch_policy(quiz, author, revision):
     return str(uuid.UUID(reference))
 
 
-def run(root, jar, catalog, specs):
+def run(root, jar, catalog, specs, *, apply_configuration=configure, runner=None):
     author, quiz, base, revision = publish_fixture(root, catalog, specs['quizzes'])
     policy = launch_policy(quiz, author, revision)
     prefix = 'quizmaker.attempts.sectioned-start.'
-    configure(root, jar, catalog, {
+    apply_configuration(root, jar, catalog, {
         prefix + 'enabled': True,
         prefix + 'quiz-id': quiz,
         prefix + 'flat-revision-id': base['quizRevisionId'],
@@ -221,7 +221,7 @@ def run(root, jar, catalog, specs):
     local.require(response['operationId'] == 'readParticipantAttempt' and 'totalScore' in schema
                   and 'Prepared sectioned practice exposes the authorized total' in response['description'],
                   'Expected the prepared section result contract of the verified JAR.')
-    run_collection(root, {
+    (runner or run_collection)(root, {
         'baseUrl': local.BASE_URL, 'q1079Quiz': quiz, 'q1079Revision': revision,
         'q1079Username': author['username'], 'q1079Password': author['password'],
         'q1079Start': json.dumps(start), 'q1079Changed': json.dumps({**start, 'publicationVersion': start['publicationVersion'] + 1}),
@@ -241,7 +241,7 @@ def run_collection(root, values):
         'values': [{'key': key, 'value': value, 'enabled': True, 'type': 'secret'} for key, value in values.items()],
     })
     execute(['npx', '--offline', '--yes', '--package', 'newman@6.2.1', 'newman', 'run',
-             str(local.ROOT / 'postman/QuizMaker.postman_collection.json'), '--folder', FOLDER,
+             str(local.ROOT / 'postman/QuizMaker.Recovery.postman_collection.json'), '--folder', FOLDER,
              '--environment', str(root / 'runner.private.json'), '--ignore-redirects', '--delay-request', '500',
              '--reporter-cli-no-console'], root / 'postman.log')
 

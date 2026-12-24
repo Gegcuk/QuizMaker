@@ -334,6 +334,9 @@ class RecordingRun:
             owner = state['users']['reader']
         finally:
             local.sql, local.STATE_PATH, local.save_private = original_sql, original_state_path, original_save
+        self.prepare_inputs(owner)
+
+    def prepare_inputs(self, owner):
         for name, sample in [('lecture.wav', 1), ('changed.wav', 2)]:
             with self.new_file(self.scratch / name) as stream, wave.open(stream, 'wb') as output:
                 output.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
