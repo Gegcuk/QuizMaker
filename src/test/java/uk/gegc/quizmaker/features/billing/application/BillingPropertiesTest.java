@@ -3,6 +3,9 @@ package uk.gegc.quizmaker.features.billing.application;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.boot.autoconfigure.ImportAutoConfiguration;
+import org.springframework.boot.autoconfigure.context.ConfigurationPropertiesAutoConfiguration;
+import org.springframework.boot.autoconfigure.validation.ValidationAutoConfiguration;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.TestPropertySource;
@@ -16,7 +19,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Tests for BillingProperties configuration binding.
  */
 @Tag("db-serial")
-@SpringBootTest
+@SpringBootTest(classes = {BillingProperties.class, FeatureFlags.class},
+        webEnvironment = SpringBootTest.WebEnvironment.NONE)
+@ImportAutoConfiguration({ConfigurationPropertiesAutoConfiguration.class, ValidationAutoConfiguration.class})
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @TestPropertySource(properties = {
     "billing.reservation-sweeper-ms=30000",
@@ -27,10 +32,7 @@ import static org.assertj.core.api.Assertions.assertThat;
     "billing.strict-amount-validation=false",
     "billing.allow-negative-balance=false",
     "billing.allow-email-fallback-for-customer-ownership=true",
-    "quizmaker.features.billing=true",
-    "spring.jpa.hibernate.ddl-auto=update",
-    "spring.jpa.hibernate.hbm2ddl.auto=update",
-    "spring.flyway.enabled=false"
+    "quizmaker.features.billing=true"
 })
 @ActiveProfiles("test")
 class BillingPropertiesTest {
