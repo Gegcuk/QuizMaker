@@ -50,6 +50,7 @@ public class OfflinePackageServiceImpl implements OfflinePackageService {
     private final PolicySnapshotService snapshots;
     private final PracticeLanguageProjection languages;
     private final OfflinePackageStore store;
+    private final OfflineRetentionGuard retention;
     private final OfflinePackageCrypto crypto;
     private final Clock clock;
     private final MeterRegistry metrics;
@@ -58,7 +59,7 @@ public class OfflinePackageServiceImpl implements OfflinePackageService {
     public OfflinePackageServiceImpl(AuthenticatedSubjectResolver subjects, AcceptedResponseRepository responses,
             AttemptLifecycleService lifecycle, AttemptAccessService access, AttemptReadFactsService facts,
             PolicySnapshotService snapshots, PracticeLanguageProjection languages,
-            OfflinePackageStore store, OfflinePackageCrypto crypto, Clock clock, MeterRegistry metrics,
+            OfflinePackageStore store, OfflineRetentionGuard retention, OfflinePackageCrypto crypto, Clock clock, MeterRegistry metrics,
             PlatformTransactionManager manager) {
         this.subjects = subjects;
         this.responses = responses;
@@ -68,6 +69,7 @@ public class OfflinePackageServiceImpl implements OfflinePackageService {
         this.snapshots = snapshots;
         this.languages = languages;
         this.store = store;
+        this.retention = retention;
         this.crypto = crypto;
         this.clock = clock;
         this.metrics = metrics;
@@ -165,7 +167,7 @@ public class OfflinePackageServiceImpl implements OfflinePackageService {
             var scope = authorize(attemptId);
             var stored = requirePackage(attemptId, packageId);
             requireScope(scope, stored);
-            if (!stored.revoked()) store.revoke(attemptId, now());
+            if (!stored.revoked()) store.revoke(stored, now());
             return null;
         });
     }
@@ -211,6 +213,7 @@ public class OfflinePackageServiceImpl implements OfflinePackageService {
         var granted = access.requireAccess(attemptId, AttemptAccessService.Operation.VIEW);
         require(locked.equals(granted.lifecycle()), STALE_STATE);
         require(store.ownsPracticeStart(attemptId, subject.userId(), granted.quizRevisionId()), INELIGIBLE);
+        retention.requireParticipantAccess(attemptId, subject.userId());
         return new Scope(subject.userId(), granted);
     }
 

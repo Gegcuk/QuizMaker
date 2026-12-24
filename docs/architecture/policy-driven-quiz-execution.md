@@ -9721,6 +9721,46 @@ outcomes without account identifiers or response content. The `.batch-size` summ
 one command count per validated request, including a queue stopped on its first command.
 Provisioning and public activation remain under #691.
 
+### Offline package retention and recovery (#1051)
+
+`OfflineRetentionService` previews one identified personal-practice package and
+pages security evidence using an opaque local continuation. The installation
+supplies the operator, exact attempt and participant scope, policy version and
+current protections. Preview and apply distinguish supported evidence from
+pending classification. Each working request binds an operator, policy version,
+exact target and stable operation ID. Issuance metadata and the package's sequence bindings
+expire at the stored package expiration plus 30 days. The expiry and revocation
+paths clear package bytes. The minimal security journal records issue, revoke
+and first application of a queued command in the source transaction. It stores
+package reference, version, event kind and time. Security events expire
+individually after 90 days. Package metadata deletion preserves the separate
+security journal, the single-use marker, accepted answers and D08 receipts.
+
+Apply uses the canonical lifecycle lock shared by issuance and replay. The
+removal, its durable receipt and required execution audit commit together.
+Operator holds can stop working removal. A preservation conflict can also
+stop protected access and replay. Retrying a committed request returns its
+original removal time and backup deadline. Backup completion is independent.
+
+Use the installation-owned `OfflineRetentionAuthority` and
+`OfflineRestoreControl` with `quizmaker.attempts.offline-retention-managed=true`
+on each Offline writer and reader before relying on managed recovery. The
+trusted adapter supplies local, transaction-pinned authority and independent
+committed removal coverage, including the exact snapshot, lineage, attempt and
+the outcome of core recovery. It distinguishes a positively verified empty
+interval from missing evidence. New writers must be present on every node
+before the installation claims complete coverage. Historical telemetry and
+quota rows are not security-journal entries.
+
+Each recovery step takes the same lifecycle lock and applies the next verified
+change to its exact package or event. Only independent absence evidence lets the
+step settle a target absent from the restored snapshot. Commit removal, the
+single-use marker, original journal fact, audit and checkpoint together. A
+repeat returns the original result. Pending or conflicting recovery evidence
+keeps issuance, download and command replay unavailable for that attempt.
+Installation backup durability, expiry and the client rollout are separate
+proofs under #845, #1058 and #691.
+
 #### Offline outcome metrics
 
 The consuming adapters record counters at the final outcome of each operation. Emit one

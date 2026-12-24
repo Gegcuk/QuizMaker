@@ -67,7 +67,9 @@ import uk.gegc.quizmaker.features.assignment.infra.repository.JdbcAssignmentAdmi
 import uk.gegc.quizmaker.features.assignment.infra.repository.JdbcAssignmentCapacityRepository;
 import uk.gegc.quizmaker.features.assignment.infra.repository.JdbcAssignmentPublicationRepository;
 import uk.gegc.quizmaker.features.assignment.infra.repository.JdbcAssignmentStopRepository;
+import uk.gegc.quizmaker.features.attempt.audit.application.ExecutionAuditService;
 import uk.gegc.quizmaker.features.attempt.audit.application.impl.ExecutionAuditServiceImpl;
+import uk.gegc.quizmaker.features.attempt.support.OfflineRetentionTestInstallation;
 import uk.gegc.quizmaker.features.attempt.audit.infra.JdbcExecutionAuditRepository;
 import uk.gegc.quizmaker.features.attempt.api.OfflinePackageDownloadController;
 import uk.gegc.quizmaker.features.attempt.api.OfflinePackageDownloadErrorHandler;
@@ -178,6 +180,7 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStart
         SectionProgressServiceImpl.class, JdbcSectionProgressRepository.class, JdbcSectionTimingRepository.class,
         JdbcStructuredFormRepository.class, JdbcSectionExecutionPolicyRepository.class,
         OfflinePackageServiceImpl.class, JdbcOfflinePackageStore.class, AesGcmOfflinePackageCrypto.class,
+        OfflineRetentionGuard.class, JdbcOfflineRetentionRepository.class,
         AttemptReadFactsServiceImpl.class, AttemptAccessServiceImpl.class, JdbcAttemptAccessRepository.class,
         ResponseAcceptanceServiceImpl.class, PracticeFeedback.class, PracticeHintServiceImpl.class,
         uk.gegc.quizmaker.features.attempt.infra.repository.JdbcPracticeFeedbackRepository.class,
@@ -432,6 +435,9 @@ class AttemptStartMySqlIntegrationTest {
     @Autowired AttemptLifecycleService lifecycle;
     @Autowired OfflinePackageService offline;
     @Autowired OfflinePackageStore offlineStore;
+    @Autowired JdbcOfflineRetentionRepository offlineRetentionStore;
+    @Autowired OfflineRetentionGuard offlineRetentionGuard;
+    @Autowired ExecutionAuditService executionAudit;
     @Autowired OfflinePackageCrypto offlineCrypto;
     @Autowired OfflinePackageKeys offlineKeys;
     @Autowired AttemptReadFactsService readFacts;
@@ -478,6 +484,9 @@ class AttemptStartMySqlIntegrationTest {
                     "attempt_result_release", "attempt_result_created", "attempt_automatic_grade", "attempt_automatic_result"))
                 sql.update("DELETE FROM " + table);
             sql.update("DELETE FROM attempt_expiry_receipt");
+            sql.update("DELETE FROM attempt_offline_security_event");
+            sql.update("DELETE FROM attempt_offline_removal");
+            sql.update("DELETE FROM attempt_offline_restore_checkpoint");
             sql.update("DELETE FROM attempt_finalization_intent");
             sql.update("DELETE FROM attempt_submission");
             TARGET_TABLES.forEach(table -> sql.update("DELETE FROM " + table));
@@ -4331,21 +4340,193 @@ class AttemptStartMySqlIntegrationTest {
         var started = starts.start(command(prepared(), AnswerOrder.AUTHORED, "offline-expiry"));
         var request = offlineCommand(started);
         var issued = offline.issue(request, OFFLINE_LIMITS);
+        var packageId = issued.header().packageId();
         var expiry = issued.header().expiresAt();
-        assertThat(offlineAt(Clock.fixed(expiry.minus(1, java.time.temporal.ChronoUnit.MICROS), ZoneOffset.UTC))
-                .verify(request.attemptId(), issued.header().packageId(), OFFLINE_LIMITS).header()).isEqualTo(issued.header());
-        var expired = offlineAt(Clock.fixed(expiry, ZoneOffset.UTC));
-        offlineRejected(() -> expired.issue(request, OFFLINE_LIMITS), OfflineContractException.Reason.EXPIRED);
-        int cleared = tx.execute(status -> offlineStore.clearExpiredPayloads(expiry, 1));
-        assertThat(cleared).isEqualTo(1);
+        var installation = new OfflineRetentionTestInstallation();
+        var scope = installation.allow(started.attemptId(), ownerId);
+        var retention = offlineRetention(installation);
+        var micros = java.time.temporal.ChronoUnit.MICROS;
+        clock.at(expiry.minus(1, micros));
+        assertThat(offline.verify(request.attemptId(), packageId, OFFLINE_LIMITS).header()).isEqualTo(issued.header());
+        assertThat(retention.preview(scope, packageId, null, 1).eligible()).isEmpty();
+
+        clock.at(expiry);
+        offlineRejected(() -> offline.issue(request, OFFLINE_LIMITS), OfflineContractException.Reason.EXPIRED);
+        offlineRejected(() -> offline.verify(request.attemptId(), packageId, OFFLINE_LIMITS),
+                OfflineContractException.Reason.EXPIRED);
+        var expiryTarget = retention.preview(scope, packageId, null, 1).eligible().get(0);
+        assertThat(expiryTarget.action()).isEqualTo(OfflineRetentionService.Action.EXPIRE_PAYLOAD);
+        var clear = new OfflineRetentionService.Command(UUID.randomUUID(), scope, expiryTarget);
+        var wrongScope = installation.allow(started.attemptId(), UUID.randomUUID());
+        assertThat(retention.remove(new OfflineRetentionService.Command(clear.id(), wrongScope, expiryTarget)).outcome())
+                .isEqualTo(OfflineRetentionService.Outcome.PENDING);
+        installation.protections.put(started.attemptId(), OfflineRetentionAuthority.Protection.SCHEDULING_HOLD);
+        assertThat(retention.remove(clear).outcome()).isEqualTo(OfflineRetentionService.Outcome.PENDING);
+        assertThat(sql.queryForObject("SELECT payload_available FROM attempt_offline_package", Boolean.class)).isTrue();
+        installation.protections.clear();
+
+        var reachedAudit = new AtomicBoolean();
+        observer().beforeSql = (statement, connection) -> {
+            if (statement.contains("INSERT INTO execution_audit_fact")) {
+                assertThat(sql.queryForObject("SELECT payload_available FROM attempt_offline_package", Boolean.class)).isFalse();
+                assertThat(count("attempt_offline_removal")).isEqualTo(1);
+                reachedAudit.set(true);
+                throw new SQLException("Injected retention audit failure");
+            }
+        };
+        try { offlineRejected(() -> retention.remove(clear), OfflineContractException.Reason.UNAVAILABLE); }
+        finally { observer().reset(); }
+        assertThat(reachedAudit).isTrue();
+        assertThat(sql.queryForObject("SELECT payload_available FROM attempt_offline_package", Boolean.class)).isTrue();
+        assertThat(count("attempt_offline_removal")).isZero();
+
+        var reachedCommit = new AtomicBoolean();
+        observer().beforeCommit = connection -> {
+            assertThat(count("attempt_offline_removal")).isEqualTo(1);
+            assertThat(sql.queryForObject("SELECT payload_available FROM attempt_offline_package", Boolean.class)).isFalse();
+            connection.rollback();
+            reachedCommit.set(true);
+            throw new SQLException("Synthetic commit acknowledgement loss before commit", "08006");
+        };
+        try { offlineRejected(() -> retention.remove(clear), OfflineContractException.Reason.UNAVAILABLE); }
+        finally { observer().reset(); }
+        assertThat(reachedCommit).isTrue();
+        assertThat(sql.queryForObject("SELECT payload_available FROM attempt_offline_package", Boolean.class)).isTrue();
+        assertThat(count("attempt_offline_removal")).isZero();
+
+        reachedCommit.set(false);
+        observer().afterCommit = connection -> {
+            reachedCommit.set(true);
+            throw new SQLException("Synthetic commit acknowledgement loss after commit", "08006");
+        };
+        try { offlineRejected(() -> retention.remove(clear), OfflineContractException.Reason.UNAVAILABLE); }
+        finally { observer().reset(); }
+        assertThat(reachedCommit).isTrue();
         assertThat(sql.queryForObject("SELECT payload_available FROM attempt_offline_package", Boolean.class)).isFalse();
-        int earlyRemoval = tx.execute(status -> offlineStore.removeExpiredMetadata(expiry.plus(Duration.ofDays(29)), 1));
-        int removal = tx.execute(status -> offlineStore.removeExpiredMetadata(expiry.plus(Duration.ofDays(30)), 1));
-        assertThat(earlyRemoval).isZero();
-        assertThat(removal).isEqualTo(1);
+        assertThat(count("attempt_offline_removal")).isEqualTo(1);
+        clock.at(expiry.plusSeconds(1));
+        var cleared = OfflineRetentionService.Working.applied(expiry);
+        assertThat(retention.remove(clear)).isEqualTo(cleared);
+        var originalActor = installation.actor;
+        installation.actor = UUID.randomUUID();
+        assertThat(retention.remove(clear).outcome()).isEqualTo(OfflineRetentionService.Outcome.CONFLICT);
+        installation.actor = originalActor;
+        var changed = new OfflineRetentionService.Target(packageId, 1, expiryTarget.action(), expiry.plusSeconds(1), null);
+        assertThat(retention.remove(new OfflineRetentionService.Command(clear.id(), scope, changed)).outcome())
+                .isEqualTo(OfflineRetentionService.Outcome.CONFLICT);
+        assertThat(sql.queryForObject("SELECT payload_available FROM attempt_offline_package", Boolean.class)).isFalse();
+
+        clock.at(expiry.plus(Duration.ofDays(30)).minus(1, micros));
+        assertThat(retention.preview(scope, packageId, null, 1).eligible()).isEmpty();
+        clock.at(expiry.plus(Duration.ofDays(30)));
+        var metadata = retention.preview(scope, packageId, null, 1).eligible().get(0);
+        assertThat(metadata.action()).isEqualTo(OfflineRetentionService.Action.REMOVE_METADATA);
+        assertThat(retention.remove(new OfflineRetentionService.Command(UUID.randomUUID(), scope, metadata)).outcome())
+                .isEqualTo(OfflineRetentionService.Outcome.APPLIED);
         assertThat(count("attempt_offline_package")).isZero();
         assertThat(count("attempt_offline_package_used")).isEqualTo(1);
-        offlineRejected(() -> expired.issue(offlineCommand(started), OFFLINE_LIMITS), OfflineContractException.Reason.EXPIRED);
+        assertThat(count("attempt_offline_security_event")).isEqualTo(1);
+        offlineRejected(() -> offline.issue(offlineCommand(started), OFFLINE_LIMITS), OfflineContractException.Reason.EXPIRED);
+
+        var securityDeadline = issued.header().issuedAt().plus(Duration.ofDays(90));
+        clock.at(securityDeadline.minus(1, micros));
+        assertThat(retention.preview(scope, packageId, null, 1).eligible()).isEmpty();
+        clock.at(securityDeadline);
+        var security = retention.preview(scope, packageId, null, 1).eligible().get(0);
+        assertThat(security.action()).isEqualTo(OfflineRetentionService.Action.REMOVE_SECURITY);
+        assertThat(retention.remove(new OfflineRetentionService.Command(UUID.randomUUID(), scope, security)).outcome())
+                .isEqualTo(OfflineRetentionService.Outcome.APPLIED);
+        assertThat(count("attempt_offline_security_event")).isZero();
+        assertThat(count("attempt_offline_package_used")).isEqualTo(1);
+        assertThat(count("attempt_offline_removal")).isEqualTo(3);
+    }
+
+    @Test void retentionPagesAnExactPackageWithBoundedReadsAndLeavesUnsupportedEvidencePending() {
+        grant(ownerId, "ATTEMPT_READ");
+        var revision = prepared();
+        var first = starts.start(command(revision, AnswerOrder.AUTHORED, "retention-page"));
+        var original = offline.issue(offlineCommand(first), OFFLINE_LIMITS);
+        var installation = new OfflineRetentionTestInstallation();
+        var scope = installation.allow(first.attemptId(), ownerId);
+        var retention = offlineRetention(installation);
+        var startTime = clock.instant();
+        clock.at(startTime.plus(Duration.ofDays(90)));
+        observer().selects.clear();
+        assertThat(retention.preview(scope, original.header().packageId(), null, 1).nextEvent()).isNull();
+        int firstReads = observer().selects.size();
+        clock.at(startTime);
+        offline.revoke(first.attemptId(), original.header().packageId());
+        for (int i = 0; i < 3; i++) {
+            quizId = newQuiz();
+            var peer = starts.start(command(prepared(), AnswerOrder.AUTHORED, "retention-page-peer-" + i));
+            offline.issue(offlineCommand(peer), OFFLINE_LIMITS);
+        }
+        sql.update("""
+                INSERT INTO attempt_offline_security_event (event_id, package_id, manifest_version, kind, recorded_at)
+                VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), 2, 'FUTURE', ?)
+                """, UUID.randomUUID().toString(), original.header().packageId().toString(),
+                LocalDateTime.ofInstant(startTime, ZoneOffset.UTC));
+        clock.at(startTime.plus(Duration.ofDays(90)));
+        observer().selects.clear();
+        var page = retention.preview(scope, original.header().packageId(), null, 1);
+        assertThat(page.nextEvent()).isNotNull();
+        assertThat(observer().selects).hasSize(firstReads);
+        assertThat(observer().selects.stream().filter(statement -> statement.contains("attempt_offline_security_event")))
+                .singleElement().satisfies(statement -> assertThat(statement).contains("WHERE package_id=", "LIMIT"));
+        var eventIds = new HashSet<UUID>();
+        int pending = 0;
+        int pages = 0;
+        while (true) {
+            pages++;
+            page.eligible().stream().filter(target -> target.eventId() != null)
+                    .forEach(target -> assertThat(eventIds.add(target.eventId())).isTrue());
+            pending += page.pending();
+            if (page.nextEvent() == null) break;
+            assertThat(pages).isLessThan(3);
+            page = retention.preview(scope, original.header().packageId(), page.nextEvent(), 1);
+        }
+        assertThat(pages).isEqualTo(3);
+        assertThat(pending).isEqualTo(1);
+        assertThat(eventIds).hasSize(2);
+        assertThat(count("attempt_offline_security_event")).isEqualTo(6);
+    }
+
+    private OfflineRetentionService offlineRetention(OfflineRetentionTestInstallation installation) {
+        var guard = new OfflineRetentionGuard(offlineRetentionStore, Optional.of(installation),
+                Optional.of(installation), true);
+        return new OfflineRetentionServiceImpl(offlineRetentionStore, offlineStore, lifecycle, Optional.of(installation),
+                Optional.of(installation), guard, executionAudit, clock, metrics, manager);
+    }
+
+    @Test void verifiedEmptyRestoreOpensOnlyItsExactWindow() {
+        grant(ownerId, "ATTEMPT_READ");
+        var attempt = starts.start(command(prepared(), AnswerOrder.AUTHORED, "offline-empty-restore"));
+        var request = offlineCommand(attempt);
+        var original = offline.issue(request, OFFLINE_LIMITS);
+        var packageId = original.header().packageId();
+        var installation = new OfflineRetentionTestInstallation();
+        var scope = installation.allow(attempt.attemptId(), ownerId);
+        var guard = new OfflineRetentionGuard(offlineRetentionStore, Optional.of(installation),
+                Optional.of(installation), true);
+        var restarted = new OfflinePackageServiceImpl(identity, acceptedResponses, lifecycle, attemptAccess, readFacts,
+                snapshots, languageProjection, offlineStore, guard, offlineCrypto, clock, metrics, manager);
+        var retention = offlineRetention(installation);
+        var window = new OfflineRestoreControl.Window(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
+                UUID.randomUUID(), scope, 0);
+        installation.windows.put(attempt.attemptId(), window);
+        offlineRejected(() -> restarted.verify(attempt.attemptId(), packageId, OFFLINE_LIMITS),
+                OfflineContractException.Reason.UNAVAILABLE);
+        assertThat(retention.replay(scope, 0).complete()).isTrue();
+        assertThat(retention.replay(scope, 0).complete()).isTrue();
+        assertThat(restarted.verify(attempt.attemptId(), packageId, OFFLINE_LIMITS).protectedBytes())
+                .isEqualTo(original.protectedBytes());
+        installation.windows.put(attempt.attemptId(), new OfflineRestoreControl.Window(window.restoreId(),
+                UUID.randomUUID(), window.lineageId(), window.evidenceId(), scope, 0));
+        offlineRejected(() -> restarted.verify(attempt.attemptId(), packageId, OFFLINE_LIMITS),
+                OfflineContractException.Reason.UNAVAILABLE);
+        offlineRejected(() -> retention.replay(scope, 0), OfflineContractException.Reason.UNAVAILABLE);
+        assertThat(count("attempt_offline_restore_checkpoint")).isEqualTo(1);
+        assertThat(count("attempt_offline_removal")).isZero();
     }
 
     @Test void offlineIssueAndReplayReadsAreBoundedAcrossSavedForms(TestReporter reporter) {
@@ -4381,7 +4562,7 @@ class AttemptStartMySqlIntegrationTest {
 
     private OfflinePackageService offlineAt(Clock at, OfflinePackageCrypto crypto) {
         return new OfflinePackageServiceImpl(identity, acceptedResponses, lifecycle, attemptAccess, readFacts,
-                snapshots, languageProjection, offlineStore, crypto, at, metrics, manager);
+                snapshots, languageProjection, offlineStore, offlineRetentionGuard, crypto, at, metrics, manager);
     }
 
     private <T> T offlineAsOwner(Callable<T> action) throws Exception {

@@ -2150,6 +2150,46 @@ check measures a host read across multiple Live sessions and two distinct public
 with different numbers of items. Finish with the standard four-worker clean verification.
 Postman coverage begins when an owning issue adds a public Live operation.
 
+## Offline package retention and recovery (#1051)
+
+Run the targeted MySQL scenarios with the offline environment and disposable
+MySQL, followed by the four-worker gate:
+
+```sh
+./mvnw -o test '-Dtest=AttemptStartMySqlIntegrationTest,DraftCommandMySqlIntegrationTest'
+python3 tools/testing/context_benchmark.py verify --workers 4 \
+  --output /private/tmp/quizmaker-1051-verify-RUN
+```
+
+The expiry fixture starts a real practice attempt and issues a real package.
+It verifies the saved expiry, the 30-day detail cutoff, the 90-day security
+cutoff, the single-use marker, and a reached failure between working removal
+and mandatory audit. It also loses the acknowledgement on both sides of
+commit. A fresh transaction distinguishes rollback from committed removal.
+Retrying the same command returns the original time once either case converges.
+Changed input or operator under the
+original command ID conflicts. The security preview reads a bounded page of
+one package with the same number of SQL statements as other packages are added.
+
+The recovery fixture commits an Offline answer, archives a pre-revocation
+snapshot, revokes through the application service and copies its committed
+removal evidence to a separate disposable catalog. It restores the earlier
+rows, uses fresh service instances and the independently read journal, and
+checks that incomplete coverage and a reached checkpoint failure keep the
+package fenced. Replaying the committed revocation twice preserves the original
+time and backup deadline, accepted answer, canonical receipt and marker.
+The real download boundary returns its existing 503 problem while coverage is
+pending and its existing 404 problem after the revocation is restored.
+Verified empty coverage opens only the exact checkpointed window.
+
+In the concurrency fixture, one participant's cleanup holds the attempt root
+after clearing the bytes. Their queued answer reaches the competing lock,
+while another participant on the same revision commits and a fresh read sees
+the peer's answer. The waiting command is denied after cleanup commits.
+
+The test's installation authority is a local double. Production use requires an
+independently durable archive and verified coverage for the installed topology.
+
 ## Offline accepted-response and final-submit replay (#652)
 
 On JDK 17, use the fake provider environment and a disposable MySQL instance:
