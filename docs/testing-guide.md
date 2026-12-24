@@ -5835,8 +5835,9 @@ and phase/stack evidence if another failure occurs.
 
 ### Local commands
 
-Prerequisites: JDK 17 in `JAVA_HOME`, Python 3, Docker, a locally available MySQL 8.4 image,
-and cached Maven dependencies. Dependency/image preparation happens before offline testing.
+Prerequisites: JDK 17 in `JAVA_HOME`, Python 3, Docker, the pinned MySQL 8.4.13 image,
+and cached Maven dependencies. Pull the image before offline testing. CI starts its
+isolated context databases from the same image ID as its MySQL service.
 The local execution launcher currently uses macOS `sandbox-exec` to deny external networking;
 Linux CI uses the existing network namespace. The `prepare`, `check`, and `cleanup` commands
 are platform-independent. The launcher uses checked-in fake environment values, never the
@@ -5845,6 +5846,7 @@ caller's provider credentials. Set no production connection overrides.
 Run from the primary checkout root:
 
 ```bash
+docker pull mysql:8.4.13@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
 python3 -B -m unittest discover -s tools/testing -p 'test_*.py' -v
 python3 tools/testing/context_benchmark.py inventory --check
 python3 tools/testing/context_benchmark.py compare --scope contexts --workers 1,2,4 \

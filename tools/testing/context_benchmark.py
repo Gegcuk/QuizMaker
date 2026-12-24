@@ -22,6 +22,7 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = ROOT / 'tools/testing/context-test-manifest.json'
 LABEL = 'quizmaker.context-run'
+MYSQL_IMAGE = 'mysql:8.4.13@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea'
 
 
 def write_json(path, value):
@@ -384,7 +385,7 @@ def main():
     parser.add_argument('--workers', default='1')
     parser.add_argument('--scope', choices=['contexts', 'full'], default='contexts')
     parser.add_argument('--output', type=Path, default=Path('target/context-benchmark'))
-    parser.add_argument('--image', default='mysql:8.4')
+    parser.add_argument('--image', default=MYSQL_IMAGE)
     parser.add_argument('--serial', action='store_true')
     parser.add_argument('--resource-diagnostics', action='store_true',
                         help='collect test JVM resource data during verify or compare')

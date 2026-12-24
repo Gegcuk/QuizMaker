@@ -4,6 +4,8 @@ import copy
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -67,10 +69,13 @@ def jobs_page(*jobs, total_count=None):
     return {"total_count": len(jobs) if total_count is None else total_count, "jobs": jobs}
 
 
-def deployment_shell_step(name):
+def deployment_step(name):
     workflow = (WORKFLOWS / "deploy-backend.yml").read_text(encoding="utf-8")
-    step = workflow.split(f"      - name: {name}\n", 1)[1].split("\n      - name: ", 1)[0]
-    return textwrap.dedent(step.split("        run: |\n", 1)[1])
+    return workflow.split(f"      - name: {name}\n", 1)[1].split("\n      - name: ", 1)[0]
+
+
+def deployment_shell_step(name):
+    return textwrap.dedent(deployment_step(name).split("        run: |\n", 1)[1])
 
 
 class DeployArtifactTest(unittest.TestCase):
@@ -295,16 +300,83 @@ sys.exit(response.get('status', 0))
             jar = artifacts / "QuizMaker-fixture.jar"
             jar.write_bytes(b"fixture jar payload")
             image_jar = root / "image-build" / jar.name
+            guard_script = root / "verify_production_mysql.py"
+            guard_script.write_bytes(b"fixture production MySQL guard")
+            bundled_guard = root / "deployment" / guard_script.name
             for outcome in ("skipped", "failure", "cancelled", "success"):
                 with self.subTest(outcome=outcome):
                     result = subprocess.run(["bash", "-e", "-c", command], cwd=root, capture_output=True,
-                                            env={"PATH": os.defpath, "DOWNLOAD_OUTCOME": outcome}, timeout=10)
+                                            env={"PATH": os.defpath, "DOWNLOAD_OUTCOME": outcome,
+                                                 "RUNNER_TEMP": str(root)}, timeout=10)
                     if outcome == "success":
                         self.assertEqual(0, result.returncode, result.stderr)
                         self.assertEqual(jar.read_bytes(), image_jar.read_bytes())
+                        self.assertEqual(guard_script.read_bytes(), bundled_guard.read_bytes())
                     else:
                         self.assertEqual(1, result.returncode, result.stderr)
                         self.assertFalse(image_jar.exists())
+                        self.assertFalse(bundled_guard.exists())
+
+    def test_installs_compose_and_environment_only_after_mysql_preflight_accepts_the_staged_files(self):
+        server_root = "/var/www/quizmaker-backend"
+        deployment_id = "123-2"
+        copy_step = deployment_step("Copy deployment bundle")
+        target = copy_step.split("          target: ", 1)[1].splitlines()[0]
+        target = target.replace("${{ github.run_id }}-${{ github.run_attempt }}", deployment_id)
+        self.assertTrue(target.startswith(f"{server_root}/"))
+        subdirectory = target.removeprefix(f"{server_root}/")
+        self.assertTrue(subdirectory.strip("/"), "SCP would overwrite production configuration before preflight")
+        rollout = deployment_step("Roll out CI-verified backend")
+        script = textwrap.dedent(rollout.split("          script: |\n", 1)[1])
+        script = script.split('release_image="quizmaker-backend:', 1)[0]
+        script = re.sub(r"\$\{\{[^}]+}}", "fixture", script)
+        script = script.replace(f"cd {server_root}", 'cd "$TEST_ROOT"')
+
+        for decision in ("reject", "allow"):
+            with self.subTest(decision=decision), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / "server"
+                root.mkdir()
+                live_compose = root / "docker-compose.yml"
+                live_env = root / ".env"
+                live_compose.write_bytes(b"original production Compose\n")
+                live_env.write_bytes(b"COMPOSE_FILE=docker-compose.yml:cutover.yml\n")
+                bundle = Path(directory) / "deployment"
+                (bundle / "mysql-init").mkdir(parents=True)
+                (bundle / "docker-compose.yml").write_bytes(b"new Compose\n")
+                (bundle / "verify_production_mysql.py").write_text("""
+import os
+from pathlib import Path
+import sys
+
+current_env, candidate_env, candidate_compose = map(Path, sys.argv[1:])
+assert current_env.read_bytes() == b'COMPOSE_FILE=docker-compose.yml:cutover.yml\\n'
+assert Path('docker-compose.yml').read_bytes() == b'original production Compose\\n'
+assert candidate_compose.read_bytes() == b'new Compose\\n'
+assert candidate_env.read_text().startswith('BACKEND_IMAGE="quizmaker-backend:')
+if os.environ['GUARD_DECISION'] == 'reject':
+    sys.exit('fixture MySQL preflight rejected the candidate')
+with candidate_env.open('a') as stream:
+    stream.write(current_env.read_text())
+print('1' * 64, 'running')
+""", encoding="utf-8")
+                shutil.copytree(bundle, root / subdirectory)
+
+                result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10,
+                                        env={"PATH": os.pathsep.join((str(Path(sys.executable).parent), os.defpath)),
+                                             "TEST_ROOT": str(root), "DEPLOYMENT_ID": deployment_id,
+                                             "RELEASE_SHA": SHA, "GUARD_DECISION": decision})
+                if decision == "reject":
+                    self.assertEqual(1, result.returncode, result.stderr)
+                    self.assertIn("fixture MySQL preflight rejected the candidate", result.stderr)
+                    self.assertEqual(b"original production Compose\n", live_compose.read_bytes())
+                    self.assertEqual(b"COMPOSE_FILE=docker-compose.yml:cutover.yml\n", live_env.read_bytes())
+                else:
+                    self.assertEqual(0, result.returncode, result.stderr)
+                    self.assertEqual(b"new Compose\n", live_compose.read_bytes())
+                    self.assertIn(f'BACKEND_IMAGE="quizmaker-backend:{SHA}"\n', live_env.read_text())
+                    self.assertIn("COMPOSE_FILE=docker-compose.yml:cutover.yml\n", live_env.read_text())
+                self.assertFalse(list(root.glob(".env.deploy.*")))
+                self.assertFalse((root / subdirectory).exists())
 
     def test_workflows_wire_the_verified_id_and_gate_cleanup_on_a_healthy_rollout(self):
         ci = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")

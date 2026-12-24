@@ -53,6 +53,15 @@ of that migration.
 
 ## Deployment behavior
 
+The workflow stages the release bundle separately and checks the candidate
+Compose file with the active `COMPOSE_FILE` selection before installing the
+new Compose file and `.env`. The existing container must use the pinned amd64
+MySQL 8.4.13 image, and its writable data mount must match the configured
+external volume. A running container must report `healthy`. The workflow can
+start a stopped container only after a zero exit code with no OOM kill or
+Docker error. If the check fails, the installed Compose file and `.env` remain
+in place. Recover the database separately before retrying the backend rollout.
+
 The image and Compose health checks run inside each container and call:
 
 ```text

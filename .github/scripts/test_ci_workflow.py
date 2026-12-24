@@ -1,11 +1,15 @@
 """Protect the CI and deployment conditions that GitHub Actions evaluates."""
 
+import ast
 from pathlib import Path
 import re
 import unittest
 
+from verify_production_mysql import MYSQL_IMAGE
+
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / "workflows"
+ROOT = WORKFLOWS.parent.parent
 
 
 def block(workflow, heading):
@@ -87,6 +91,44 @@ class CiWorkflowContractTest(unittest.TestCase):
         self.assertEqual("production-backend", value(concurrency, "group", 6))
         self.assertEqual("false", value(concurrency, "cancel-in-progress", 6))
         self.assertEqual("max", value(concurrency, "queue", 6))
+
+    def test_mysql_pin_matches_compose_ci_and_local_verification(self):
+        self.assertRegex(MYSQL_IMAGE, r"^mysql:8\.4\.13@sha256:[a-f0-9]{64}$")
+        for path in ("server/backend/docker-compose.yml", "server/local/compose.yaml"):
+            with self.subTest(path=path):
+                mysql = block((ROOT / path).read_text(encoding="utf-8"), "  mysql:")
+                self.assertEqual(MYSQL_IMAGE, value(mysql, "image", 4))
+        build = block(self.ci, "  build-and-test:")
+        self.assertEqual(MYSQL_IMAGE, value(block(build, "      mysql:"), "image", 8))
+        launcher = ast.parse((ROOT / "tools/testing/context_benchmark.py").read_text(encoding="utf-8"))
+        pin, = [node.value for node in launcher.body if isinstance(node, ast.Assign)
+                and any(isinstance(target, ast.Name) and target.id == "MYSQL_IMAGE" for target in node.targets)]
+        self.assertEqual(MYSQL_IMAGE, ast.literal_eval(pin))
+
+    def test_mysql_workers_use_the_ci_service_image_id(self):
+        prepare = block(self.ci, "      - name: Prepare isolated context databases")
+        self.assertEqual("job.services.mysql.id", value(prepare, "MYSQL_SERVICE_CONTAINER", 10))
+        run = block(prepare, "        run: |")
+        self.assertIn('docker inspect --type container --format \'{{.Image}}\' "$MYSQL_SERVICE_CONTAINER"', run)
+        self.assertIn('--image "$mysql_image"', run)
+
+    def test_mysql_preflight_runs_before_replacing_compose_and_environment(self):
+        rollout = block(self.deploy, "      - name: Roll out CI-verified backend")
+        script = block(rollout, "          script: |")
+        guard = 'mysql_target=$(python3 -B "$deployment_bundle/verify_production_mysql.py"'
+        replace_compose = 'mv -- "$deployment_bundle/docker-compose.yml" docker-compose.yml'
+        replace_env = 'mv -- "$candidate_env" .env'
+        candidate = 'docker compose --env-file .env run --rm --no-deps quizmaker-backend --config-preflight'
+        self.assertIn('.env "$candidate_env" "$deployment_bundle/docker-compose.yml")', script)
+        for replace in (replace_compose, replace_env):
+            self.assertLess(script.index(guard), script.index(replace))
+            self.assertLess(script.index(replace), script.index(candidate))
+        self.assertIn('docker start "$mysql_container"', script)
+        self.assertNotIn("up -d mysql", script)
+        self.assertLess(self.deploy.index("      - name: Stage production MySQL preflight"),
+                        self.deploy.index("      - name: Checkout the CI-verified commit"))
+        bundle = block(self.deploy, "      - name: Prepare deployment bundle")
+        self.assertIn('cp "$RUNNER_TEMP/verify_production_mysql.py" deployment/', bundle)
 
     def test_running_release_is_checked_inside_the_lock_before_any_release_side_effect(self):
         deploy = block(self.deploy, "  deploy-backend:")
