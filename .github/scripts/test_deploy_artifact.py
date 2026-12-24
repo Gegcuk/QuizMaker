@@ -1,4 +1,4 @@
-"""Test artifact identity and cleanup against an isolated GitHub CLI fixture."""
+"""Test deployment eligibility, artifact identity and cleanup with a GitHub CLI fixture."""
 
 import copy
 import json
@@ -20,6 +20,7 @@ RUN_ARTIFACTS = f"/repos/{REPOSITORY}/actions/runs/123/artifacts?per_page=100"
 LIST = ["api", "--paginate", "--slurp", RUN_ARTIFACTS]
 SELECT = ["api", "--paginate", "--slurp", f"{RUN_ARTIFACTS}&name={EXPECTED_NAME}"]
 DELETE = ["api", "--include", "--method", "DELETE", f"/repos/{REPOSITORY}/actions/artifacts/101"]
+JOBS = ["api", "--paginate", "--slurp", f"/repos/{REPOSITORY}/actions/runs/123/attempts/2/jobs?per_page=100"]
 
 EVENT = {
     "repository": {"full_name": REPOSITORY, "id": 44},
@@ -47,6 +48,11 @@ ARTIFACT = {
 REPLACEMENT = dict(ARTIFACT, id=202)
 DELETED = {"stdout": "HTTP/2.0 204 No Content\n\n"}
 NOT_FOUND = {"stdout": "HTTP/2.0 404 Not Found\n\n", "status": 1}
+BUILD = {"id": 71, "name": "build-and-test", "run_id": 123, "run_attempt": 2, "head_sha": SHA,
+         "status": "completed", "conclusion": "success"}
+SKIPPED_BUILD = dict(BUILD, conclusion="skipped")
+DOCS_MARKER = {"name": "Confirm documentation-only change", "status": "completed", "conclusion": "success"}
+CLASSIFIER = dict(BUILD, id=72, name="classify-changes", steps=[DOCS_MARKER])
 
 
 def page(*artifacts, total_count=None):
@@ -55,6 +61,10 @@ def page(*artifacts, total_count=None):
 
 def reply(*pages):
     return {"stdout": json.dumps(pages)}
+
+
+def jobs_page(*jobs, total_count=None):
+    return {"total_count": len(jobs) if total_count is None else total_count, "jobs": jobs}
 
 
 def deployment_shell_step(name):
@@ -121,6 +131,49 @@ sys.exit(response.get('status', 0))
         self.assertEqual(outcome == "warning", "::warning::" in result.stdout)
         self.assertNotIn("private-response-marker", result.stdout + result.stderr)
 
+    def assert_eligibility(self, response, *, expected=None):
+        result, calls, outputs = self.invoke("eligibility", [response])
+        self.assertEqual([JOBS], calls)
+        self.assertNotIn("private-response-marker", result.stdout + result.stderr)
+        if expected is None:
+            self.assertEqual(1, result.returncode, result.stderr)
+            self.assertIn("::error::", result.stdout)
+            self.assertEqual([], outputs)
+        else:
+            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+            self.assertEqual([f"decision={expected}"], outputs)
+
+    def test_confirmed_docs_skip_never_looks_up_an_artifact(self):
+        self.assert_eligibility(reply(jobs_page(CLASSIFIER, total_count=2), jobs_page(SKIPPED_BUILD, total_count=2)),
+                                expected="documentation-only")
+
+    def test_full_build_is_eligible_after_classifier_failure_and_still_requires_an_artifact(self):
+        failed_classifier = dict(CLASSIFIER, conclusion="failure", steps=[])
+        self.assert_eligibility(reply(jobs_page(failed_classifier, BUILD)), expected="build-verified")
+        self.assert_selection([reply(page(ARTIFACT))], expected=101)
+        self.assert_selection([reply(page())])
+
+    def test_a_skipped_build_requires_the_completed_classifier_marker(self):
+        for classifier in (dict(CLASSIFIER, steps=[]), dict(CLASSIFIER, steps=[DOCS_MARKER, DOCS_MARKER]),
+                           dict(CLASSIFIER, steps=[dict(DOCS_MARKER, conclusion="skipped")]),
+                           dict(CLASSIFIER, steps=[dict(DOCS_MARKER, status="in_progress")]),
+                           dict(CLASSIFIER, conclusion="failure"), dict(CLASSIFIER, run_attempt=1)):
+            with self.subTest(classifier=classifier):
+                self.assert_eligibility(reply(jobs_page(SKIPPED_BUILD, classifier)))
+
+    def test_job_evidence_must_match_the_run_attempt_sha_and_terminal_status(self):
+        for field, value in {"run_id": 456, "run_attempt": 1, "head_sha": "b" * 40,
+                             "status": "in_progress", "conclusion": "cancelled"}.items():
+            with self.subTest(field=field):
+                self.assert_eligibility(reply(jobs_page(dict(BUILD, **{field: value}))))
+
+    def test_unavailable_incomplete_or_ambiguous_job_evidence_cannot_deploy(self):
+        for response in ({"status": 1, "stderr": "private-response-marker"}, reply(jobs_page()),
+                         reply(jobs_page(BUILD, total_count=2)), reply(jobs_page(BUILD, BUILD)),
+                         reply(jobs_page(BUILD, dict(BUILD, id=73))), reply(jobs_page(SKIPPED_BUILD))):
+            with self.subTest(response=response):
+                self.assert_eligibility(response)
+
     def test_selects_exact_artifact_for_source_attempt(self):
         self.assert_selection([reply(page(ARTIFACT))], expected=101)
 
@@ -163,15 +216,24 @@ sys.exit(response.get('status', 0))
 
     def test_wrong_source_event_stops_before_contacting_github(self):
         for key, value in {"head_repository": {"id": 55}, "repository": {"id": 55},
-                           "event": "pull_request", "head_branch": "main", "conclusion": "cancelled",
+                           "event": "pull_request", "head_branch": "main", "conclusion": "failure",
                            "status": "in_progress", "run_attempt": 0, "head_sha": "unverified"}.items():
             with self.subTest(key=key):
                 event = copy.deepcopy(EVENT)
                 event["workflow_run"][key] = value
-                result, calls, outputs = self.invoke("select", [], event=event)
-                self.assertEqual(1, result.returncode, result.stderr)
-                self.assertEqual([], calls)
-                self.assertEqual([], outputs)
+                for operation in ("eligibility", "select"):
+                    result, calls, outputs = self.invoke(operation, [], event=event)
+                    self.assertEqual(1, result.returncode, result.stderr)
+                    self.assertEqual([], calls)
+                    self.assertEqual([], outputs)
+
+    def test_manual_and_cancelled_runs_have_no_eligibility(self):
+        for event_run in (dict(EVENT["workflow_run"], event="workflow_dispatch"),
+                          dict(EVENT["workflow_run"], conclusion="cancelled")):
+            result, calls, outputs = self.invoke("eligibility", [], event=dict(EVENT, workflow_run=event_run))
+            self.assertEqual(1, result.returncode, result.stderr)
+            self.assertEqual([], calls)
+            self.assertEqual([], outputs)
 
     def test_cleanup_requests_only_consumed_id_then_repeat_is_a_no_op(self):
         inventory = reply(page(REPLACEMENT, total_count=2), page(ARTIFACT, total_count=2))
@@ -262,6 +324,26 @@ sys.exit(response.get('status', 0))
                  "Summarize backend artifact and rollout"]
         positions = [deploy.index(step) for step in steps]
         self.assertEqual(sorted(positions), positions)
+
+    def test_only_a_verified_build_enters_the_production_job_and_concurrency_group(self):
+        ci = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        deploy = (WORKFLOWS / "deploy-backend.yml").read_text(encoding="utf-8")
+        eligibility, rollout = deploy.split("\n  deploy-backend:\n")
+        self.assertIn("    outputs:\n      decision: ${{ steps.source-build.outputs.decision }}", eligibility)
+        self.assertIn("deploy_artifact.py eligibility", eligibility)
+        self.assertIn("ref: ${{ github.workflow_sha }}", eligibility)
+        self.assertNotIn("production-backend", eligibility)
+        self.assertNotIn("actions: write", eligibility)
+        self.assertNotIn("secrets.", eligibility)
+        self.assertIn("    needs: release-eligibility\n"
+                      "    if: needs.release-eligibility.outputs.decision == 'build-verified'", rollout)
+        self.assertIn("    concurrency:\n      group: production-backend\n      cancel-in-progress: false", rollout)
+        classifier, _ = ci.split("\n  build-and-test:\n")
+        detector, marker = classifier.split("- name: Confirm documentation-only change\n")
+        self.assertIn("docs_only: ${{ steps.confirm-docs-only.outputs.docs_only }}", detector)
+        self.assertIn("id: changes\n        continue-on-error: true", detector)
+        self.assertIn("id: confirm-docs-only\n"
+                      "        if: steps.changes.outcome == 'success' && steps.changes.outputs.docs_only == 'true'", marker)
 
 
 if __name__ == "__main__":

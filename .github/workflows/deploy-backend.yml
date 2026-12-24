@@ -7,20 +7,42 @@ on:
     types: [completed]
 
 permissions:
-  actions: write
+  actions: read
   contents: read
 
-concurrency:
-  group: production-backend
-  cancel-in-progress: false
-
 jobs:
-  deploy-backend:
+  release-eligibility:
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_branch == 'master'
     runs-on: ubuntu-latest
+    outputs:
+      decision: ${{ steps.source-build.outputs.decision }}
+    steps:
+      - name: Checkout the deployment workflow revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - name: Verify source CI build outcome
+        id: source-build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/scripts/deploy_artifact.py eligibility
+
+  deploy-backend:
+    needs: release-eligibility
+    if: needs.release-eligibility.outputs.decision == 'build-verified'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    # A documentation-only event must never occupy the production concurrency group.
+    concurrency:
+      group: production-backend
+      cancel-in-progress: false
 
     steps:
       - name: Checkout the CI-verified commit
