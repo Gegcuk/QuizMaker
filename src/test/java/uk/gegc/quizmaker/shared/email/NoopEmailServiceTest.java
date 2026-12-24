@@ -12,11 +12,11 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.ApplicationContext;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.context.junit.jupiter.SpringJUnitConfig;
 import software.amazon.awssdk.services.sesv2.SesV2Client;
 import uk.gegc.quizmaker.shared.email.impl.NoopEmailService;
 
@@ -49,14 +49,10 @@ class NoopEmailServiceTest {
      */
     @Nested
     @Tag("db-serial")
-    @SpringBootTest
+    @SpringJUnitConfig(EmailTestConfiguration.class)
     @ActiveProfiles("test")
     @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
-    @TestPropertySource(properties = {
-        "app.email.provider=noop",
-        "spring.jpa.hibernate.ddl-auto=create-drop",
-        "spring.flyway.enabled=false"
-    })
+    @TestPropertySource(properties = "app.email.provider=noop")
     @DisplayName("Spring Context Configuration Tests")
     class NoopProviderContextTest {
 
