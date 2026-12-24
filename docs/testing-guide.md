@@ -4774,6 +4774,8 @@ The existing `build-and-test` check remains visible and is marked skipped on a c
 
 The deployment workflow checks the jobs of the triggering `master` push CI run and attempt against its `head_sha`. A successful classification with the documentation-only confirmation step and a skipped build ends the workflow before the production job. A successful full build proceeds to exact-attempt artifact verification. Missing or ambiguous job evidence or a missing expected artifact fails the gate. Production rollouts retain their existing concurrency group.
 
+Inside that group, the workflow reads the running backend image and compares its release SHA with the candidate using Git ancestry. If B already runs and is a descendant of A, the queued rollout of A reports `superseded` before requesting the artifact or changing the host. Undeployed documentation commits do not affect the decision. The same release, a newer candidate, and recovery after confirmed absence of a running backend can proceed. Missing, ambiguous, or divergent evidence fails before rollout. New images carry their revision in an OCI label. The probe can identify older images from release tags bound to the running image ID, including a rollback with one surviving original release tag.
+
 Run the Git fixture and simulated deployment checks without Java or MySQL:
 
 ```bash

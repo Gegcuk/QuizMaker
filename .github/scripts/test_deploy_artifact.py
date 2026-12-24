@@ -326,7 +326,6 @@ sys.exit(response.get('status', 0))
         self.assertEqual(sorted(positions), positions)
 
     def test_only_a_verified_build_enters_the_production_job_and_concurrency_group(self):
-        ci = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
         deploy = (WORKFLOWS / "deploy-backend.yml").read_text(encoding="utf-8")
         eligibility, rollout = deploy.split("\n  deploy-backend:\n")
         self.assertIn("    outputs:\n      decision: ${{ steps.source-build.outputs.decision }}", eligibility)
@@ -338,12 +337,6 @@ sys.exit(response.get('status', 0))
         self.assertIn("    needs: release-eligibility\n"
                       "    if: needs.release-eligibility.outputs.decision == 'build-verified'", rollout)
         self.assertIn("    concurrency:\n      group: production-backend\n      cancel-in-progress: false", rollout)
-        classifier, _ = ci.split("\n  build-and-test:\n")
-        detector, marker = classifier.split("- name: Confirm documentation-only change\n")
-        self.assertIn("docs_only: ${{ steps.confirm-docs-only.outputs.docs_only }}", detector)
-        self.assertIn("id: changes\n        continue-on-error: true", detector)
-        self.assertIn("id: confirm-docs-only\n"
-                      "        if: steps.changes.outcome == 'success' && steps.changes.outputs.docs_only == 'true'", marker)
 
 
 if __name__ == "__main__":

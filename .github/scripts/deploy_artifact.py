@@ -137,6 +137,32 @@ def deployment_decision(source):
     raise ArtifactError("The triggering CI attempt skipped build-and-test without a confirmed documentation-only diff.")
 
 
+def release_order(source, ssh_output):
+    prefix = "QUIZMAKER_ACTIVE_RELEASE="
+    observations = [line.removeprefix(prefix) for line in ssh_output.splitlines() if line.startswith(prefix)]
+    if len(observations) != 1:
+        raise ArtifactError("Expected one active backend observation from the deployment host.")
+    active, = observations
+    if active == "none":
+        print("No running backend was found on the deployment host.")
+        return "deploy"
+    if not re.fullmatch(r"[0-9a-f]{40}", active):
+        raise ArtifactError("The deployment host did not report a valid active backend SHA.")
+
+    try:
+        bases = subprocess.run(["git", "merge-base", "--all", source.sha, active],
+                               capture_output=True, text=True, timeout=30, check=True).stdout.splitlines()
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise ArtifactError("Could not verify ancestry between the candidate and running backend.") from None
+    if bases == [active]:
+        print(f"Candidate {source.sha} can deploy with {active} active.")
+        return "deploy"
+    if bases == [source.sha]:
+        print(f"Candidate {source.sha} was superseded by active release {active}.")
+        return "superseded"
+    raise ArtifactError("The candidate and running backend are not on the same release lineage.")
+
+
 def select_artifact(source):
     matches = [artifact for artifact in source.artifacts(name=source.artifact_name).values()
                if artifact.get("name") == source.artifact_name]
@@ -172,7 +198,7 @@ def write_output(name, value):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("eligibility", "select", "cleanup"))
+    parser.add_argument("operation", choices=("eligibility", "order", "select", "cleanup"))
     operation = parser.parse_args(argv).operation
     try:
         source = SourceRun.from_event()
@@ -180,6 +206,8 @@ def main(argv=None):
             decision = deployment_decision(source)
             print(f"Source CI run {source.run_id}, attempt {source.attempt}, SHA {source.sha}: {decision}")
             write_output("decision", decision)
+        elif operation == "order":
+            write_output("decision", release_order(source, os.environ.get("ACTIVE_RELEASE_OBSERVATION", "")))
         elif operation == "select":
             write_output("artifact_id", select_artifact(source))
         else:

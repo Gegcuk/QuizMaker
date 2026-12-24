@@ -1,0 +1,110 @@
+"""Protect the CI and deployment conditions that GitHub Actions evaluates."""
+
+from pathlib import Path
+import re
+import unittest
+
+
+WORKFLOWS = Path(__file__).resolve().parents[1] / "workflows"
+
+
+def block(workflow, heading):
+    """Read a named, indented workflow block through its next sibling."""
+    indent = len(heading) - len(heading.lstrip())
+    lines = workflow.splitlines()
+    start = lines.index(heading) + 1
+    end = next((index for index in range(start, len(lines))
+                if lines[index].strip() and not lines[index].startswith(" " * (indent + 1))), len(lines))
+    return "\n".join(lines[start:end])
+
+
+def value(section, key, indent):
+    """Read a scalar, including a folded expression, at an exact YAML indentation."""
+    match = re.search(rf"^ {{{indent}}}{re.escape(key)}: (.+)$", section, re.MULTILINE)
+    if not match:
+        raise ValueError(f"Missing workflow field {key}")
+    scalar = match[1]
+    if scalar == ">-":
+        scalar = block(section, match[0])
+    return " ".join(scalar.strip().removeprefix("${{").removesuffix("}}").split())
+
+
+class CiWorkflowContractTest(unittest.TestCase):
+    def setUp(self):
+        self.ci = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        self.deploy = (WORKFLOWS / "deploy-backend.yml").read_text(encoding="utf-8")
+
+    def test_branch_pushes_and_pull_requests_run_the_classifier_and_manual_runs_bypass_it(self):
+        triggers = block(self.ci, "on:")
+        for event in ("push", "pull_request"):
+            with self.subTest(event=event):
+                self.assertEqual("[ master, main ]", value(block(triggers, f"  {event}:"), "branches", 4))
+        self.assertIn("  workflow_dispatch:\n", triggers)
+        classifier = block(self.ci, "  classify-changes:")
+        self.assertEqual("github.event_name == 'pull_request' || github.event_name == 'push'",
+                         value(classifier, "if", 4))
+
+    def test_detector_uses_the_event_endpoints_and_full_git_history(self):
+        classifier = block(self.ci, "  classify-changes:")
+        checkout = block(classifier, "      - uses: actions/checkout@v4")
+        self.assertEqual("0", value(checkout, "fetch-depth", 10))
+        detector = block(classifier, "      - name: Detect documentation-only change")
+        self.assertEqual("changes", value(detector, "id", 8))
+        self.assertEqual("true", value(detector, "continue-on-error", 8))
+        self.assertEqual("bash", value(detector, "shell", 8))
+        self.assertEqual("github.event_name", value(detector, "EVENT_NAME", 10))
+        self.assertEqual("github.event.pull_request.base.sha || github.event.before", value(detector, "BASE_SHA", 10))
+        self.assertEqual("github.event.pull_request.head.sha || github.event.after", value(detector, "HEAD_SHA", 10))
+        self.assertEqual('python3 -B .github/scripts/pr_docs_only.py "$EVENT_NAME" "$BASE_SHA" "$HEAD_SHA" '
+                         '| tee -a "$GITHUB_OUTPUT"', value(detector, "run", 8))
+
+    def test_only_successful_documentation_classification_skips_the_required_build(self):
+        classifier = block(self.ci, "  classify-changes:")
+        self.assertEqual("steps.confirm-docs-only.outputs.docs_only", value(classifier, "docs_only", 6))
+        marker = block(classifier, "      - name: Confirm documentation-only change")
+        self.assertEqual("confirm-docs-only", value(marker, "id", 8))
+        self.assertEqual("steps.changes.outcome == 'success' && steps.changes.outputs.docs_only == 'true'",
+                         value(marker, "if", 8))
+        self.assertIn('echo \'docs_only=true\' >> "$GITHUB_OUTPUT"', marker)
+
+        build = block(self.ci, "  build-and-test:")
+        self.assertEqual("classify-changes", value(build, "needs", 4))
+        self.assertEqual("!cancelled() && (needs.classify-changes.result != 'success' || "
+                         "needs.classify-changes.outputs.docs_only != 'true')", value(build, "if", 4))
+
+    def test_only_master_push_builds_upload_an_artifact_and_successful_ones_can_seek_release(self):
+        build = block(self.ci, "  build-and-test:")
+        upload = block(build, "      - name: Upload tested backend artifact")
+        self.assertEqual("github.event_name == 'push' && github.ref == 'refs/heads/master'", value(upload, "if", 8))
+        eligibility = block(self.deploy, "  release-eligibility:")
+        self.assertEqual("github.event.workflow_run.conclusion == 'success' && "
+                         "github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'master'",
+                         value(eligibility, "if", 4))
+
+    def test_running_release_is_checked_inside_the_lock_before_any_release_side_effect(self):
+        deploy = block(self.deploy, "  deploy-backend:")
+        self.assertEqual("production-backend", value(deploy, "group", 6))
+        checkout = block(deploy, "      - name: Checkout release guard and Git history")
+        self.assertEqual("github.workflow_sha", value(checkout, "ref", 10))
+        self.assertEqual("0", value(checkout, "fetch-depth", 10))
+        active = block(deploy, "      - name: Read active backend release")
+        self.assertEqual("active-release", value(active, "id", 8))
+        self.assertEqual(".github/scripts/read_active_backend_release.sh", value(active, "script_path", 10))
+        self.assertEqual("true", value(active, "capture_stdout", 10))
+        order = block(deploy, "      - name: Verify deployment order")
+        self.assertEqual("release-order", value(order, "id", 8))
+        self.assertEqual("steps.active-release.outputs.stdout", value(order, "ACTIVE_RELEASE_OBSERVATION", 10))
+        self.assertEqual("python3 -B .github/scripts/deploy_artifact.py order", value(order, "run", 8))
+
+        for name in ("Checkout the CI-verified commit", "Verify source CI artifact", "Prepare deployment bundle",
+                     "Build CI-tested release image", "Copy deployment bundle", "Roll out CI-verified backend"):
+            with self.subTest(step=name):
+                heading = f"      - name: {name}"
+                self.assertGreater(deploy.index(heading), deploy.index("      - name: Verify deployment order"))
+                self.assertEqual("steps.release-order.outputs.decision == 'deploy'", value(block(deploy, heading), "if", 8))
+        self.assertIn('--label "org.opencontainers.image.revision=${RELEASE_SHA}"',
+                      block(deploy, "      - name: Build CI-tested release image"))
+
+
+if __name__ == "__main__":
+    unittest.main()
