@@ -2,7 +2,6 @@ package uk.gegc.quizmaker.features.attempt.infra.repository;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
@@ -16,9 +15,16 @@ import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import uk.gegc.quizmaker.features.attempt.application.OfflineRetentionService;
 import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageContract.Header;
 import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageContract.Protection;
 import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageStore;
+import uk.gegc.quizmaker.features.attempt.application.OfflineRetentionService.Action;
+import uk.gegc.quizmaker.features.attempt.application.OfflineRetentionService.Change;
+import uk.gegc.quizmaker.features.attempt.application.OfflineRetentionService.Command;
+import uk.gegc.quizmaker.features.attempt.application.OfflineRetentionService.Scope;
+import uk.gegc.quizmaker.features.attempt.application.OfflineRetentionService.Target;
+import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcOfflineRetentionRepository.EventKind;
 import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 
 import static uk.gegc.quizmaker.features.attempt.application.offline.OfflineContractException.Reason.*;
@@ -27,11 +33,12 @@ import static uk.gegc.quizmaker.features.attempt.application.offline.OfflineCont
 @Repository
 @Transactional(propagation = Propagation.MANDATORY)
 public class JdbcOfflinePackageStore implements OfflinePackageStore {
-    private static final Duration METADATA_RETENTION = Duration.ofDays(30);
     private final NamedParameterJdbcTemplate sql;
+    private final JdbcOfflineRetentionRepository retention;
 
-    public JdbcOfflinePackageStore(NamedParameterJdbcTemplate sql) {
+    public JdbcOfflinePackageStore(NamedParameterJdbcTemplate sql, JdbcOfflineRetentionRepository retention) {
         this.sql = sql;
+        this.retention = retention;
     }
 
     @Override public boolean ownsPracticeStart(UUID attemptId, UUID subjectId, UUID revisionId) {
@@ -98,36 +105,21 @@ public class JdbcOfflinePackageStore implements OfflinePackageStore {
                     UUID_TO_BIN(:form), :manifestVersion, :formVersion, :algorithm, :keyVersion, :state,
                     :issuedAt, :expiresAt, :payload)
                 """, parameters);
+        retention.recordEvent(h.packageId(), h.version(), EventKind.ISSUED, h.issuedAt());
     }
 
-    @Override public void revoke(UUID attemptId, Instant revokedAt) {
-        update("""
-                UPDATE attempt_offline_package SET revoked_at=:at, protected_payload=NULL
-                WHERE attempt_id=UUID_TO_BIN(:attempt) AND revoked_at IS NULL
-                """, attempt(attemptId).addValue("at", utc(revokedAt)));
-    }
-
-    @Override public int clearExpiredPayloads(Instant now, int limit) {
-        return update("""
-                UPDATE attempt_offline_package SET protected_payload=NULL
-                WHERE payload_available=TRUE AND expires_at <= :cutoff ORDER BY expires_at, attempt_id LIMIT :limit
-                """, maintenance(now, limit));
-    }
-
-    @Override public int removeExpiredMetadata(Instant now, int limit) {
-        return update("""
-                DELETE FROM attempt_offline_package
-                WHERE expires_at <= :cutoff ORDER BY expires_at, attempt_id LIMIT :limit
-                """, maintenance(now.minus(METADATA_RETENTION), limit));
+    @Override public void revoke(Stored row, Instant revokedAt) {
+        var h = row.header();
+        var scope = new Scope(null, h.attemptId(), h.subjectId());
+        var eventId = retention.recordEvent(h.packageId(), h.version(), EventKind.REVOKED, revokedAt);
+        var target = new Target(h.packageId(), h.version(), Action.REVOKE, h.expiresAt(), eventId);
+        require(retention.apply(scope, target, revokedAt), UNAVAILABLE);
+        retention.record(new Change(new Command(UUID.randomUUID(), scope, target), h.subjectId(),
+                OfflineRetentionService.POLICY_VERSION, revokedAt));
     }
 
     private static MapSqlParameterSource attempt(UUID id) {
         return new MapSqlParameterSource("attempt", id.toString());
-    }
-
-    private static MapSqlParameterSource maintenance(Instant cutoff, int limit) {
-        require(limit > 0, INVALID);
-        return new MapSqlParameterSource("cutoff", utc(cutoff)).addValue("limit", limit);
     }
 
     private <T> List<T> query(String statement, MapSqlParameterSource parameters, RowMapper<T> mapper) {
