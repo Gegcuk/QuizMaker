@@ -4,28 +4,32 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.annotation.ComponentScan;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.context.junit.jupiter.SpringJUnitConfig;
 import uk.gegc.quizmaker.features.document.api.dto.ProcessDocumentRequest;
 import uk.gegc.quizmaker.features.document.application.ConvertedDocument;
 import uk.gegc.quizmaker.features.document.application.DocumentChunkingService;
+import uk.gegc.quizmaker.features.document.infra.text.SentenceBoundaryDetector;
+import uk.gegc.quizmaker.features.document.infra.util.ChunkTitleGenerator;
 
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 @Tag("db-serial")
-@SpringBootTest
+@SpringJUnitConfig({DocumentChunkingService.class, SizeBasedChunkerIntegrationTest.ChunkerComponents.class,
+        SentenceBoundaryDetector.class, ChunkTitleGenerator.class})
 @ActiveProfiles("test")
-@TestPropertySource(properties = {
-        "document.chunking.default-strategy=SIZE_BASED",
-        "spring.jpa.hibernate.ddl-auto=update",
-        "spring.jpa.hibernate.hbm2ddl.auto=update",
-        "spring.flyway.enabled=false"
-})
+@TestPropertySource(properties = "document.chunking.default-strategy=SIZE_BASED")
 @DisplayName("SizeBasedChunker Integration Tests")
 class SizeBasedChunkerIntegrationTest {
+
+    // Discover the strategies as Spring components without loading the file converters.
+    @ComponentScan(basePackageClasses = UniversalChunker.class, resourcePattern = "*Chunker.class")
+    static class ChunkerComponents {
+    }
 
     @Autowired
     private DocumentChunkingService documentChunkingService;
