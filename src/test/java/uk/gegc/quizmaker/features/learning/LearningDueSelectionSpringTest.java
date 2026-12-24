@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.learning;
 
 import io.micrometer.core.instrument.MeterRegistry;
+import uk.gegc.quizmaker.features.learning.application.impl.LearningActor;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -52,7 +53,7 @@ class LearningDueSelectionSpringTest {
         @Bean LearningDueSelectionService service(LearningDueSelectionRepository repository, AuthenticatedUserLookup users,
                 List<LearningSessionSourceVerifier> sources, LearningDueSelectionConfig config,
                 SimpleMeterRegistry metrics, PlatformTransactionManager manager) {
-            return new LearningDueSelectionServiceImpl(repository, users, sources, config,
+            return new LearningDueSelectionServiceImpl(repository, new LearningActor(users, java.util.Optional.empty()), sources, config,
                     Clock.fixed(TIME.plusNanos(789), ZoneOffset.UTC), metrics, manager);
         }
     }
@@ -180,7 +181,7 @@ class LearningDueSelectionSpringTest {
             when(repository.find(ANNA, SOURCE, TIME, null, 3)).thenReturn(List.of());
             var metrics = mock(MeterRegistry.class);
             when(metrics.counter(anyString(), any(String[].class))).thenThrow(new IllegalStateException("telemetry unavailable"));
-            assertThat(new LearningDueSelectionServiceImpl(repository, users, List.of((learner, source) -> true),
+            assertThat(new LearningDueSelectionServiceImpl(repository, new LearningActor(users, java.util.Optional.empty()), List.of((learner, source) -> true),
                     c.getBean(LearningDueSelectionConfig.class), Clock.fixed(TIME, ZoneOffset.UTC), metrics,
                     c.getBean(PlatformTransactionManager.class)).select(request(2, null)).outcome()).isEqualTo(Outcome.EMPTY);
         });

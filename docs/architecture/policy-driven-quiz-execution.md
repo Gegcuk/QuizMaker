@@ -8425,6 +8425,51 @@ authorization. Final release visits the completed form's captures once per item.
 personal data and future retention ownership apply to the new Learning evidence.
 
 <a id="learning-first-conformance"></a>
+### Private Learning erasure and replay (#1048)
+
+`LearningRetention` owns the private graph of one learner for an explicitly confirmed,
+installation-scoped request. The graph includes session and enrollment receipts, retained
+forms and history references, active and superseded schedule cycles, FSRS and custom state,
+private plans and bindings, and nested Learning sets. It preserves shared publications,
+question revisions, assessment results, publication preparation and the separate command budget.
+There is no age-based erasure. The installation must resolve protection and authorization for
+the whole graph. An active session, unsupported stored strategy or inconsistent ownership leaves
+that graph pending. Independently authorized learner graphs can proceed separately.
+
+Preview reads the graph's version and per-family counts. Confirmation binds that version.
+A private Learning mutation changes the version in its own transaction. Reads share the
+account lock through their READ_COMMITTED transaction, including when the learner has no
+fence row yet. Erasure and replay lock the account exclusively before the durable learner
+fence. After account removal the fence still serializes work. The executor applies one
+bounded row batch at a time in foreign-key order. The change, progress, receipt and audit
+commit together. A partially applied operation fences the graph until completion.
+
+The restore authority supplies verified coverage for the exact installation, snapshot,
+lineage and learner. Verified empty coverage is explicit. Missing evidence keeps access
+closed. A preservation conflict pauses replay before another physical deletion. Verified
+whole-graph erasure covers the older private records in its snapshot. Reconciliation checks
+and records the original command's receipts in bounded pages before physical erasure.
+The final transaction reconciles the original request status and completes the checkpoint.
+Exact step retries return the original committed receipt after current authorization.
+The original time of erasure and backup deadline survive replay. Independent evidence of
+coverage and actual backup expiry belongs to the selected installation under #845.
+
+Replay leaves a completed V217 checkpoint pending and preserves the learner's graph.
+The checkpoint identifies the old snapshot and later Learning writes may already exist.
+An unfinished V217 checkpoint requires its original restore fence before replay can continue.
+
+`quizmaker.learning.retention.oldest_pending_ms` reports the age of the oldest durable
+unfinished request for managed installations. V218 derives the start of existing V217
+requests from their original position-zero receipt.
+
+The operation is internal and disabled without the installation authority and recovery
+control. Installation readiness requires `quizmaker.learning.retention-managed=true` on every
+Learning reader and writer and during recovery, upgraded writers, and an independently
+retained committed journal with completeness and lineage verification. Keep restored Learning
+unavailable until that control can identify the installation and its exact coverage. #851
+owns account-level coordination, and the existing Learning HTTP contracts and public
+activation gates remain in place.
+
 ### First single-quiz Learning conformance and activation boundary (#667)
 
 `LearningConformanceMySqlIntegrationTest` runs the production application context with

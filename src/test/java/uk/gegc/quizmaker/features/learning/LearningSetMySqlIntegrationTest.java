@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.learning;
 
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import uk.gegc.quizmaker.features.learning.application.impl.LearningActor;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -120,8 +121,8 @@ class LearningSetMySqlIntegrationTest {
             public Optional<UUID> lockActiveUserId(String name) { return sql.query("SELECT BIN_TO_UUID(user_id) FROM users WHERE username=? AND is_active=TRUE AND is_deleted=FALSE FOR SHARE",(r,n)->UUID.fromString(r.getString(1)),name).stream().findFirst(); }
         };
         authority=new JdbcPublishedLearningSourceVerifier(sql); schedules=new JdbcLearningScheduleRepository(new NamedParameterJdbcTemplate(sql));
-        sessions=new LearningSessionServiceImpl(new JdbcLearningSessionRepository(new NamedParameterJdbcTemplate(sql)),org.mockito.Mockito.mock(uk.gegc.quizmaker.features.learning.domain.repository.LearningCommandBudget.class),users,List.of(authority),clock,metrics,manager);
-        fsrs=new LearningScheduleServiceImpl(schedules,users,List.of(authority),List.of(s->completedSessions.contains(s.id())),sessions,new FsrsSchedulingStrategyImpl(),clock,metrics,manager);
+        sessions=new LearningSessionServiceImpl(new JdbcLearningSessionRepository(new NamedParameterJdbcTemplate(sql)),org.mockito.Mockito.mock(uk.gegc.quizmaker.features.learning.domain.repository.LearningCommandBudget.class),new LearningActor(users, java.util.Optional.empty()),List.of(authority),clock,metrics,manager);
+        fsrs=new LearningScheduleServiceImpl(schedules,new LearningActor(users, java.util.Optional.empty()),List.of(authority),List.of(s->completedSessions.contains(s.id())),sessions,new FsrsSchedulingStrategyImpl(),clock,metrics,manager);
         var rate=new LearningCommandRateConfig(); budget=new JdbcLearningCommandBudget(sql,clock,rate);
         limits=new LearningDueSelectionConfig(); limits.setMaxBatchSize(100);
         repository=new JdbcLearningPlanRepository(new NamedParameterJdbcTemplate(sql)); service=service(repository);
@@ -140,7 +141,7 @@ class LearningSetMySqlIntegrationTest {
         assertThat(count("spaced_repetition_entry")).isZero(); assertThat(count("repetition_review_log")).isZero();
         assertThat(count("attempt_automatic_result")).isZero(); assertThat(count("attempts")).isZero(); metrics.close();
     }
-    LearningPlanService service(LearningPlanRepository store) { return new LearningPlanServiceImpl(store,schedules,fsrs,new FsrsSchedulingStrategyImpl(),users,List.of(authority),budget,limits,clock,metrics,manager,this::preparedBindings,new JdbcLearningStudyRepository(sql),false); }
+    LearningPlanService service(LearningPlanRepository store) { return new LearningPlanServiceImpl(store,schedules,fsrs,new FsrsSchedulingStrategyImpl(),new LearningActor(users, java.util.Optional.empty()),List.of(authority),budget,limits,clock,metrics,manager,this::preparedBindings,new JdbcLearningStudyRepository(sql),false); }
     // This suite starts with committed bindings. The #840 HTTP suite proves real first preparation.
     List<QuestionContractBinding> preparedBindings(UUID quiz,UUID requestedRevision) {
         assertThat(quiz).isEqualTo(ref.quizId()); assertThat(requestedRevision).isEqualTo(ref.quizRevisionId());
@@ -166,7 +167,7 @@ class LearningSetMySqlIntegrationTest {
     static void rejected(Runnable command,LearningSessionException.Reason reason) { assertThatThrownBy(command::run).isInstanceOfSatisfying(LearningSessionException.class,e->assertThat(e.reason()).isEqualTo(reason)); }
 
     LearningSetService setService(LearningSetRepository store) {
-        return new LearningSetServiceImpl(store,users,List.of(authority),budget,limits,clock,metrics,manager,true,true);
+        return new LearningSetServiceImpl(store,new LearningActor(users, java.util.Optional.empty()),List.of(authority),budget,limits,clock,metrics,manager,true,true);
     }
     LearningSet.View root(String name) { return sets.create(new LearningSetService.Create(UUID.randomUUID(),name)).set(); }
     LearningSet.View add(LearningSet.View set,LearningSet.Member member) {
@@ -317,7 +318,7 @@ class LearningSetMySqlIntegrationTest {
         assertThat(due(parent).items()).hasSize(2);
         assertThat(due(parent).items().stream().filter(i->i.strategy()==Strategy.CUSTOM).findFirst().orElseThrow().expected().cycleId()).isEqualTo(custom.cycleId());
         assertThat(service.cycle(ref,question(1)).sequence()).isZero();
-        var disabled=new LearningSetServiceImpl(setRepository,users,List.of(authority),budget,limits,clock,metrics,manager,true,false);
+        var disabled=new LearningSetServiceImpl(setRepository,new LearningActor(users, java.util.Optional.empty()),List.of(authority),budget,limits,clock,metrics,manager,true,false);
         rejected(()->disabled.items(scope(parent),LearningSet.Window.DUE,10,null),UNSUPPORTED_VERSION);
     }
     @Test void completedCustomConsumerFixtureIsExcludedWithoutLosingItsDurableCycle() {

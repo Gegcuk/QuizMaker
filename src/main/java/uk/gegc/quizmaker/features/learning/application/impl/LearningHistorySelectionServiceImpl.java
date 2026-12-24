@@ -9,7 +9,6 @@ import uk.gegc.quizmaker.features.learning.application.*;
 import uk.gegc.quizmaker.features.learning.config.LearningDueSelectionConfig;
 import uk.gegc.quizmaker.features.learning.domain.model.*;
 import uk.gegc.quizmaker.features.learning.domain.model.LearningHistorySelection.*;
-import uk.gegc.quizmaker.features.user.application.AuthenticatedUserLookup;
 import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
 
 import java.time.Clock;
@@ -22,7 +21,7 @@ import static uk.gegc.quizmaker.features.learning.domain.model.LearningSessionEx
 @Service
 @PreAuthorize("isAuthenticated()")
 public class LearningHistorySelectionServiceImpl implements LearningHistorySelectionService {
-    private final AuthenticatedUserLookup users;
+    private final LearningActor actor;
     private final List<LearningSessionSourceVerifier> access;
     private final List<MistakeHistorySource> mistakes;
     private final List<UnseenContentSource> unseen;
@@ -31,10 +30,10 @@ public class LearningHistorySelectionServiceImpl implements LearningHistorySelec
     private final MeterRegistry metrics;
     private final TransactionTemplate transaction;
 
-    public LearningHistorySelectionServiceImpl(AuthenticatedUserLookup users, List<LearningSessionSourceVerifier> access,
+    public LearningHistorySelectionServiceImpl(LearningActor actor, List<LearningSessionSourceVerifier> access,
             List<MistakeHistorySource> mistakes, List<UnseenContentSource> unseen, LearningDueSelectionConfig config,
             Clock clock, MeterRegistry metrics, PlatformTransactionManager manager) {
-        this.users = users; this.access = List.copyOf(access); this.mistakes = List.copyOf(mistakes);
+        this.actor = actor; this.access = List.copyOf(access); this.mistakes = List.copyOf(mistakes);
         this.unseen = List.copyOf(unseen); this.config = config; this.clock = clock; this.metrics = metrics;
         transaction = new TransactionTemplate(manager);
         transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
@@ -87,7 +86,7 @@ public class LearningHistorySelectionServiceImpl implements LearningHistorySelec
             require(request.source().equals(after.source()) && after.mode() == request.mode()
                     && after.authoredPosition() >= 0, INVALID_INPUT);
         }
-        var learner = LearningActor.lock(users);
+        var learner = actor.lock();
         require(access.size() == 1 && access.get(0).allows(learner, request.source()), SOURCE_UNAVAILABLE);
         int position = after == null ? -1 : after.authoredPosition();
         Batch batch;

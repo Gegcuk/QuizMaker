@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.learning;
 
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import uk.gegc.quizmaker.features.learning.application.impl.LearningActor;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -99,7 +100,7 @@ import static uk.gegc.quizmaker.features.learning.domain.model.LearningSessionEx
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @TestExecutionListeners(listeners = LearningSessionSpringMySqlIntegrationTest.SchemaCleanup.class,
         mergeMode = TestExecutionListeners.MergeMode.MERGE_WITH_DEFAULTS)
-@Import({LearningSessionServiceImpl.class, JdbcLearningSessionRepository.class, LearningFormServiceImpl.class,
+@Import({LearningActor.class, LearningSessionServiceImpl.class, JdbcLearningSessionRepository.class, LearningFormServiceImpl.class,
         JdbcLearningFormRepository.class, LearningScheduleServiceImpl.class, JdbcLearningScheduleRepository.class,
         FsrsSchedulingStrategyImpl.class, AuthenticatedUserLookupImpl.class, LearningDueSelectionServiceImpl.class,
         JdbcLearningDueSelectionRepository.class, LearningDueSelectionConfig.class,
@@ -249,7 +250,7 @@ class LearningSessionSpringMySqlIntegrationTest {
         assertCounts(20);
         assertThat(service.read(first.session().id())).isEqualTo(first.session());
         var restarted = new LearningSessionServiceImpl(new JdbcLearningSessionRepository(new NamedParameterJdbcTemplate(sql)),
-                new JdbcLearningCommandBudget(sql, clock, new LearningCommandRateConfig()), users,
+                new JdbcLearningCommandBudget(sql, clock, new LearningCommandRateConfig()), new LearningActor(users, java.util.Optional.empty()),
                 List.of(new Config().sourceVerifier()), clock, new SimpleMeterRegistry(), manager);
         assertThat(restarted.create(firstCommand)).isEqualTo(new LearningSessionService.Result(first.session(), true));
         assertThatThrownBy(() -> restarted.create(command())).isInstanceOf(RateLimitExceededException.class);

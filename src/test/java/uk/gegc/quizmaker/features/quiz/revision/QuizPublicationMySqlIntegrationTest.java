@@ -274,7 +274,7 @@ import static uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationE
         QuestionBulkDeleteServiceImpl.class, JdbcQuestionBulkDeleteRepository.class,
         McqSingleHandler.class, McqMultiHandler.class, TrueFalseHandler.class, FillGapHandler.class, OrderingHandler.class,
         HotspotHandler.class, OpenQuestionHandler.class, MatchingHandler.class, ComplianceHandler.class,
-        LearningSessionServiceImpl.class, AuthenticatedUserLookupImpl.class, JdbcLearningSessionRepository.class,
+        LearningActor.class, LearningSessionServiceImpl.class, AuthenticatedUserLookupImpl.class, JdbcLearningSessionRepository.class,
         JdbcPublishedLearningSourceVerifier.class, JdbcLearningCommandBudget.class, LearningCommandRateConfig.class,
         LearningDueSelectionServiceImpl.class, JdbcLearningDueSelectionRepository.class, LearningDueSelectionConfig.class,
         LearningHistorySelectionServiceImpl.class, JdbcLearningHistorySources.class,

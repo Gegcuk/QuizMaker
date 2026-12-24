@@ -387,6 +387,8 @@ uk/gegc/quizmaker/features/learning/LearningFormSpringTest.java
 uk/gegc/quizmaker/features/learning/LearningFormSpringTest$*.java
 uk/gegc/quizmaker/features/learning/LearningPlanMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/learning/LearningPlanMySqlIntegrationTest$*.java
+uk/gegc/quizmaker/features/learning/LearningRetentionMySqlIntegrationTest.java
+uk/gegc/quizmaker/features/learning/LearningRetentionMySqlIntegrationTest$*.java
 uk/gegc/quizmaker/features/learning/LearningScheduleMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/learning/LearningScheduleMySqlIntegrationTest$*.java
 uk/gegc/quizmaker/features/learning/LearningScheduleSpringTest.java

@@ -3,6 +3,7 @@
   "source_commit": "5450e2972ea85ad3d302c42270bc5b99ed95fec7",
   "exclusive_contexts": [
     "uk.gegc.quizmaker.features.attempt.application.impl.LegacyAnswerMembershipMySqlIntegrationTest",
+    "uk.gegc.quizmaker.features.learning.LearningRetentionMySqlIntegrationTest",
     "uk.gegc.quizmaker.features.learning.LearningScheduleMySqlIntegrationTest"
   ],
   "contexts": [
@@ -178,6 +179,7 @@
     "uk.gegc.quizmaker.features.learning.LearningCustomMySqlIntegrationTest",
     "uk.gegc.quizmaker.features.learning.LearningDueSelectionSpringTest",
     "uk.gegc.quizmaker.features.learning.LearningFormSpringTest",
+    "uk.gegc.quizmaker.features.learning.LearningRetentionMySqlIntegrationTest",
     "uk.gegc.quizmaker.features.learning.LearningScheduleSpringTest",
     "uk.gegc.quizmaker.features.learning.LearningSessionSpringMySqlIntegrationTest",
     "uk.gegc.quizmaker.features.learning.LearningSessionSpringTest",

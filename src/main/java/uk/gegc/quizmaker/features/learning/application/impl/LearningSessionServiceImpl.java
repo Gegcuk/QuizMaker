@@ -12,7 +12,6 @@ import uk.gegc.quizmaker.features.learning.domain.model.LearningSession;
 import uk.gegc.quizmaker.features.learning.domain.model.LearningSessionException;
 import uk.gegc.quizmaker.features.learning.domain.repository.LearningSessionRepository;
 import uk.gegc.quizmaker.features.learning.domain.repository.LearningCommandBudget;
-import uk.gegc.quizmaker.features.user.application.AuthenticatedUserLookup;
 import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
 import uk.gegc.quizmaker.shared.exception.RateLimitExceededException;
 
@@ -32,18 +31,18 @@ import static uk.gegc.quizmaker.features.learning.domain.model.LearningSessionEx
 public class LearningSessionServiceImpl implements LearningSessionService {
     private final LearningSessionRepository repository;
     private final LearningCommandBudget budget;
-    private final AuthenticatedUserLookup users;
+    private final LearningActor actor;
     private final List<LearningSessionSourceVerifier> sources;
     private final Clock clock;
     private final MeterRegistry metrics;
     private final TransactionTemplate transaction;
 
-    public LearningSessionServiceImpl(LearningSessionRepository repository, LearningCommandBudget budget, AuthenticatedUserLookup users,
+    public LearningSessionServiceImpl(LearningSessionRepository repository, LearningCommandBudget budget, LearningActor actor,
             List<LearningSessionSourceVerifier> sources, Clock clock, MeterRegistry metrics,
             PlatformTransactionManager manager) {
         this.repository = repository;
         this.budget = budget;
-        this.users = users;
+        this.actor = actor;
         this.sources = List.copyOf(sources);
         this.clock = clock;
         this.metrics = metrics;
@@ -58,7 +57,7 @@ public class LearningSessionServiceImpl implements LearningSessionService {
             require(command.commandId() != null && (command.source() == null) != (command.setId() == null)
                     && command.configuration() != null,
                     INVALID_INPUT);
-            UUID learner = LearningActor.lock(users);
+            UUID learner = actor.write();
             verify(learner, command.source(), command.setId());
             require(command.newStartsAllowed() || repository.creationExists(learner, command.commandId()), UNSUPPORTED_VERSION);
             budget.chargeIfNew(learner, () -> repository.creationExists(learner, command.commandId()));
@@ -74,6 +73,7 @@ public class LearningSessionServiceImpl implements LearningSessionService {
                 require(repository.hasCreationReceipt(saved), CORRUPT);
             } else {
                 repository.recordCreation(saved);
+                actor.changed(learner);
             }
             return new Result(saved, replay);
         });
@@ -82,7 +82,7 @@ public class LearningSessionServiceImpl implements LearningSessionService {
     @Override public LearningSession read(UUID sessionId) {
         return run("read", () -> {
             require(sessionId != null, INVALID_INPUT);
-            UUID learner = LearningActor.lock(users);
+            UUID learner = actor.lock();
             var session = repository.find(learner, sessionId)
                     .orElseThrow(() -> new LearningSessionException(UNAVAILABLE));
             require(session.learnerId().equals(learner) && session.id().equals(sessionId), CORRUPT);
