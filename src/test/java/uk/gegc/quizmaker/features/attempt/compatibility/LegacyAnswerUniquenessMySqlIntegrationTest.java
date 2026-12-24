@@ -3,16 +3,20 @@ package uk.gegc.quizmaker.features.attempt.compatibility;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.FlywayException;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
 import org.springframework.transaction.interceptor.TransactionInterceptor;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -22,8 +26,12 @@ import uk.gegc.quizmaker.features.attempt.domain.model.compatibility.LegacyCompa
 import uk.gegc.quizmaker.features.attempt.domain.repository.LegacyInventoryRepository;
 import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcLegacyInventoryRepository;
 
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.*;
 
@@ -33,6 +41,76 @@ import static org.assertj.core.api.Assertions.*;
 @Tag("db-serial")
 class LegacyAnswerUniquenessMySqlIntegrationTest {
     private static final String CONSTRAINT = "uq_answers_attempt_question";
+    private static OwnedSchema baseline;
+    private static List<BaselineTable> baselineTables;
+
+    @BeforeAll
+    static void prepareBaseline() {
+        baseline = new OwnedSchema(Start.TEMPLATE);
+        baselineTables = baseline.sql.execute((ConnectionCallback<List<BaselineTable>>) connection ->
+                snapshot(new JdbcTemplate(new SingleConnectionDataSource(connection, true))));
+    }
+
+    @AfterAll
+    static void dropBaseline() {
+        if (baseline != null) baseline.close();
+    }
+
+    private enum Start { TEMPLATE, RESTORE, FROM_SCRATCH }
+
+    // Only the pre-upgrade V105 catalog is shared as a read-only source. SHOW CREATE retains
+    // constraints that CREATE TABLE LIKE would omit. Keep FK enforcement on during the copy.
+    private record BaselineTable(String name, String ddl, int rows) {
+        static String definition(JdbcTemplate jdbc, String name) {
+            return jdbc.queryForObject("SHOW CREATE TABLE `" + name + "`", (rs, index) -> rs.getString(2));
+        }
+
+        void restore(JdbcTemplate jdbc) {
+            // MySQL renders inherited Unicode collations on columns too. Replaying them
+            // as explicit overrides changes SHOW CREATE. Preserve the table default instead.
+            jdbc.execute(ddl.contains(" DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci")
+                    ? ddl.replace(" COLLATE utf8mb4_unicode_ci", "") : ddl);
+            if (rows > 0) {
+                // Copy the original seed rows and Flyway history verbatim. Flyway validates each upgrade.
+                int copied = jdbc.update("INSERT INTO `" + name + "` SELECT * FROM `" + baseline.catalog + "`.`" + name + "`");
+                assertThat(copied).as("V105 seed rows in %s", name).isEqualTo(rows);
+            }
+            assertThat(definition(jdbc, name)).as("V105 definition of %s", name).isEqualTo(ddl);
+        }
+    }
+
+    private static List<BaselineTable> snapshot(JdbcTemplate jdbc) {
+        assertThat(jdbc.queryForObject(
+                "SELECT COUNT(*) FROM flyway_schema_history WHERE version='105' AND success=1", Integer.class)).isOne();
+        // Fail if the prefix ever gains objects a table-only restore cannot reproduce.
+        assertThat(jdbc.queryForObject("""
+                SELECT (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_type<>'BASE TABLE')
+                     + (SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema=DATABASE())
+                     + (SELECT COUNT(*) FROM information_schema.routines WHERE routine_schema=DATABASE())
+                     + (SELECT COUNT(*) FROM information_schema.events WHERE event_schema=DATABASE())
+                """, Integer.class)).isZero();
+        Map<String, Set<String>> parents = new TreeMap<>();
+        for (String name : jdbc.queryForList("SHOW TABLES", String.class)) {
+            assertThat(name).matches("[a-zA-Z0-9_]+");
+            parents.put(name, new HashSet<>());
+        }
+        jdbc.query("""
+                SELECT table_name, referenced_table_name FROM information_schema.referential_constraints
+                WHERE constraint_schema=DATABASE() AND table_name<>referenced_table_name
+                """, rs -> { parents.get(rs.getString(1)).add(rs.getString(2)); });
+        var result = new ArrayList<BaselineTable>();
+        while (!parents.isEmpty()) {
+            var next = parents.entrySet().stream().filter(e -> e.getValue().isEmpty()).findFirst()
+                    .orElseThrow(() -> new IllegalStateException("Cyclic V105 foreign keys")).getKey();
+            String ddl = BaselineTable.definition(jdbc, next);
+            assertThat(ddl).as("Local references for %s", next).doesNotContain(baseline.catalog);
+            result.add(new BaselineTable(next, ddl,
+                    jdbc.queryForObject("SELECT COUNT(*) FROM `" + next + "`", Integer.class)));
+            parents.remove(next);
+            parents.values().forEach(dependencies -> dependencies.remove(next));
+        }
+        return List.copyOf(result);
+    }
 
     @Test
     void pausedUpgradeCopiesStoredFactsInitializesEmptyParentsAndPreservesPublishedResults() {
@@ -160,7 +238,8 @@ class LegacyAnswerUniquenessMySqlIntegrationTest {
 
     @Test
     void cleanUpgradePreservesEvidenceRejectsDuplicateInsertAndUpdateAndKeepsValidPairs() {
-        try (var schema = new OwnedSchema()) {
+        // Keep one end-to-end upgrade from an empty catalog through the latest migration.
+        try (var schema = new OwnedSchema(Start.FROM_SCRATCH)) {
             UUID attempt = schema.attempt(), otherAttempt = schema.attempt();
             UUID question = schema.question(), otherQuestion = schema.question();
             UUID original = schema.answer(attempt, question, true);
@@ -285,6 +364,10 @@ class LegacyAnswerUniquenessMySqlIntegrationTest {
         private final UUID user = UUID.randomUUID(), quiz = UUID.randomUUID();
 
         OwnedSchema() {
+            this(Start.RESTORE);
+        }
+
+        private OwnedSchema(Start start) {
             String port = System.getenv().getOrDefault("TEST_MYSQL_PORT", "3306");
             if (!port.matches("[0-9]{1,5}")) throw new IllegalArgumentException("Invalid test MySQL port");
             String username = System.getenv().getOrDefault("TEST_MYSQL_ADMIN_USERNAME", "root");
@@ -296,7 +379,16 @@ class LegacyAnswerUniquenessMySqlIntegrationTest {
             source = new DriverManagerDataSource(base + catalog + options, username, password);
             sql = new JdbcTemplate(source); manager = new DataSourceTransactionManager(source);
             try {
-                Flyway.configure().dataSource(source).locations("classpath:db/migration").target("105").load().migrate();
+                if (start == Start.RESTORE) {
+                    sql.execute((ConnectionCallback<Void>) connection -> {
+                        var jdbc = new JdbcTemplate(new SingleConnectionDataSource(connection, true));
+                        baselineTables.forEach(table -> table.restore(jdbc));
+                        return null;
+                    });
+                } else {
+                    Flyway.configure().dataSource(source).locations("classpath:db/migration").target("105").load().migrate();
+                    if (start == Start.TEMPLATE) return;
+                }
                 sql.update("""
                         INSERT INTO users(user_id,username,email,password,is_active,is_deleted,email_verified,created_at,password_changed_at,version)
                         VALUES (UUID_TO_BIN(?),?,?,'fixture',1,0,0,'2026-01-01','2026-01-01',0)
