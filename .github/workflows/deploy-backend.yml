@@ -69,6 +69,10 @@ jobs:
           ACTIVE_RELEASE_OBSERVATION: ${{ steps.active-release.outputs.stdout }}
         run: python3 -B .github/scripts/deploy_artifact.py order
 
+      - name: Stage production MySQL preflight
+        if: steps.release-order.outputs.decision == 'deploy'
+        run: cp .github/scripts/verify_production_mysql.py "$RUNNER_TEMP/verify_production_mysql.py"
+
       - name: Checkout the CI-verified commit
         if: steps.release-order.outputs.decision == 'deploy'
         uses: actions/checkout@v4
@@ -108,6 +112,7 @@ jobs:
           rm -rf deployment
           mkdir -p deployment/mysql-init image-build
           cp server/backend/docker-compose.yml deployment/
+          cp "$RUNNER_TEMP/verify_production_mysql.py" deployment/
           cp -r server/backend/mysql-init/. deployment/mysql-init/
           cp server/backend/Dockerfile image-build/
           cp server/backend/application-prod.properties image-build/
@@ -152,7 +157,10 @@ jobs:
             set -Eeuo pipefail
             cd /var/www/quizmaker-backend
 
-            cat > .env <<'EOF'
+            umask 077
+            candidate_env=$(mktemp .env.deploy.XXXXXXXX)
+            trap 'rm -f -- "$candidate_env"' EXIT
+            cat > "$candidate_env" <<'EOF'
             BACKEND_IMAGE="quizmaker-backend:__RELEASE_SHA__"
             DB_USERNAME="${{ secrets.DB_PROD_USERNAME || 'quizmaker_user' }}"
             DB_PASSWORD="${{ secrets.DB_PASSWORD }}"
@@ -247,8 +255,12 @@ jobs:
             # Reservation TTL, estimate safety factor, and currency retain application defaults.
             BILLING_TOKEN_TO_LLM_RATIO="${{ secrets.BILLING_TOKEN_TO_LLM_RATIO || '1000' }}"
             EOF
-            sed -i "s/__RELEASE_SHA__/${RELEASE_SHA}/" .env
-            chmod 600 .env
+            sed -i "s/__RELEASE_SHA__/${RELEASE_SHA}/" "$candidate_env"
+            # Keep the active Compose override and validate the existing database before changing .env.
+            mysql_target=$(python3 -B verify_production_mysql.py .env "$candidate_env")
+            read -r mysql_container mysql_status <<< "$mysql_target"
+            mv -- "$candidate_env" .env
+            trap - EXIT
             release_image="quizmaker-backend:${RELEASE_SHA}"
             docker load --input quizmaker-backend.tar
             rm -f quizmaker-backend.tar
@@ -317,10 +329,8 @@ jobs:
               fi
             }
 
-            mysql_container=$(docker compose --env-file .env ps -q mysql || true)
-            if [ -z "$mysql_container" ]; then
-              docker compose --env-file .env up -d mysql
-              mysql_container=$(docker compose --env-file .env ps -q mysql)
+            if [ "$mysql_status" = "exited" ]; then
+              docker start "$mysql_container" >/dev/null
               wait_for_health "$mysql_container" "MySQL" 60
             fi
 

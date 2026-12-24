@@ -295,16 +295,22 @@ sys.exit(response.get('status', 0))
             jar = artifacts / "QuizMaker-fixture.jar"
             jar.write_bytes(b"fixture jar payload")
             image_jar = root / "image-build" / jar.name
+            guard_script = root / "verify_production_mysql.py"
+            guard_script.write_bytes(b"fixture production MySQL guard")
+            bundled_guard = root / "deployment" / guard_script.name
             for outcome in ("skipped", "failure", "cancelled", "success"):
                 with self.subTest(outcome=outcome):
                     result = subprocess.run(["bash", "-e", "-c", command], cwd=root, capture_output=True,
-                                            env={"PATH": os.defpath, "DOWNLOAD_OUTCOME": outcome}, timeout=10)
+                                            env={"PATH": os.defpath, "DOWNLOAD_OUTCOME": outcome,
+                                                 "RUNNER_TEMP": str(root)}, timeout=10)
                     if outcome == "success":
                         self.assertEqual(0, result.returncode, result.stderr)
                         self.assertEqual(jar.read_bytes(), image_jar.read_bytes())
+                        self.assertEqual(guard_script.read_bytes(), bundled_guard.read_bytes())
                     else:
                         self.assertEqual(1, result.returncode, result.stderr)
                         self.assertFalse(image_jar.exists())
+                        self.assertFalse(bundled_guard.exists())
 
     def test_workflows_wire_the_verified_id_and_gate_cleanup_on_a_healthy_rollout(self):
         ci = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")

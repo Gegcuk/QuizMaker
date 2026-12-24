@@ -17,7 +17,7 @@ Backend API for creating, managing, and taking quizzes—with document import, A
 
 - JDK 17+
 - Maven 3.8+ (or use `./mvnw`)
-- MySQL 8.x (local or Docker)
+- MySQL 8.4.13 (local or Docker)
 - Optional: OpenAI API key, Stripe keys, AWS SES, OAuth2 app credentials (see [Configuration](#configuration))
 
 ## Getting started
@@ -35,14 +35,14 @@ cd QuizMaker
 Create a MySQL database and user (or use Docker):
 
 ```bash
-# Example: MySQL 8 container
+# Example: pinned MySQL 8.4.13 container
 docker run -d --name quizmaker-mysql \
   -e MYSQL_DATABASE=quizmakerdb \
   -e MYSQL_USER=lovelyuser \
   -e MYSQL_PASSWORD=lovelyuser \
   -e MYSQL_ROOT_PASSWORD=root \
   -p 3306:3306 \
-  mysql:8.4
+  mysql:8.4.13@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
 ```
 
 Default dev URL: `jdbc:mysql://localhost:3306/quizmakerdb?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC`

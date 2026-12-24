@@ -40,7 +40,7 @@ class DeploymentBillingConfigurationContractTest {
 
         String canonicalFallback = "BILLING_TOKEN_TO_LLM_RATIO=\"${{ secrets.BILLING_TOKEN_TO_LLM_RATIO || '1000' }}\"";
         String preflightCommand = "docker compose --env-file .env run --rm --no-deps quizmaker-backend --config-preflight";
-        String mysqlStartup = "docker compose --env-file .env up -d mysql";
+        String mysqlStartup = "docker start \"$mysql_container\"";
         String candidateStartup = "docker compose --env-file .env run -d --name \"$candidate\" --no-deps quizmaker-backend";
 
         assertThat(workflow).contains(canonicalFallback, preflightCommand, mysqlStartup, candidateStartup);

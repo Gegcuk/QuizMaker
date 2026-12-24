@@ -53,6 +53,14 @@ of that migration.
 
 ## Deployment behavior
 
+Before installing the release environment, the workflow retains the current
+`COMPOSE_FILE` selection and checks the resulting MySQL service. The running
+or normally stopped container must use the pinned amd64 MySQL 8.4.13 image,
+and its writable data mount must match the configured external volume. The
+workflow can start the verified stopped container. A missing container or an
+image or volume mismatch requires separate database recovery before retrying
+the backend rollout.
+
 The image and Compose health checks run inside each container and call:
 
 ```text
