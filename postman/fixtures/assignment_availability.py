@@ -14,16 +14,18 @@ FIXTURES = Path(__file__).resolve().parent
 sys.path.insert(0, str(FIXTURES.parents[1] / 'tools'))
 import local_api_fixtures as local
 
-if len(sys.argv) != 3 or sys.argv[1] not in ('prepare', 'seed', 'check', 'cleanup'):
-    raise SystemExit('Usage: assignment_availability.py prepare|seed|check|cleanup /private/tmp/quizmaker-798-...')
-ROOT = Path(sys.argv[2]).resolve()
-if ROOT.parent != Path('/private/tmp') or not ROOT.name.startswith('quizmaker-798-') or not ROOT.is_dir():
-    raise SystemExit('Select an existing private scratch directory under /private/tmp with a quizmaker-798- prefix.')
-if ROOT.stat().st_mode & 0o077:
-    raise SystemExit('Use a scratch directory with mode 700.')
+if __name__ == '__main__':
+    if len(sys.argv) != 3 or sys.argv[1] not in ('prepare', 'seed', 'check', 'cleanup'):
+        raise SystemExit('Usage: assignment_availability.py prepare|seed|check|cleanup /private/tmp/quizmaker-798-...')
+    ROOT = Path(sys.argv[2]).resolve()
+    if ROOT.parent != Path('/private/tmp') or not ROOT.name.startswith('quizmaker-798-') or not ROOT.is_dir():
+        raise SystemExit('Select an existing private scratch directory under /private/tmp with a quizmaker-798- prefix.')
+    if ROOT.stat().st_mode & 0o077:
+        raise SystemExit('Use a scratch directory with mode 700.')
 COMPOSE = ['docker', 'compose', '--env-file', str(local.ROOT / 'server/local/.env'),
            '-f', str(local.ROOT / 'server/local/compose.yaml')]
-STATE = ROOT / 'runtime.json'
+if __name__ == '__main__':
+    STATE = ROOT / 'runtime.json'
 
 
 def execute(args, log):

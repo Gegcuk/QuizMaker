@@ -126,11 +126,20 @@ def seed(root, catalog, *, issue='1083'):
         'name': f'Disposable Learning fixture #{issue}', '_postman_variable_scope': 'environment',
         'values': [{'key': key, 'value': value, 'enabled': True, 'type': 'secret'} for key, value in values.items()],
     })
-    return state['users']['author_a'], answer_command
+    revisions = (values[namespace + 'PrimaryRevision'], values[namespace + 'CopyRevision'])
+    return state['users']['author_a'], answer_command, revisions
 
 
-def verify_restart(root, catalog, account, command):
-    counters = """
+def result_scope(revisions):
+    # Expired exams from other folders can be graded while Learning is restarting.
+    if revisions is None:
+        return ''
+    primary, copy_id = revisions
+    return f'WHERE a.quiz_revision_id IN ({local.identifier(primary)}, {local.identifier(copy_id)})'
+
+
+def count_query(revisions=None):
+    return f"""
         SELECT (SELECT COUNT(*) FROM learning_session WHERE source_kind='NESTED_SET'),
                (SELECT COUNT(*) FROM learning_session_response),
                (SELECT COUNT(*) FROM learning_review_event),
@@ -141,9 +150,16 @@ def verify_restart(root, catalog, account, command):
                 JOIN learning_cycle_session capture ON capture.session_id=st.session_id
                 WHERE s.deleted=TRUE AND st.review_mode='PRACTICE' AND st.superseded=TRUE AND capture.released=TRUE),
                (SELECT COUNT(*) FROM attempts),
-               (SELECT COUNT(*) FROM attempt_automatic_result);
+               (SELECT COUNT(*) FROM attempt_automatic_result a {result_scope(revisions)});
         """
+
+
+def verify_restart(root, catalog, account, command, baseline=None, *, revisions=None):
+    counters = count_query(revisions)
     expected = ['2\t1\t1\t2\t1\t0\t0']
+    if baseline is not None:
+        from suite_runtime import expected_totals
+        expected = expected_totals(baseline, expected)
     local.require(database(counters, catalog) == expected,
                   'Expected one review, one released practice capture, the initial replacement cycle and an independent copy.')
     row, = database(f"""
@@ -222,10 +238,10 @@ def main():
             catalog = prepare(root)
             read_contract(root)
             if sys.argv[1] == 'run':
-                account, command = seed(root, catalog)
+                account, command, _ = seed(root, catalog)
                 executable = shutil.which('newman')
                 runner = [executable] if executable else ['npx', '--offline', '--yes', '--package', 'newman@6.2.1', 'newman']
-                execute(runner + ['run', str(local.ROOT / 'postman/QuizMaker.postman_collection.json'), '--folder', FOLDER,
+                execute(runner + ['run', str(local.ROOT / 'postman/QuizMaker.Recovery.postman_collection.json'), '--folder', FOLDER,
                                   '--environment', str(root / 'runner.private.json'), '--working-dir', str(root),
                                   '--no-insecure-file-read', '--ignore-redirects', '--reporter-cli-no-console'], root / 'postman.log')
                 verify_restart(root, catalog, account, command)

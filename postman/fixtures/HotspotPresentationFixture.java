@@ -48,14 +48,16 @@ public final class HotspotPresentationFixture {
         var username = args[2];
         var assetId = UUID.fromString(args[3]);
         var database = System.getenv("SPRING_DATASOURCE_URL");
-        if (database == null || !database.startsWith("jdbc:mysql://mysql:3306/quizmaker_local?"))
+        String catalog = System.getenv().getOrDefault("QUIZMAKER_SUITE_CATALOG", "quizmaker_local");
+        if (!catalog.matches("quizmaker_(local|suite_[a-f0-9]{12})") || database == null
+                || !database.startsWith("jdbc:mysql://mysql:3306/" + catalog + "?"))
             throw new IllegalStateException("The dedicated local database is required.");
         try (var application = new SpringApplicationBuilder(QuizMakerApplication.class, SyntheticImage.class)
                 .properties("spring.main.banner-mode=off").run(
                         "--spring.config.additional-location=file:/app/config/application-local.properties",
                         "--spring.flyway.enabled=false", "--server.port=0", "--management.server.port=0")) {
             var sql = application.getBean(JdbcTemplate.class);
-            if (!"quizmaker_local".equals(sql.queryForObject("SELECT DATABASE()", String.class)))
+            if (!catalog.equals(sql.queryForObject("SELECT DATABASE()", String.class)))
                 throw new IllegalStateException("Invalid fixture database.");
             var principal = org.springframework.security.core.userdetails.User.withUsername(username)
                     .password("unused-local-fixture-value").authorities(List.of()).build();

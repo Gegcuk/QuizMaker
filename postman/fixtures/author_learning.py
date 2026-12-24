@@ -26,7 +26,7 @@ ENVIRONMENT = {
 }
 
 
-def seed_unpublished_draft(root, catalog):
+def seed_unpublished_draft(root, catalog, baseline=None):
     local = fixture.local
     local.sql = lambda statement: fixture.database(statement, catalog)
     local.STATE_PATH = root / 'users.private.json'
@@ -46,8 +46,11 @@ def seed_unpublished_draft(root, catalog):
     finally:
         local.api('POST', '/api/v1/auth/logout', token=token, expected=204)
     draft = state['sets'][group['key']]
-    local.require(counters(catalog) == ['0\t0\t0\t0\t0\t0\t0\t0\t0\t0'],
-                  'Expected an unpublished ordinary draft and empty Learning and legacy repetition data.')
+    expected = baseline if baseline is not None else ['0\t0\t0\t0\t0\t0\t0\t0\t0\t0']
+    quiz = local.identifier(draft['id'])
+    local.require(fixture.database(f'SELECT COUNT(*) FROM quiz_publications WHERE quiz_id={quiz}', catalog) == ['0']
+                  and counters(catalog) == expected,
+                  'Creating the private draft must not publish it or change Learning or legacy repetition data.')
     command = str(uuid.uuid4())
     draft_question = draft['questions'][question['key']]
     values = {'baseUrl': local.BASE_URL, 'q1082Quiz': draft['id'],
@@ -68,7 +71,7 @@ def counters(catalog):
                (SELECT COUNT(*) FROM learning_session_response),
                (SELECT COUNT(*) FROM learning_review_event),
                (SELECT COUNT(*) FROM learning_schedule_cycle),
-               (SELECT COALESCE(MAX(sequence),0) FROM learning_fsrs_state),
+               (SELECT COALESCE(SUM(sequence),0) FROM learning_fsrs_state),
                (SELECT COUNT(*) FROM spaced_repetition_entry),
                (SELECT COUNT(*) FROM repetition_review_log),
                (SELECT COUNT(*) FROM quizzes WHERE is_repetition_enabled=TRUE);
@@ -86,9 +89,12 @@ def change_availability(root, enabled, batch):
                           'The restarted app differs from the verified JAR.')
 
 
-def verify_recovery(root, catalog, author, quiz, draft_question, command):
+def verify_recovery(root, catalog, author, quiz, draft_question, command, baseline=None):
     local = fixture.local
     expected = ['1\t1\t1\t1\t1\t1\t1\t0\t0\t0']
+    if baseline is not None:
+        from suite_runtime import expected_totals
+        expected = expected_totals(baseline, expected)
     local.require(counters(catalog) == expected, 'Expected exactly one publication, enrollment, session and review.')
     row, = fixture.database(f"""
         SELECT BIN_TO_UUID(r.session_id), BIN_TO_UUID(i.source_item_id), BIN_TO_UUID(s.quiz_revision_id),
@@ -164,7 +170,7 @@ def main():
             author, quiz, draft_question, command = seed_unpublished_draft(root, catalog)
             executable = shutil.which('newman')
             runner = [executable] if executable else ['npx', '--offline', '--yes', '--package', 'newman@6.2.1', 'newman']
-            fixture.execute(runner + ['run', str(fixture.local.ROOT / 'postman/QuizMaker.postman_collection.json'),
+            fixture.execute(runner + ['run', str(fixture.local.ROOT / 'postman/QuizMaker.Recovery.postman_collection.json'),
                                       '--folder', FOLDER, '--environment', str(root / 'runner.private.json'),
                                       '--working-dir', str(root), '--no-insecure-file-read', '--ignore-redirects',
                                       '--reporter-cli-no-console'], root / 'postman.log')

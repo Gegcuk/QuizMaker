@@ -223,7 +223,7 @@ def seed(root, catalog, specs, deadlines=False, adjustments=False):
         permissions_sql = ','.join(map(local.text_literal, permissions))
         assignments_sql = ','.join(f'({local.identifier(account["id"])}, @role)' for account in accounts)
         database(f"""
-            INSERT INTO roles(role_name,is_default) VALUES ({local.text_literal(name)},FALSE);
+            INSERT INTO roles(role_name,is_default) VALUES ({local.text_literal(name + '-' + uuid.uuid4().hex[:8])},FALSE);
             SET @role=LAST_INSERT_ID();
             INSERT INTO role_permissions(role_id,permission_id)
                 SELECT @role,permission_id FROM permissions WHERE permission_name IN ({permissions_sql});
@@ -232,7 +232,7 @@ def seed(root, catalog, specs, deadlines=False, adjustments=False):
 
     group = copy.deepcopy(next(value for value in groups if value['ownerPersona'] == 'author_a'))
     template = next(question for question in group['questions'] if question['request']['type'] == 'TRUE_FALSE')
-    group['quiz']['title'] = 'D38 scheduled result ' + catalog.removeprefix('quizmaker_668_')
+    group['quiz']['title'] = 'D38 scheduled result ' + str(uuid.uuid4())
     group['questions'] = []
     for index in range(40):
         question = copy.deepcopy(template)
@@ -252,7 +252,7 @@ def seed(root, catalog, specs, deadlines=False, adjustments=False):
         revision = local.api('POST', QUIZ_PUBLICATION.format(quizId=quiz_id), flat, token)['quizRevisionId']
         keys = ','.join(map(local.identifier, (assignment, teacher['id'], revision, learner['id'], roster)))
         database(f"""
-            CREATE TABLE fixture_scenario_scope (assignment_id BINARY(16) PRIMARY KEY, author_id BINARY(16) NOT NULL,
+            CREATE TABLE IF NOT EXISTS fixture_scenario_scope (assignment_id BINARY(16) PRIMARY KEY, author_id BINARY(16) NOT NULL,
                 revision_id BINARY(16) NOT NULL, member_id BINARY(16) NOT NULL, roster_id BINARY(16) NOT NULL);
             INSERT INTO fixture_scenario_scope VALUES ({keys});
             """, catalog)
@@ -348,14 +348,16 @@ def deadline_values(specs, version, close):
             'q1068NewClose': new_close}
 
 
-def verify_deadlines(catalog, assignment):
+def verify_deadlines(catalog, assignment, release_id=None):
     identity = local.identifier(assignment)
+    release = (' WHERE id=' + local.identifier(release_id)) if release_id else ''
     local.require(database(f"""
         SELECT (SELECT COUNT(*) FROM formal_exam_deadline_commands WHERE assignment_id={identity}),
                (SELECT COUNT(*) FROM formal_exam_attempt_deadlines d JOIN formal_exam_deadline_commands c
                    ON c.id=d.decision_id WHERE c.assignment_id={identity}),
-               (SELECT COUNT(*) FROM execution_audit_fact WHERE operation IN ('EXTEND_ASSIGNMENT_DEADLINE','EXTEND_ATTEMPT_TIME')),
-               (SELECT COUNT(*) FROM result_release_configurations);
+               (SELECT COUNT(*) FROM execution_audit_fact f JOIN formal_exam_deadline_commands c ON c.id=f.fact_id
+                   WHERE c.assignment_id={identity} AND f.operation IN ('EXTEND_ASSIGNMENT_DEADLINE','EXTEND_ATTEMPT_TIME')),
+               (SELECT COUNT(*) FROM result_release_configurations{release});
         """, catalog) == ['2\t2\t2\t1'], 'Expected two decisions and adjustments, two audits and one original release rule.')
 
 
@@ -452,8 +454,10 @@ def main():
             if sys.argv[1] in ('run', 'deadlines', 'adjustments'):
                 args = seed(root, catalog, specs, deadlines, adjustments)
                 folder = DEADLINE_FOLDER if deadlines else ADJUSTMENT_FOLDER if adjustments else FOLDER
+                collection = ('QuizMaker.Recovery.postman_collection.json' if folder == FOLDER
+                              else 'QuizMaker.postman_collection.json')
                 execute(['npx', '--offline', '--yes', '--package', 'newman@6.2.1', 'newman', 'run',
-                         str(local.ROOT / 'postman/QuizMaker.postman_collection.json'), '--folder', folder,
+                         str(local.ROOT / 'postman' / collection), '--folder', folder,
                          '--environment', str(root / 'runner.private.json'), '--ignore-redirects',
                          '--disable-unicode', '--reporter-cli-no-console'], root / 'postman.log')
                 if deadlines:

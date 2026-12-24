@@ -27,7 +27,7 @@ import java.util.UUID;
 public final class SectionStartLocal {
     public static void main(String[] args) {
         String url = System.getenv("SPRING_DATASOURCE_URL");
-        if (args.length != 4 || url == null || !url.matches("jdbc:mysql://mysql:3306/quizmaker_1079_[a-f0-9]{12}\\?.+")) {
+        if (args.length != 4 || url == null || !url.matches("jdbc:mysql://mysql:3306/quizmaker_(?:1079|suite)_[a-f0-9]{12}\\?.+")) {
             throw new IllegalStateException("A disposable section start catalog and its fixture references are required.");
         }
         var quiz = UUID.fromString(args[0]);
