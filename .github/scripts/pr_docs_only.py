@@ -1,10 +1,10 @@
-"""Identify documentation-only PR diffs without GitHub's changed-file limits."""
+"""Identify documentation-only PR and push diffs from complete local Git history."""
 
+import argparse
 import os
 from pathlib import PurePosixPath
 import re
 import subprocess
-import sys
 
 
 MARKUP_SUFFIXES = {".md", ".rst", ".adoc"}
@@ -32,18 +32,33 @@ def is_documentation(filename):
 
 
 def main():
-    if len(sys.argv) != 3 or any(
-        re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", sha) is None
-        for sha in sys.argv[1:]
-    ):
-        raise SystemExit("Expected PR base and head commit SHAs")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("event", choices=("pull_request", "push"))
+    parser.add_argument("base")
+    parser.add_argument("head")
+    args = parser.parse_args()
+    if any(re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", sha) is None
+           for sha in (args.base, args.head)):
+        parser.error("expected complete base and head commit SHAs")
 
-    # Three dots include all PR commits, excluding unrelated base-branch changes.
-    # Disable renames so moving code into docs also includes the old code path.
-    changed = subprocess.check_output([
-        "git", "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z",
-        f"{sys.argv[1]}...{sys.argv[2]}", "--",
-    ])
+    base = f"{args.base}^{{commit}}"
+    head = f"{args.head}^{{commit}}"
+    try:
+        if args.event == "pull_request":
+            # A criss-cross history can have multiple best merge bases.
+            bases = subprocess.check_output(["git", "merge-base", "--all", base, head], text=True).splitlines()
+            if len(bases) != 1:
+                raise SystemExit("Expected a single PR merge base")
+            base, = bases
+
+        # Compare the two push tips directly. Disable renames to include both paths of a move.
+        # Include gitlink changes even if repository configuration ignores submodule diffs.
+        changed = subprocess.check_output([
+            "git", "diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none",
+            "--name-only", "-z", base, head, "--",
+        ])
+    except subprocess.CalledProcessError:
+        raise SystemExit("Could not inspect the complete Git diff") from None
     paths = [os.fsdecode(path) for path in changed.split(b"\0") if path]
     docs_only = bool(paths) and all(is_documentation(path) for path in paths)
     # Output is written only after a complete successful diff. Errors never skip tests.

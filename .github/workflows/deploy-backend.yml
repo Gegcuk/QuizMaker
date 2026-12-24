@@ -7,23 +7,70 @@ on:
     types: [completed]
 
 permissions:
-  actions: write
+  actions: read
   contents: read
 
-concurrency:
-  group: production-backend
-  cancel-in-progress: false
-
 jobs:
-  deploy-backend:
+  release-eligibility:
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_branch == 'master'
     runs-on: ubuntu-latest
+    outputs:
+      decision: ${{ steps.source-build.outputs.decision }}
+    steps:
+      - name: Checkout the deployment workflow revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - name: Verify source CI build outcome
+        id: source-build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/scripts/deploy_artifact.py eligibility
+
+  deploy-backend:
+    needs: release-eligibility
+    if: needs.release-eligibility.outputs.decision == 'build-verified'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    # A documentation-only event must never occupy the production concurrency group.
+    concurrency:
+      group: production-backend
+      cancel-in-progress: false
+      queue: max
 
     steps:
+      - name: Checkout release guard and Git history
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Read active backend release
+        id: active-release
+        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          capture_stdout: true
+          script_path: .github/scripts/read_active_backend_release.sh
+
+      - name: Verify deployment order
+        id: release-order
+        env:
+          ACTIVE_RELEASE_OBSERVATION: ${{ steps.active-release.outputs.stdout }}
+        run: python3 -B .github/scripts/deploy_artifact.py order
+
       - name: Checkout the CI-verified commit
+        if: steps.release-order.outputs.decision == 'deploy'
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
@@ -31,6 +78,7 @@ jobs:
 
       - name: Verify source CI artifact
         id: source-artifact
+        if: steps.release-order.outputs.decision == 'deploy'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B .github/scripts/deploy_artifact.py select
@@ -49,6 +97,7 @@ jobs:
           github-token: ${{ github.token }}
 
       - name: Prepare deployment bundle
+        if: steps.release-order.outputs.decision == 'deploy'
         env:
           DOWNLOAD_OUTCOME: ${{ steps.artifact-download.outcome }}
         run: |
@@ -65,15 +114,18 @@ jobs:
           cp deployment-artifact/QuizMaker-*.jar image-build/
 
       - name: Build CI-tested release image
+        if: steps.release-order.outputs.decision == 'deploy'
         env:
           RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          docker build --tag "quizmaker-backend:${RELEASE_SHA}" image-build
+          docker build --label "org.opencontainers.image.revision=${RELEASE_SHA}" \
+            --tag "quizmaker-backend:${RELEASE_SHA}" image-build
           docker save --output deployment/quizmaker-backend.tar "quizmaker-backend:${RELEASE_SHA}"
           # The Docker-based SCP action reads this file through the runner workspace mount.
           chmod 0644 deployment/quizmaker-backend.tar
 
       - name: Copy deployment bundle
+        if: steps.release-order.outputs.decision == 'deploy'
         uses: appleboy/scp-action@v0.1.7
         with:
           host: ${{ secrets.SERVER_HOST }}
@@ -86,6 +138,7 @@ jobs:
 
       - name: Roll out CI-verified backend
         id: rollout
+        if: steps.release-order.outputs.decision == 'deploy'
         uses: appleboy/ssh-action@v1.0.3
         env:
           RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
@@ -371,12 +424,13 @@ jobs:
           SOURCE_RUN: ${{ github.event.workflow_run.id }}
           SOURCE_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+          ORDER_OUTCOME: ${{ steps.release-order.outputs.decision || 'unavailable' }}
           ARTIFACT_ID: ${{ steps.source-artifact.outputs.artifact_id }}
           DOWNLOAD_OUTCOME: ${{ steps.artifact-download.outcome || 'skipped' }}
           ROLLOUT_OUTCOME: ${{ steps.rollout.outcome || 'skipped' }}
           CLEANUP_OUTCOME: ${{ steps.artifact-cleanup.outputs.outcome || (steps.artifact-cleanup.outcome == 'failure' && 'warning' || 'skipped') }}
         run: |
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_RUN}/attempts/${SOURCE_ATTEMPT}"
-          printf '### Backend deployment\n\n- Source CI run [%s, attempt %s](%s)\n- Release SHA `%s`\n- Verified artifact ID `%s`\n- Download `%s`\n- Rollout `%s`\n- Artifact cleanup `%s`\n' \
-            "$SOURCE_RUN" "$SOURCE_ATTEMPT" "$run_url" "$RELEASE_SHA" "${ARTIFACT_ID:-unavailable}" \
+          printf '### Backend deployment\n\n- Source CI run [%s, attempt %s](%s)\n- Release SHA `%s`\n- Release order `%s`\n- Verified artifact ID `%s`\n- Download `%s`\n- Rollout `%s`\n- Artifact cleanup `%s`\n' \
+            "$SOURCE_RUN" "$SOURCE_ATTEMPT" "$run_url" "$RELEASE_SHA" "$ORDER_OUTCOME" "${ARTIFACT_ID:-unavailable}" \
             "$DOWNLOAD_OUTCOME" "$ROLLOUT_OUTCOME" "$CLEANUP_OUTCOME" >> "$GITHUB_STEP_SUMMARY"

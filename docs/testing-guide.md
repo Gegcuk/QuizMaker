@@ -4766,16 +4766,20 @@ two successful publications, stable replays and one release event per result. A 
 observes the publisher's RC transaction, the unchanged server default, and the resumed RR caller
 and participant reader, including a genuinely old nonlocking snapshot.
 
-### Documentation-Only Pull Requests
+### Documentation-Only Pull Requests and Pushes
 
-CI inspects the complete PR diff before starting `build-and-test`. It skips that job, including MySQL and Maven, only when every changed path is documentation: root `.md`/`.rst`/`.adoc` files; those formats plus `.txt`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.svg`, `.webp`, and `.pdf` under `docs/`; or Markdown issue/PR templates under `.github/`. Other paths, including application prompts/resources, build files, workflows, and executable files under `docs/`, require the usual tests. Moving code into documentation still requires tests because the old code path is included in the diff.
+CI inspects the complete change before starting `build-and-test`. On a pull request it compares the head with the single merge base. On a push to `master` or `main` it compares the event's exact before and after commits, including earlier commits in the push. It skips the build, including MySQL and Maven, only for a non-empty diff whose paths are all in the documentation allowlist. This covers root `.md`/`.rst`/`.adoc` files, those formats plus `.txt`/`.png`/`.jpg`/`.jpeg`/`.gif`/`.svg`/`.webp`/`.pdf` under `docs/`, and Markdown issue/PR templates under `.github/`. The diff covers deletions and both paths of a move. Application prompts, build inputs, workflows, and scripts under `docs/` require full verification.
 
-The workflow still starts and the existing `build-and-test` check is marked skipped, so required checks do not remain pending. An empty diff or a failed change detector cannot disable tests. Pushes to `master`/`main` always run full verification; production deployment still consumes the tested JAR from the successful `master` push. For example, a PR editing only `docs/testing-guide.md` skips the expensive job, while one also editing `pom.xml` runs it.
+The existing `build-and-test` check remains visible and is marked skipped on a confirmed documentation-only change. Empty or ambiguous diffs, missing commits, detector failures, and manual CI runs use full verification. For example, a merge changing only `docs/testing-guide.md` skips the build. Adding a `pom.xml` change anywhere in the same push requires full verification.
 
-Run the detector's Git-fixture regression tests without Java or MySQL:
+The deployment workflow checks the jobs of the triggering `master` push CI run and attempt against its `head_sha`. A successful classification with the documentation-only confirmation step and a skipped build ends the workflow before the production job. A successful full build proceeds to exact-attempt artifact verification. Missing or ambiguous job evidence or a missing expected artifact fails the gate. The `production-backend` concurrency group runs one deployment at a time. `queue: max` keeps up to 100 waiting deployments. Additional arrivals are canceled when the queue is full.
+
+Inside that group, the workflow reads the running backend image and compares its release SHA with the candidate using Git ancestry. If B already runs and is a descendant of A, the queued rollout of A reports `superseded` before requesting the artifact or changing the host. Undeployed documentation commits do not affect the decision. The same release, a newer candidate, and recovery after confirmed absence of a running backend can proceed. Missing, ambiguous, or divergent evidence fails before rollout. New images carry their revision in an OCI label. The probe can identify older images from release tags bound to the running image ID, including a rollback with one surviving original release tag.
+
+Run the Git fixture and simulated deployment checks without Java or MySQL:
 
 ```bash
-python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
+python3 -B -m unittest discover -s .github/scripts -p 'test_*.py' -v
 ```
 
 ### Flat Navigation
@@ -5416,9 +5420,9 @@ Run full verification on the completed change:
 git diff --check
 ```
 
-CI continues to run the complete offline `clean verify` gate for code changes
-in pull requests and for pushes to `master`/`main`. Existing documentation-only
-PR classification remains unchanged.
+CI runs the complete offline `clean verify` gate for code changes in pull
+requests and pushes to `master`/`main`, and for manual runs. The same
+documentation allowlist applies to pull requests and pushes.
 
 ### Timing diagnostics
 

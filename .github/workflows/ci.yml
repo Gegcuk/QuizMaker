@@ -23,34 +23,41 @@ concurrency:
 
 jobs:
   classify-changes:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
-      docs_only: ${{ steps.changes.outputs.docs_only }}
+      docs_only: ${{ steps.confirm-docs-only.outputs.docs_only }}
     steps:
       - uses: actions/checkout@v4
         with:
-          # Full history is needed for the PR merge base and the complete file list.
+          # Full history supplies the PR merge base and both endpoints of a push.
           fetch-depth: 0
           persist-credentials: false
-      - name: Detect documentation-only pull request
+      - name: Detect documentation-only change
         id: changes
+        continue-on-error: true
         shell: bash
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: python3 .github/scripts/pr_docs_only.py "$BASE_SHA" "$HEAD_SHA" | tee -a "$GITHUB_OUTPUT"
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.after }}
+        run: python3 -B .github/scripts/pr_docs_only.py "$EVENT_NAME" "$BASE_SHA" "$HEAD_SHA" | tee -a "$GITHUB_OUTPUT"
+      - name: Confirm documentation-only change
+        # The deployment workflow verifies this step in the exact source attempt.
+        id: confirm-docs-only
+        if: steps.changes.outcome == 'success' && steps.changes.outputs.docs_only == 'true'
+        run: |
+          echo 'All changed paths are documentation. Skipping build-and-test.'
+          echo 'docs_only=true' >> "$GITHUB_OUTPUT"
 
   build-and-test:
     needs: classify-changes
-    # Keep this check present for branch protection. Only a confirmed docs-only PR
-    # skips it; detector failures run tests, and pushes still build the deploy JAR.
+    # Keep this check present for branch protection. Detector failures and manual runs build normally.
     if: >-
       ${{ !cancelled() &&
-          (github.event_name != 'pull_request' ||
-           needs.classify-changes.result != 'success' ||
+          (needs.classify-changes.result != 'success' ||
            needs.classify-changes.outputs.docs_only != 'true') }}
     runs-on: ubuntu-latest
 
