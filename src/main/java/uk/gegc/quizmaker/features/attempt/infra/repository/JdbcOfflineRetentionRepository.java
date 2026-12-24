@@ -42,12 +42,18 @@ public class JdbcOfflineRetentionRepository {
         @Override public String toString() { return "OfflineRestoreCheckpoint[redacted]"; }
     }
 
-    public void recordEvent(UUID packageId, int version, EventKind kind, Instant at) {
+    public UUID recordEvent(UUID packageId, int version, EventKind kind, Instant at) {
+        var event = new SecurityEvent(UUID.randomUUID(), packageId, version, kind.name(), at);
+        insertEvent(event);
+        return event.id();
+    }
+
+    public void insertEvent(SecurityEvent event) {
         update("""
                 INSERT INTO attempt_offline_security_event
                     (event_id, package_id, manifest_version, kind, recorded_at)
                 VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), ?, ?, ?)
-                """, UUID.randomUUID().toString(), packageId.toString(), version, kind.name(), utc(at));
+                """, event.id().toString(), event.packageId().toString(), event.version(), event.kind(), utc(event.at()));
     }
 
     public void recordAppliedCommand(UUID packageId, Instant at) {
@@ -102,6 +108,27 @@ public class JdbcOfflineRetentionRepository {
     public Optional<SecurityEvent> event(UUID eventId) {
         return first(EVENT_COLUMNS + " WHERE event_id=UUID_TO_BIN(?)",
                 JdbcOfflineRetentionRepository::security, eventId.toString());
+    }
+
+    public Optional<UUID> sequenceCommand(UUID packageId, long sequence) {
+        return first("""
+                SELECT BIN_TO_UUID(command_id) command_id FROM attempt_offline_replay_sequence
+                WHERE package_id=UUID_TO_BIN(?) AND sequence_number=?
+                """, (rs, n) -> uuid(rs, "command_id"), packageId.toString(), sequence);
+    }
+
+    public void insertSequence(UUID packageId, long sequence, UUID commandId) {
+        update("""
+                INSERT INTO attempt_offline_replay_sequence (package_id, sequence_number, command_id)
+                VALUES (UUID_TO_BIN(?), ?, UUID_TO_BIN(?))
+                """, packageId.toString(), sequence, commandId.toString());
+    }
+
+    public boolean hasSequenceAfter(UUID packageId, long sequence) {
+        return first("""
+                SELECT 1 FROM attempt_offline_replay_sequence
+                WHERE package_id=UUID_TO_BIN(?) AND sequence_number>? LIMIT 1
+                """, (rs, n) -> true, packageId.toString(), sequence).isPresent();
     }
 
     private static SecurityEvent security(ResultSet rs, int n) throws SQLException {

@@ -9747,17 +9747,32 @@ Use the installation-owned `OfflineRetentionAuthority` and
 on each Offline writer and reader before relying on managed recovery. The
 trusted adapter supplies local, transaction-pinned authority and independent
 committed removal coverage, including the exact snapshot, lineage, attempt and
-the outcome of core recovery. It distinguishes a positively verified empty
-interval from missing evidence. New writers must be present on every node
-before the installation claims complete coverage. Historical telemetry and
+the outcome of core recovery. It also certifies the exact issuance or positive
+proof of no issuance, plus the complete retained sequence bindings for the
+issued package. Proof of no removals does not settle this second history.
+Both histories are immutable within a restore window. New writers must be
+present on every node before the installation claims complete coverage. Historical telemetry and
 quota rows are not security-journal entries.
 
 Each recovery step takes the same lifecycle lock and applies the next verified
 change to its exact package or event. Only independent absence evidence lets the
 step settle a target absent from the restored snapshot. Commit removal, the
 single-use marker, original journal fact, audit and checkpoint together. A
-repeat returns the original result. Pending or conflicting recovery evidence
-keeps issuance, download and command replay unavailable for that attempt.
+replayed revocation also restores its original security event ID and timestamp.
+An older V219 removal fact with no event ID requires that ID from independent
+evidence. The normal event cutoff still applies.
+
+After the removal positions, each step checks one verified sequence binding
+against the restored row or inserts that exact binding if the artifact exists.
+This path leaves the underlying commands, responses, canonical receipts and
+security event writer out of execution. The terminal step verifies the
+sequence boundary and preserves the single-use marker even when the snapshot
+predates issuance. Each restored binding or marker commits with audit and
+the checkpoint. A missing package stays unavailable. A repeat returns the
+original result and does not reopen or rewrite a completed checkpoint. Older
+removal-only checkpoints require a fresh authenticated window with both
+histories before managed access can resume. Pending or conflicting recovery
+evidence keeps issuance, download and command replay unavailable for that attempt.
 Installation backup durability, expiry and the client rollout are separate
 proofs under #845, #1058 and #691.
 

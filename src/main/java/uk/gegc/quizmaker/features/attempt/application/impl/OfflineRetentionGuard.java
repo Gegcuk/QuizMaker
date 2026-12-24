@@ -1,5 +1,7 @@
 package uk.gegc.quizmaker.features.attempt.application.impl;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.beans.factory.annotation.Value;
@@ -7,6 +9,7 @@ import org.springframework.stereotype.Component;
 import uk.gegc.quizmaker.features.attempt.application.OfflineRestoreControl;
 import uk.gegc.quizmaker.features.attempt.application.OfflineRestoreControl.Window;
 import uk.gegc.quizmaker.features.attempt.application.OfflineRetentionAuthority;
+import uk.gegc.quizmaker.features.attempt.application.offline.OfflinePackageContract;
 import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcOfflineRetentionRepository;
 
 import static uk.gegc.quizmaker.features.attempt.application.offline.OfflineContractException.Reason.UNAVAILABLE;
@@ -36,6 +39,7 @@ public class OfflineRetentionGuard {
                     && subject.equals(window.scope().subjectId()) && window.scope().installationId() != null
                     && window.restoreId() != null && window.snapshotId() != null && window.lineageId() != null
                     && window.evidenceId() != null && window.changes() >= 0, UNAVAILABLE);
+            validateOperations(window);
             return window;
         });
     }
@@ -46,7 +50,7 @@ public class OfflineRetentionGuard {
         var active = window.orElseThrow();
         require(store.checkpoint(active.restoreId(), attempt)
                 .filter(checkpoint -> binding(active).equals(checkpoint.binding())
-                        && checkpoint.position() == active.changes()).isPresent(), UNAVAILABLE);
+                        && checkpoint.position() == finish(active)).isPresent(), UNAVAILABLE);
     }
 
     void requireParticipantAccess(UUID attempt, UUID subject) {
@@ -55,8 +59,37 @@ public class OfflineRetentionGuard {
     }
 
     static String binding(Window window) {
+        var operations = window.operations();
         return String.join("/", window.snapshotId().toString(), window.lineageId().toString(),
                 window.evidenceId().toString(), window.scope().installationId().toString(),
-                window.scope().subjectId().toString(), Long.toString(window.changes()));
+                window.scope().subjectId().toString(), Long.toString(window.changes()),
+                operations.evidenceId().toString(), Long.toString(operations.lastSequence()),
+                operations.issuance().map(issuance -> issuance.packageId().toString()).orElse("unissued"));
+    }
+
+    static long finish(Window window) {
+        return window.changes() + window.operations().lastSequence() + 1;
+    }
+
+    private static void validateOperations(Window window) {
+        var operations = window.operations();
+        require(operations != null && operations.evidenceId() != null && operations.issuance() != null
+                && operations.lastSequence() >= 0 && operations.lastSequence() < Long.MAX_VALUE - window.changes(),
+                UNAVAILABLE);
+        if (operations.issuance().isEmpty()) {
+            require(operations.lastSequence() == 0 && window.changes() == 0, UNAVAILABLE);
+            return;
+        }
+        var issuance = operations.issuance().orElseThrow();
+        require(issuance.packageId() != null && issuance.commandId() != null && issuance.formId() != null
+                && issuance.manifestVersion() == OfflinePackageContract.VERSION
+                && precise(issuance.issuedAt()) && precise(issuance.expiresAt())
+                && issuance.issuedAt().isBefore(issuance.expiresAt())
+                && Duration.between(issuance.issuedAt(), issuance.expiresAt()).compareTo(Duration.ofDays(7)) <= 0,
+                UNAVAILABLE);
+    }
+
+    private static boolean precise(Instant instant) {
+        return instant != null && instant.getNano() % 1_000 == 0;
     }
 }

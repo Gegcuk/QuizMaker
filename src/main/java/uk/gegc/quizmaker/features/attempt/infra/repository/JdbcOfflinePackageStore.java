@@ -111,11 +111,11 @@ public class JdbcOfflinePackageStore implements OfflinePackageStore {
     @Override public void revoke(Stored row, Instant revokedAt) {
         var h = row.header();
         var scope = new Scope(null, h.attemptId(), h.subjectId());
-        var target = new Target(h.packageId(), h.version(), Action.REVOKE, h.expiresAt(), null);
+        var eventId = retention.recordEvent(h.packageId(), h.version(), EventKind.REVOKED, revokedAt);
+        var target = new Target(h.packageId(), h.version(), Action.REVOKE, h.expiresAt(), eventId);
         require(retention.apply(scope, target, revokedAt), UNAVAILABLE);
         retention.record(new Change(new Command(UUID.randomUUID(), scope, target), h.subjectId(),
                 OfflineRetentionService.POLICY_VERSION, revokedAt));
-        retention.recordEvent(h.packageId(), h.version(), EventKind.REVOKED, revokedAt);
     }
 
     private static MapSqlParameterSource attempt(UUID id) {

@@ -49,14 +49,7 @@ public class JdbcOfflineReplaySequenceStore implements OfflineReplaySequenceStor
     }
 
     @Override public void append(UUID packageId, long sequence, UUID commandId) {
-        try {
-            sql.update("""
-                    INSERT INTO attempt_offline_replay_sequence (package_id, sequence_number, command_id)
-                    VALUES (UUID_TO_BIN(?), ?, UUID_TO_BIN(?))
-                    """, packageId.toString(), sequence, commandId.toString());
-            retention.recordAppliedCommand(packageId, clock.instant().truncatedTo(ChronoUnit.MICROS));
-        } catch (DataAccessException failure) {
-            throw SafeDataAccess.sanitize(failure);
-        }
+        retention.insertSequence(packageId, sequence, commandId);
+        retention.recordAppliedCommand(packageId, clock.instant().truncatedTo(ChronoUnit.MICROS));
     }
 }

@@ -17,6 +17,8 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.attempt.application.AttemptLifecycleService;
 import uk.gegc.quizmaker.features.attempt.application.OfflineRestoreControl;
+import uk.gegc.quizmaker.features.attempt.application.OfflineRestoreControl.Issuance;
+import uk.gegc.quizmaker.features.attempt.application.OfflineRestoreControl.Window;
 import uk.gegc.quizmaker.features.attempt.application.OfflineRetentionAuthority;
 import uk.gegc.quizmaker.features.attempt.application.OfflineRetentionAuthority.Grant;
 import uk.gegc.quizmaker.features.attempt.application.OfflineRetentionAuthority.Operation;
@@ -30,6 +32,7 @@ import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransac
 import uk.gegc.quizmaker.features.attempt.audit.application.ExecutionAuditService;
 import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAudit;
 import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcOfflineRetentionRepository;
+import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcOfflineRetentionRepository.EventKind;
 import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcOfflineRetentionRepository.PackageState;
 import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcOfflineRetentionRepository.SecurityEvent;
 
@@ -135,7 +138,7 @@ public class OfflineRetentionServiceImpl implements OfflineRetentionService {
             return Working.unsuccessful(Outcome.PENDING);
         }
         store.record(new Change(command, grant.actorId(), grant.policyVersion(), at));
-        audit(command, grant, scope);
+        audit(command.id(), grant, scope);
         return Working.applied(at);
     }
 
@@ -143,7 +146,13 @@ public class OfflineRetentionServiceImpl implements OfflineRetentionService {
     public Replay replay(Scope scope, long expectedPosition) {
         validate(scope);
         require(expectedPosition >= 0, INVALID);
-        var result = execute(() -> replayInTransaction(scope, expectedPosition));
+        Replay result;
+        try {
+            result = execute(() -> replayInTransaction(scope, expectedPosition));
+        } catch (RuntimeException failure) {
+            recordObservation("restore", "FAILED", null);
+            throw failure;
+        }
         observe("restore", result.outcome(), null);
         return result;
     }
@@ -159,32 +168,103 @@ public class OfflineRetentionServiceImpl implements OfflineRetentionService {
         var checkpoint = store.checkpoint(window.restoreId(), scope.attemptId());
         require(checkpoint.isEmpty() || binding.equals(checkpoint.orElseThrow().binding()), UNAVAILABLE);
         long position = checkpoint.map(JdbcOfflineRetentionRepository.Checkpoint::position).orElse(0L);
-        require(position <= window.changes(), UNAVAILABLE);
+        long finish = OfflineRetentionGuard.finish(window);
+        require(position <= finish, UNAVAILABLE);
         if (expected > position) return new Replay(Outcome.CONFLICT, position, false, null);
-        if (expected == window.changes()) {
-            if (checkpoint.isEmpty()) store.saveCheckpoint(window.restoreId(), scope.attemptId(), binding, position);
-            return new Replay(Outcome.APPLIED, position, true, null);
+        if (expected == finish) return new Replay(Outcome.APPLIED, position, true, null);
+        long acknowledged = expected + 1;
+        if (expected >= window.changes()) {
+            if (expected == position) {
+                if (reconcileOperation(window, acknowledged - window.changes())) {
+                    audit(window.operations().evidenceId(), inventoryGrant, scope);
+                }
+                store.saveCheckpoint(window.restoreId(), scope.attemptId(), binding, acknowledged);
+            }
+            return new Replay(Outcome.APPLIED, acknowledged, acknowledged == finish, null);
         }
 
-        var entry = restore.orElseThrow().entry(window, expected + 1);
-        require(entry != null && entry.position() == expected + 1 && window.evidenceId().equals(entry.evidenceId()), UNAVAILABLE);
+        var entry = restore.orElseThrow().entry(window, acknowledged);
+        require(entry != null && entry.position() == acknowledged && window.evidenceId().equals(entry.evidenceId()), UNAVAILABLE);
         var change = entry.change();
-        require(replayable(scope, change), UNAVAILABLE);
+        require(change != null && replayable(scope, change), UNAVAILABLE);
         var target = change.command().target();
+        var issuance = window.operations().issuance().orElseThrow();
+        require(target.packageId().equals(issuance.packageId()) && target.version() == issuance.manifestVersion(), UNAVAILABLE);
         var grant = grant(scope, Operation.REPLAY, target);
         if (!canReplay(grant)) return pending(position);
         if (expected == position) {
             var existing = store.change(scope.attemptId(), change.command().id());
             require(existing.isEmpty() || existing.orElseThrow().equals(change), UNAVAILABLE);
+            var event = revocationEvent(entry);
             if (!applyReplay(scope, change, entry.verifiedAbsent())) return pending(position);
+            event.ifPresent(this::reconcileEvent);
             store.preserveSingleUse(scope.attemptId());
             if (existing.isEmpty()) store.record(change);
-            audit(change.command(), grant, scope);
-            store.saveCheckpoint(window.restoreId(), scope.attemptId(), binding, position + 1);
+            audit(change.command().id(), grant, scope);
+            store.saveCheckpoint(window.restoreId(), scope.attemptId(), binding, acknowledged);
         }
-        long acknowledged = expected + 1;
-        return new Replay(Outcome.APPLIED, acknowledged, acknowledged == window.changes(),
-                Working.applied(change.removedAt()));
+        return new Replay(Outcome.APPLIED, acknowledged, false, Working.applied(change.removedAt()));
+    }
+
+    private boolean reconcileOperation(Window window, long ordinal) {
+        var operations = window.operations();
+        var scope = window.scope();
+        var stored = packages.lockPackage(scope.attemptId());
+        if (operations.issuance().isEmpty()) {
+            require(stored.isEmpty() && !packages.used(scope.attemptId()), UNAVAILABLE);
+            return false;
+        }
+        var issuance = operations.issuance().orElseThrow();
+        if (stored.isPresent()) {
+            require(matchesIssuance(scope, issuance, stored.orElseThrow()), UNAVAILABLE);
+        }
+        if (ordinal <= operations.lastSequence()) {
+            var sequence = restore.orElseThrow().sequence(window, ordinal);
+            require(sequence != null && operations.evidenceId().equals(sequence.evidenceId())
+                    && issuance.packageId().equals(sequence.packageId()) && sequence.number() == ordinal
+                    && sequence.commandId() != null, UNAVAILABLE);
+            // A missing artifact stays unavailable. No payload or sequence row is fabricated for it.
+            if (stored.isPresent()) {
+                var command = store.sequenceCommand(issuance.packageId(), ordinal);
+                require(command.isEmpty() || sequence.commandId().equals(command.orElseThrow()), UNAVAILABLE);
+                if (command.isEmpty()) {
+                    store.insertSequence(issuance.packageId(), ordinal, sequence.commandId());
+                    return true;
+                }
+            }
+            return false;
+        }
+        require(!store.hasSequenceAfter(issuance.packageId(), operations.lastSequence()), UNAVAILABLE);
+        if (packages.used(scope.attemptId())) return false;
+        store.preserveSingleUse(scope.attemptId());
+        return true;
+    }
+
+    private static boolean matchesIssuance(Scope scope, Issuance issuance, OfflinePackageStore.Stored stored) {
+        var header = stored.header();
+        return scope.subjectId().equals(header.subjectId()) && scope.attemptId().equals(header.attemptId())
+                && issuance.packageId().equals(header.packageId()) && issuance.commandId().equals(stored.commandId())
+                && issuance.formId().equals(header.formId()) && issuance.manifestVersion() == header.version()
+                && issuance.issuedAt().equals(header.issuedAt()) && issuance.expiresAt().equals(header.expiresAt());
+    }
+
+    private static Optional<SecurityEvent> revocationEvent(OfflineRestoreControl.Entry entry) {
+        var change = entry.change();
+        var target = change.command().target();
+        if (target.action() != Action.REVOKE) {
+            require(entry.revocationEventId() == null, UNAVAILABLE);
+            return Optional.empty();
+        }
+        UUID eventId = target.eventId() == null ? entry.revocationEventId() : target.eventId();
+        require(eventId != null && (entry.revocationEventId() == null || eventId.equals(entry.revocationEventId())), UNAVAILABLE);
+        return Optional.of(new SecurityEvent(eventId, target.packageId(), target.version(), EventKind.REVOKED.name(),
+                change.removedAt()));
+    }
+
+    private void reconcileEvent(SecurityEvent event) {
+        var stored = store.event(event.id());
+        require(stored.isEmpty() || event.equals(stored.orElseThrow()), UNAVAILABLE);
+        if (stored.isEmpty()) store.insertEvent(event);
     }
 
     private boolean applyReplay(Scope scope, Change change, boolean absent) {
@@ -269,10 +349,10 @@ public class OfflineRetentionServiceImpl implements OfflineRetentionService {
         return new Replay(Outcome.PENDING, position, false, null);
     }
 
-    private void audit(Command command, Grant grant, Scope scope) {
+    private void audit(UUID correlationId, Grant grant, Scope scope) {
         audit.record(new ExecutionAudit.Fact(UUID.randomUUID(), new ExecutionAudit.Scope(scope.installationId(), null),
                 grant.actorId(), ExecutionAudit.Purpose.GOVERNANCE, ExecutionAudit.Resource.ATTEMPT, scope.attemptId(),
-                ExecutionAudit.Operation.ENFORCE_RETENTION, ExecutionAudit.Outcome.APPLIED, command.id(),
+                ExecutionAudit.Operation.ENFORCE_RETENTION, ExecutionAudit.Outcome.APPLIED, correlationId,
                 grant.policyVersion(), grant.auditUntil()));
     }
 
@@ -302,7 +382,8 @@ public class OfflineRetentionServiceImpl implements OfflineRetentionService {
     private static boolean validTarget(Target target) {
         return target != null && target.packageId() != null && target.version() == OfflinePackageContract.VERSION
                 && target.action() != null && precise(target.sourceAt())
-                && (target.action() == Action.REMOVE_SECURITY) == (target.eventId() != null);
+                && (target.action() == Action.REVOKE
+                        || (target.action() == Action.REMOVE_SECURITY) == (target.eventId() != null));
     }
 
     private static boolean precise(Instant instant) {
@@ -321,18 +402,18 @@ public class OfflineRetentionServiceImpl implements OfflineRetentionService {
     private void observe(String operation, Outcome outcome, Target target) {
         if (TransactionSynchronizationManager.isActualTransactionActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                @Override public void afterCommit() { recordObservation(operation, outcome, target); }
+                @Override public void afterCommit() { recordObservation(operation, outcome.name(), target); }
             });
         } else {
-            recordObservation(operation, outcome, target);
+            recordObservation(operation, outcome.name(), target);
         }
     }
 
-    private void recordObservation(String operation, Outcome outcome, Target target) {
+    private void recordObservation(String operation, String outcome, Target target) {
         try {
-            metrics.counter("quizmaker.offline.retention", "operation", operation, "outcome", outcome.name()).increment();
+            metrics.counter("quizmaker.offline.retention", "operation", operation, "outcome", outcome).increment();
             var observedAt = now();
-            if (outcome == Outcome.PENDING && target != null && due(target, observedAt)) {
+            if (Outcome.PENDING.name().equals(outcome) && target != null && due(target, observedAt)) {
                 metrics.timer("quizmaker.offline.retention.pending.age", "action", target.action().name())
                         .record(Duration.between(deadline(target), observedAt));
             }

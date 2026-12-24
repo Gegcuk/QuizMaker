@@ -24,6 +24,7 @@ public final class OfflineRetentionTestInstallation implements OfflineRetentionA
     public final Map<UUID, Protection> protections = new ConcurrentHashMap<>();
     public final Map<UUID, Window> windows = new ConcurrentHashMap<>();
     public LongFunction<Entry> readEntry = position -> { throw new OfflineContractException(UNAVAILABLE); };
+    public LongFunction<Sequence> readSequence = position -> { throw new OfflineContractException(UNAVAILABLE); };
 
     public Scope allow(UUID attempt, UUID subject) {
         var scope = new Scope(id, attempt, subject);
@@ -61,6 +62,12 @@ public final class OfflineRetentionTestInstallation implements OfflineRetentionA
     public Entry entry(Window window, long position) {
         if (!window.equals(windows.get(window.scope().attemptId()))) throw new OfflineContractException(UNAVAILABLE);
         return readEntry.apply(position);
+    }
+
+    @Override
+    public Sequence sequence(Window window, long sequence) {
+        if (!window.equals(windows.get(window.scope().attemptId()))) throw new OfflineContractException(UNAVAILABLE);
+        return readSequence.apply(sequence);
     }
 
     private Protection protection(UUID attempt) {

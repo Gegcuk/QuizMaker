@@ -2177,10 +2177,23 @@ removal evidence to a separate disposable catalog. It restores the earlier
 rows, uses fresh service instances and the independently read journal, and
 checks that incomplete coverage and a reached checkpoint failure keep the
 package fenced. Replaying the committed revocation twice preserves the original
-time and backup deadline, accepted answer, canonical receipt and marker.
+time and backup deadline, accepted answer, canonical receipt and marker. The
+original revocation event survives with its original ID and timestamp and
+expires at its original 90-day cutoff. An older V219 removal fact without an
+event ID uses the exact archived event.
 The real download boundary returns its existing 503 problem while coverage is
 pending and its existing 404 problem after the revocation is restored.
-Verified empty coverage opens only the exact checkpointed window.
+
+Two additional fixtures confirm the independent operation history. A snapshot
+before issuance with zero removals keeps access closed until the archive
+confirms the issuance, then restores the single-use marker and prevents a
+second package. A snapshot before the first draft keeps the committed
+canonical receipt and restores the original sequence from a separate catalog.
+A checkpoint failure after inserting the sequence rolls it back. After recovery
+another command at the same sequence conflicts and the exact original command
+gets its original receipt with draft version one. Missing evidence increments
+the bounded restore failure counter. Verified proof of no issuance opens only
+the exact checkpointed window.
 
 In the concurrency fixture, one participant's cleanup holds the attempt root
 after clearing the bytes. Their queued answer reaches the competing lock,

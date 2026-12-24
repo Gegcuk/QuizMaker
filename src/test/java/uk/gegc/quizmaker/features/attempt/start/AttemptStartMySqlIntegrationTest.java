@@ -4502,8 +4502,6 @@ class AttemptStartMySqlIntegrationTest {
         grant(ownerId, "ATTEMPT_READ");
         var attempt = starts.start(command(prepared(), AnswerOrder.AUTHORED, "offline-empty-restore"));
         var request = offlineCommand(attempt);
-        var original = offline.issue(request, OFFLINE_LIMITS);
-        var packageId = original.header().packageId();
         var installation = new OfflineRetentionTestInstallation();
         var scope = installation.allow(attempt.attemptId(), ownerId);
         var guard = new OfflineRetentionGuard(offlineRetentionStore, Optional.of(installation),
@@ -4511,17 +4509,19 @@ class AttemptStartMySqlIntegrationTest {
         var restarted = new OfflinePackageServiceImpl(identity, acceptedResponses, lifecycle, attemptAccess, readFacts,
                 snapshots, languageProjection, offlineStore, guard, offlineCrypto, clock, metrics, manager);
         var retention = offlineRetention(installation);
+        var noIssuance = new OfflineRestoreControl.Operations(UUID.randomUUID(), Optional.empty(), 0);
         var window = new OfflineRestoreControl.Window(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
-                UUID.randomUUID(), scope, 0);
+                UUID.randomUUID(), scope, 0, noIssuance);
         installation.windows.put(attempt.attemptId(), window);
-        offlineRejected(() -> restarted.verify(attempt.attemptId(), packageId, OFFLINE_LIMITS),
-                OfflineContractException.Reason.UNAVAILABLE);
+        offlineRejected(() -> restarted.issue(request, OFFLINE_LIMITS), OfflineContractException.Reason.UNAVAILABLE);
         assertThat(retention.replay(scope, 0).complete()).isTrue();
+        var original = restarted.issue(request, OFFLINE_LIMITS);
+        var packageId = original.header().packageId();
         assertThat(retention.replay(scope, 0).complete()).isTrue();
         assertThat(restarted.verify(attempt.attemptId(), packageId, OFFLINE_LIMITS).protectedBytes())
                 .isEqualTo(original.protectedBytes());
         installation.windows.put(attempt.attemptId(), new OfflineRestoreControl.Window(window.restoreId(),
-                UUID.randomUUID(), window.lineageId(), window.evidenceId(), scope, 0));
+                UUID.randomUUID(), window.lineageId(), window.evidenceId(), scope, 0, noIssuance));
         offlineRejected(() -> restarted.verify(attempt.attemptId(), packageId, OFFLINE_LIMITS),
                 OfflineContractException.Reason.UNAVAILABLE);
         offlineRejected(() -> retention.replay(scope, 0), OfflineContractException.Reason.UNAVAILABLE);
