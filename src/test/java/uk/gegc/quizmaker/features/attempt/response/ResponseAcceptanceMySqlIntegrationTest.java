@@ -672,7 +672,7 @@ class ResponseAcceptanceMySqlIntegrationTest {
             var requests = new ArrayList<ResponseAcceptanceService.Command>();
             for (int parent = 0; parent < 3; parent++) {
                 quizId = newQuiz();
-                var revision = publish(0, IntStream.range(0, size).mapToObj(i -> draft(QuestionType.TRUE_FALSE)).toList());
+                var revision = publish(0, drafts(QuestionType.TRUE_FALSE, size));
                 binding.bind(quizId, revision);
                 var started = starts.start(command(revision, AnswerOrder.AUTHORED, "parent-" + size + "-" + parent));
                 requests.add(answer(started.attemptId(), delivery.read(started.attemptId()).form().items().get(0), 1, "accept-" + size + "-" + parent));
@@ -890,16 +890,39 @@ class ResponseAcceptanceMySqlIntegrationTest {
 
 
     UUID draft(QuestionType type) {
-        return tx.execute(s -> {
-            var q = new Question(); q.setType(type); q.setDifficulty(Difficulty.EASY); q.setQuestionText("Frozen " + type);
-            var content = (ObjectNode) QuestionContracts.example(type, QuestionContracts.View.AUTHOR);
-            if (type == QuestionType.FILL_GAP)
-                content.putArray("options").add("Paris").add("Rome").add("London").add("Berlin").add("Madrid").add("Lisbon").add("Vienna");
-            q.setContent(content.toString()); q.setExplanation("protected-explanation");
-            q.establishSourceOwner(ownerId); q.setQuizId(new ArrayList<>(List.of(quizzes.findById(quizId).orElseThrow())));
-            return questions.saveAndFlush(q).getId();
+        return drafts(List.of(type)).get(0);
+    }
+
+    private List<UUID> drafts(QuestionType type, int count) {
+        return drafts(Collections.nCopies(count, type));
+    }
+
+    private List<UUID> drafts(List<QuestionType> types) {
+        // Commit one quiz's drafts together and keep their authored order for publication.
+        return tx.execute(status -> {
+            Quiz quiz = quizzes.findById(quizId).orElseThrow();
+            var pending = types.stream().map(type -> newDraft(quiz, type)).toList();
+            questions.saveAllAndFlush(pending);
+            return pending.stream().map(Question::getId).toList();
         });
     }
+
+    private Question newDraft(Quiz quiz, QuestionType type) {
+        var question = new Question();
+        question.setType(type);
+        question.setDifficulty(Difficulty.EASY);
+        question.setQuestionText("Frozen " + type);
+        var content = (ObjectNode) QuestionContracts.example(type, QuestionContracts.View.AUTHOR);
+        if (type == QuestionType.FILL_GAP) {
+            content.putArray("options").add("Paris").add("Rome").add("London").add("Berlin").add("Madrid").add("Lisbon").add("Vienna");
+        }
+        question.setContent(content.toString());
+        question.setExplanation("protected-explanation");
+        question.establishSourceOwner(ownerId);
+        question.setQuizId(new ArrayList<>(List.of(quiz)));
+        return question;
+    }
+
     UUID publish(long version, List<UUID> order) { return publications.publish(new Command(1, quizId, UUID.randomUUID(), version, order)).publication().revision().id(); }
     private UUID user(String name, boolean permission) {
         UUID id = tx.execute(s -> {
@@ -1033,7 +1056,8 @@ class ResponseAcceptanceMySqlIntegrationTest {
 
     @ParameterizedTest @CsvSource({"2,499,false","2,500,true","2,37,false","2,37,true"})
     void populatedReadAndReplayDoNotBlockAnotherParticipants500Responses(int isolation,int acceptedCount,boolean replay) throws Exception {
-        var revision=publish(0,IntStream.range(0,500).mapToObj(i->draft(QuestionType.TRUE_FALSE)).toList()); binding.bind(quizId,revision);
+        var revision = publish(0, drafts(QuestionType.TRUE_FALSE, 500));
+        binding.bind(quizId, revision);
         var started=starts.start(command(revision,AnswerOrder.AUTHORED,"held-read-start"));
         var items=delivery.read(started.attemptId()).form().items(); String readerUser=username;
         var initial=batch(started.attemptId(),items.subList(0,acceptedCount),1,"held-read-initial"); var original=batches.acceptBatch(initial);
@@ -1041,7 +1065,8 @@ class ResponseAcceptanceMySqlIntegrationTest {
         var readCommand=replay?initial:batch(started.attemptId(),items.subList(acceptedCount,acceptedCount+1),acceptedCount+1,"held-read-next");
         username="independent-large-"+UUID.randomUUID().toString().substring(0,10);ownerId=user(username,true);
         grant(ownerId,"ATTEMPT_READ","ATTEMPT_CREATE");quizId=newQuiz();authenticate(username);String writerUser=username;
-        var otherRevision=publish(0,IntStream.range(0,500).mapToObj(i->draft(QuestionType.TRUE_FALSE)).toList());binding.bind(quizId,otherRevision);
+        var otherRevision = publish(0, drafts(QuestionType.TRUE_FALSE, 500));
+        binding.bind(quizId, otherRevision);
         var other=starts.start(command(otherRevision,AnswerOrder.AUTHORED,"independent-large-start"));
         var request=batch(other.attemptId(),delivery.read(other.attemptId()).form().items(),1,"independent-large");
         var held=new CountDownLatch(1);var release=new CountDownLatch(1);var workers=Executors.newFixedThreadPool(2);
@@ -1381,14 +1406,15 @@ class ResponseAcceptanceMySqlIntegrationTest {
     }
 
     @Test void batchSourceRelationshipReadsStayBoundedAcrossThreeAttemptsAndDifferentBatchSizes(org.junit.jupiter.api.TestReporter reporter) {
-        var revision=publish(0, java.util.stream.IntStream.range(0,20).mapToObj(i -> draft(QuestionType.TRUE_FALSE)).toList()); binding.bind(quizId,revision);
+        var revision = publish(0, drafts(QuestionType.TRUE_FALSE, 20));
+        binding.bind(quizId, revision);
         var measured = new ArrayList<Long>();
         var resume = new ArrayList<Integer>();
         var replay = new ArrayList<Integer>();
         for (int size : List.of(1,20)) {
             var startsForSize = new ArrayList<AttemptStartService.Result>();
             for (int p=0;p<3;p++) { if(p>0) quizId=newQuiz();
-                var published=p==0 ? revision : publish(0,java.util.stream.IntStream.range(0,20).mapToObj(i -> draft(QuestionType.TRUE_FALSE)).toList());
+                var published = p == 0 ? revision : publish(0, drafts(QuestionType.TRUE_FALSE, 20));
                 if(p>0) binding.bind(quizId,published);
                 startsForSize.add(starts.start(command(published,AnswerOrder.AUTHORED,"batch-count-"+size+"-"+p)));
             }
@@ -1407,7 +1433,9 @@ class ResponseAcceptanceMySqlIntegrationTest {
                     .hasSize(size).allSatisfy(item -> assertThat(item.feedback()).isNotNull());
             replay.add(observer().selects.size());
             // Use a fresh quiz for the next set; never rebuild an active form or fabricate another learner's authority.
-            quizId=newQuiz(); revision=publish(0,java.util.stream.IntStream.range(0,20).mapToObj(i -> draft(QuestionType.TRUE_FALSE)).toList()); binding.bind(quizId,revision);
+            quizId = newQuiz();
+            revision = publish(0, drafts(QuestionType.TRUE_FALSE, 20));
+            binding.bind(quizId, revision);
         }
         assertThat(measured.get(0)).isPositive(); assertThat(measured.get(1)).isEqualTo(measured.get(0));
         assertThat(resume.get(0)).isPositive().isEqualTo(resume.get(1));
@@ -1418,7 +1446,7 @@ class ResponseAcceptanceMySqlIntegrationTest {
     }
 
     @Test void maximum500ItemBatchCommitsAndDoesNotCreateAssessmentResults() {
-        var revision=publish(0,java.util.stream.IntStream.range(0,500).mapToObj(i -> draft(QuestionType.TRUE_FALSE)).toList());
+        var revision = publish(0, drafts(QuestionType.TRUE_FALSE, 500));
         binding.bind(quizId,revision); var started=starts.start(command(revision,AnswerOrder.AUTHORED,"maximum-batch-start"));
         var request=batch(started.attemptId(),delivery.read(started.attemptId()).form().items(),1,"maximum-batch");
         var result=batches.acceptBatch(request); assertThat(result.responses()).hasSize(500); assertThat(result.stateVersion()).isEqualTo(501);
@@ -1526,10 +1554,9 @@ class ResponseAcceptanceMySqlIntegrationTest {
     }
 
     private UUID practiceWithSecondQuestion(QuestionType type, ObjectNode content) {
-        var first = draft(QuestionType.TRUE_FALSE);
-        var second = draft(type);
-        tx.executeWithoutResult(status -> questions.findById(second).orElseThrow().setContent(content.toString()));
-        var revision = publish(0, List.of(first, second));
+        var ids = drafts(List.of(QuestionType.TRUE_FALSE, type));
+        tx.executeWithoutResult(status -> questions.findById(ids.get(1)).orElseThrow().setContent(content.toString()));
+        var revision = publish(0, ids);
         binding.bind(quizId, revision);
         return starts.start(command(revision, AnswerOrder.AUTHORED, "start")).attemptId();
     }
@@ -1677,12 +1704,13 @@ class ResponseAcceptanceMySqlIntegrationTest {
     }
 
     private UUID withHints() {
-        var ids = FAMILIES.stream().map(this::draft).toList();
+        var ids = drafts(FAMILIES);
         tx.executeWithoutResult(status -> {
-            for (int index = 0; index < ids.size(); index++) {
-                var q = questions.findById(ids.get(index)).orElseThrow();
-                if (index != 4) q.setHint("On the Seine");
-                if (index == 1) q.setExplanation(null);
+            var loaded = questions.findAllById(ids);
+            assertThat(loaded).extracting(Question::getId).containsExactlyInAnyOrderElementsOf(ids);
+            for (var q : loaded) {
+                if (!q.getId().equals(ids.get(4))) q.setHint("On the Seine");
+                if (q.getId().equals(ids.get(1))) q.setExplanation(null);
             }
         });
         var revision = publish(0, ids);
@@ -1845,7 +1873,7 @@ class ResponseAcceptanceMySqlIntegrationTest {
     }
 
     @Test void publicStartUsesCurrentContentAuthorityAndRollsBackReachedBinding() throws Exception {
-        var order = new ArrayList<>(FAMILIES.stream().map(this::draft).toList());
+        var order = new ArrayList<>(drafts(FAMILIES));
         var revision = publish(0, order);
         binding.bind(quizId, revision);
         var body = startBody(revision, 1);
@@ -2375,7 +2403,7 @@ class ResponseAcceptanceMySqlIntegrationTest {
     }
 
     private UUID prepared() {
-        var revision = publish(0, FAMILIES.stream().map(this::draft).toList());
+        var revision = publish(0, drafts(FAMILIES));
         binding.bind(quizId, revision);
         return revision;
     }
@@ -2677,7 +2705,7 @@ class ResponseAcceptanceMySqlIntegrationTest {
 
     @ParameterizedTest @ValueSource(ints = {1, 20})
     void immutableReadCostRemainsBatchedAndRecordsRowsAndBytes(int items) {
-        var revision = publish(0, IntStream.range(0, items).mapToObj(i -> draft(QuestionType.MCQ_SINGLE)).toList());
+        var revision = publish(0, drafts(QuestionType.MCQ_SINGLE, items));
         binding.bind(quizId, revision);
         var started = starts.start(command(revision, AnswerOrder.AUTHORED, "read-cost"));
         var item = delivery.read(started.attemptId()).form().items().get(0);
