@@ -5,6 +5,127 @@ on your own computer. It uses real MySQL and the Flyway-managed schema. Nginx
 exposes only `http://127.0.0.1:8080`; the application and MySQL share a separate
 internal network. Management port `8081` and MySQL are not published to the host.
 
+## Run the 43 regression folders in Postman Desktop
+
+Use the idle [local Docker stack](#start-and-update-the-application) and the
+verified backend JAR in `target/`. The CLI handles MySQL, fixture setup and
+cleanup. **Postman Desktop** sends the application requests and evaluates the
+tests in a single local run. Recovery and Configuration stays in the CLI.
+
+1. From the repository root start the fixture process and leave its terminal open.
+
+   ```sh
+   python3 -B postman/fixtures/suite.py prepare
+   ```
+
+2. Wait for **Desktop ready**. On first use import
+   `postman/data/QuizMaker.Desktop.postman_collection.json` into **Local Items**.
+   Use **QuizMaker — Desktop Regression**. The original Local Docker collection
+   remains available for individual scenarios. Repeat the import after a source
+   collection or generator change. Replace only the generated Desktop copy.
+3. In **Run → Functional → Local**, keep the default order and all **1,061**
+   entries selected. Use one iteration, no data file and no delay. Enable
+   **Turn off logs during run** and **Run collection without using stored cookies**.
+   Disable **Keep variable values**, **Save cookies after collection run** and
+   response persistence where available. Select **Start run** once. Do not use
+   cloud runners, sync the run, or export its raw results.
+4. When the run finishes or after stopping it, run this in a second terminal.
+
+   ```sh
+   python3 -B postman/fixtures/suite.py finish
+   ```
+
+The CLI waits for the original application to be healthy, removes its test
+database, grants and local inputs, and reports the path to `summary.json`.
+An interrupted run, failed assertion, incomplete folder, leaked session,
+deadlock or lock timeout returns a nonzero status even if restoration succeeds.
+The report counts the 975 scenario steps separately from the 86 fixture
+requests. Conditional cleanup and repeated polls can change the HTTP count.
+Folder 37 skips its two fallback deletes after a successful bulk delete and
+still verifies that both questions are absent. Start a fresh `prepare` for
+each run. If the process is killed, use the recovery command below with the
+private directory printed at startup.
+
+The CLI binds to `127.0.0.1:17843` and accepts only the current step in the
+prepared run. A one-time file in `~/Postman/files/quizmaker-desktop/` opens
+the session. Keep Postman's working directory at `~/Postman/files`. No manual
+password, file selection or environment import is needed. Desktop 12.41.3 may
+lock **Persist responses for a session** on. In this mode the local session
+can show disposable credentials and tokens even after CLI cleanup. When local
+session retention is inappropriate, use the CLI regression workflow below.
+
+Each folder starts with `QM Start` and ends with `QM Check`. These requests
+prepare data just in time, observe login limits and verify database effects.
+Time recorded for `127.0.0.1:17843` includes fixture work and any wait for
+available sign-ins. For example, `/68/start` can spend most of a minute waiting
+for the logins from folder 67 to leave the quota window before preparing its
+two publications. The CLI prints the wait in seconds. Exclude these control
+requests when assessing backend latency on port 8080.
+Live and the multi-device races use additional local synchronization while
+requests are running. A brief wait on an attempt row is deliberate. The
+observer releases the row after establishing both requests overlap.
+
+The Desktop JSON is generated from the primary collection, with no secrets
+embedded. To refresh only the export use `python3 -B postman/fixtures/suite.py desktop`.
+It does not start Docker or run Newman.
+
+## Run both collections on one database
+
+From the repository root, use the idle local Docker stack, one verified Java 17
+backend JAR under `target/`, Python 3.11+ and Newman on PATH or cached locally as
+`newman@6.2.1`. The fixture compiler uses the macOS JDK locator. Every invocation
+creates a new catalog in the existing local MySQL container.
+
+```sh
+python3 -B postman/fixtures/suite.py all
+```
+
+| Command argument | Collection | Behavior |
+| --- | --- | --- |
+| `regression` | [QuizMaker — Local Docker](QuizMaker.postman_collection.json) | 43 folders on one running app, including Live, assignments and concurrent attempts |
+| `recovery` | [QuizMaker — Recovery and Configuration](QuizMaker.Recovery.postman_collection.json) | 9 folders that need an app restart, a feature transition or a configuration tied to a generated revision |
+| `all` | Both, in that order | One database, shared accounts and source quizzes, one summary and cleanup |
+
+`--list` prints the plan without touching Docker. Repeat `--folder` to select a
+subset, for example `all --folder 67 --folder 68 --reverse`. Folder numbers stay
+stable across collections. The CLI runs each folder in a separate Newman
+process so transient credentials and request flow stay local to that scenario.
+Import both JSON files for inspection in Postman. A plain desktop collection run
+cannot perform the Docker transitions, Live host actions or MySQL observations.
+
+Four sets of the six approved personas share one database. Each set owns the two
+private source quizzes defined below. The original usernames remain available
+to the legacy access checks. The runner prepares mutable resources such as
+rooms, grants, deadlines and disposable publications just before their folder.
+It accounts for login windows without changing server quotas. The test-only
+Spring entry point loads the existing local assignment, recording and deferred
+generation adapters from a temporary mount. External provider calls stay isolated.
+
+| Recovery folder | What must survive or change |
+| --- | --- |
+| 42 | A queued Live response survives restart and scoring resumes after the host closes the round |
+| 54 | The section start policy refers to a specific newly published revision |
+| 55 | The same branch resumes after restart and remains inspectable while new starts are paused |
+| 57 | A completed activity can be recovered after new assigned starts are disabled |
+| 60 | The exam resumes on the same item and its released score survives a pause on new starts |
+| 61 | Published grades and an imported question retain the original difficulty |
+| 62–63 | Learning replays the original review or practice acknowledgement without duplicating progress |
+| 64 | Ordinary practice works during Learning disablement, invalid settings fail safely and re-enabling preserves progress |
+
+Folder **40** stays in regression because it checks replay with scoring already
+enabled. Folder **42** also checks recovery after scoring is re-enabled and
+therefore belongs to the second collection.
+
+The CLI prints its private run directory. Inspect `summary.json` there for
+folder outcomes, failed request names, counts, session checks and InnoDB
+counter differences. A failed assertion leaves the overall exit status
+nonzero and the other folders still run. On exit the runner restores the
+original Compose profile, checks readiness, and removes its own database,
+grant and private inputs. If interrupted before cleanup completes, rerun
+`python3 -B postman/fixtures/suite.py cleanup --directory "$run_dir"` with
+the exact printed directory. The existing individual fixture commands below
+remain available for focused work.
+
 ## What server/local contains
 
 `server/local/` defines this local test runtime. The `server` directory groups
@@ -52,9 +173,10 @@ password does not change the password of an already initialized MySQL instance.
 
 ## Postman collection and environment
 
-Import both files if they are not already in Postman:
+Import the local collections and the matching environment if needed:
 
 - `QuizMaker.postman_collection.json`: **QuizMaker — Local Docker** collection.
+- `QuizMaker.Recovery.postman_collection.json` contains **QuizMaker — Recovery and Configuration**.
 - `environments/Local-Docker.postman_environment.json`: the matching environment,
   with `baseUrl=http://127.0.0.1:8080` and an empty `accessFixtureData` placeholder.
 
@@ -63,6 +185,10 @@ Select the environment, open the collection and choose **Run**. A routine smoke
 check needs only **00 Smoke**, one iteration and no data file. Use the local
 Collection Runner in the desktop application: a cloud runner cannot access your
 computer's localhost.
+
+The table covers both collections. Use `suite.py --list` for the execution order.
+The per-folder instructions below describe standalone runs. The unified CLI
+handles those setup, host action and cleanup steps automatically.
 
 | Folder | Purpose |
 | --- | --- |
@@ -80,6 +206,7 @@ computer's localhost.
 | `28 Live admission` | Issue #583: two-seat individual lobby, wrong-account grant, full lobby, exact replay and command conflict |
 | `29 Live membership` | Issue #653: restore an existing membership, leave, remove as host, and check exact replay and denial after termination |
 | `30 Live responses` | Issue #586: accept and replay one answer, reject a foreign grant, an expired round and a changed command |
+| `31 Live snapshot and resume` | Issue #657 checks host and participant snapshots, cursor advancement and gap recovery |
 | `32 Individual Live standings` | Issue #658: host preview and publication, hidden/released participant pages, grant isolation and exact replay |
 | `33 Authorized question copy` | Issue #91 with an explicit copy grant, exact replay, revocation and guarded cleanup |
 | `34 Live roster` | Issue #654 with individual host and participant views, paging, and current membership checks |
@@ -90,19 +217,33 @@ computer's localhost.
 | `39 Live current question` | Issue #1003 reads a pinned question discovered from the participant snapshot and checks foreign grants, stale versions, and the saved deadline |
 | `40 Individual Live scoring recovery` | Issue #1005 checks a score released by the worker before exact HTTP replay |
 | `41 Individual Live event streaming` | Issue #1006 reads a committed SSE notification, checks subscription denial, and recovers from an event gap |
+| `42 Individual Live conformance` | Issue #671 verifies the answer after restart, final scoring and exact replay |
+| `43 Immutable HOTSPOT presentation` | Issue #818 checks saved forms across image revisions and an ungraded survey |
+| `44 Assignment availability` | Issue #798 checks revocation, foreign scope, replay and the distinct emergency permission |
+| `45 Transcription billing history` | Issue #308 checks filtering, invalid sources, anonymous access and logout |
+| `46 Recording upload` | Issue #317 verifies a pending recording without starting transcription or generation |
 | `47 Legacy practice feedback` | Issue #690 checks optional v1 feedback, atomic batches, scoring, review and answer keys using the prepared Java basics quiz |
 | `48 Practice hints and feedback` | Issue #605 covers v2 authored hints, single and mixed batch feedback, replay, locks and reconnect in a disposable local catalog |
 | `49 Generation validation` | Issue #455 checks private input errors for text, document and upload, including the required file in the multipart schema |
 | `50 Formal exam publication` | Issue #1066 binds an exact formal policy and release rule, verifies the closing boundary, and exercises replay and scoped access |
 | `51 Sectioned attempt completion` | Issue #1080 verifies a confirmed final section, exact replay, and terminal resume |
+| `52 Public v2 practice` | Issue #609 checks public practice start with the published response and scoring rules |
 | `53 Scenario publication and preview` | Issue #1074 publishes one immutable scenario and checks both preview branches, replay and author authority |
-| `54 Sectioned attempt start` | Issue #1079 starts a prepared sectioned revision through v2, recovers the same clock and explicitly delivers the first Grammar item |
+| `54 Sectioned attempt start and result` | Issues #1079 and #711 cover the revision-specific start policy, clock, delivery and result |
+| `55 Assigned scenario start` | Issues #1075, #1077 and #670 cover a retained branch, protected inspection and restart |
 | `56 Completion-only activity` | Issue #1063 publishes and previews a reflection, rejects an unissued notice, and completes one required question without retaining the response |
 | `57 Assigned completion activity` | Issue #1072 publishes the rostered assignment, verifies scoped preview and start, and reopens one completed reflection |
+| `58 Versioned scenario rules` | Issue #1076 rejects unreachable defaults and verifies routes by points and choice |
+| `59 Shared quiz generation start allowance` | Issue #269 covers shared limits across input types, replay, independent authors and cancellation |
+| `60 Formal exam D38` | Issue #668 verifies resume, release timing and a retained grade after pausing new exams |
 | `61 Versioned question difficulty` | Issue #1067 checks exact grades, legacy author edits, publication replay and protected revision history |
 | `62 Nested Learning review` | Issue #1083 checks shared progress and verifies that deleting a set releases its unfinished practice |
 | `63 Learning history practice` | Issue #1084 verifies the two history selectors and exact practice replay |
 | `64 Author publication to first Learning review` | Issue #1082 verifies the author-only publication, enrollment and first durable review |
+| `65 Formal exam deadline extensions` | Issue #1068 checks an authorized extension, foreign denial, replay and the exam cap |
+| `66 Formal exam attempt adjustments` | Issue #1071 covers an extra attempt, restoration, replay and denial of a duplicate restoration |
+| `67 Practice concurrent submissions` | Two sessions race answers and submissions while a different participant makes progress independently |
+| `68 Drafts and editable responses` | Two sessions edit the same item and compete with submission, with checks for stale drafts and unconfirmed proposals |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -2096,3 +2237,33 @@ one grant, one restoration, two audit facts and one start binding. It logs out
 the temporary users, restores the previous application and removes the private
 settings and catalog. After interruption, use `formal_exam.py cleanup` with the
 original scratch directory.
+
+## Practice concurrency and editable answers (#938)
+
+Run **67 Practice concurrent submissions** and **68 Drafts and editable responses**
+on the idle local Docker stack with a verified JDK 17 JAR in `target/`, Python 3.11+
+and Newman installed locally or cached as `newman@6.2.1`. Each run temporarily
+restarts the local app against a new MySQL catalog.
+
+```sh
+run_dir=$(mktemp -d /private/tmp/quizmaker-938-postman-XXXXXX)
+python3 -B postman/fixtures/practice_concurrency.py run "$run_dir"
+```
+
+If the running app uses a Compose overlay for its environment, pass
+`--profile /absolute/path/to/overlay.json` to restore it. Use `--folder 67` or
+`--folder 68` to run one scenario. Use a fresh directory and `--reverse` to
+reverse dispatch order and give submission a 150 ms head start in the final
+edit race. Both transactions must still overlap. Either device can win.
+
+The runner prepares local publications and the server-selected draft policies
+for 68. Newman signs in twice as the owner and once as a different participant.
+A MySQL observer holds the attempt row until it sees both requests waiting.
+During the answer race the other participant must commit independently.
+The runner compares committed rows with the HTTP results, checks InnoDB deadlock
+and lock timeout counters, and keeps strict OpenAPI assertions even on errors.
+It retains filtered Newman reports in the run directory and removes the temporary
+credentials, grant and catalog. After interruption, use `cleanup` in place of
+`run` with the same directory and profile. On `02ec4756` both folders exit
+nonzero because of the 404 and 409 error media types tracked in
+[D-031](https://github.com/Gegcuk/QuizMaker/issues/938#issuecomment-8030573940).
