@@ -2207,6 +2207,13 @@ back the deletion of both the event and the binding. A second fixture retires th
 before restore and proves that committed removal is replayed before access
 opens. Repeating recovery leaves the retired event absent.
 
+The damaged-snapshot fixture restores the correct package ID with a different
+form ID. It captures real payload and metadata removals in the independent
+journal and checks that the replay reaches no destructive SQL and leaves the
+checkpoint, package row and bytes intact. The metadata-removal case also
+damages the restored row between committed steps. The next step blocks, and
+recovery resumes from the same checkpoint after the correct form is restored.
+
 In the concurrency fixture, one participant's cleanup holds the attempt root
 after clearing the bytes. Their queued answer reaches the competing lock,
 while another participant on the same revision commits and a fresh read sees

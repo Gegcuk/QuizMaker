@@ -201,7 +201,7 @@ public class OfflineRetentionServiceImpl implements OfflineRetentionService {
             var existing = store.change(scope.attemptId(), change.command().id());
             require(existing.isEmpty() || existing.orElseThrow().equals(change), UNAVAILABLE);
             var event = revocationEvent(entry);
-            if (!applyReplay(scope, change, entry.verifiedAbsent())) return pending(position);
+            if (!applyReplay(scope, issuance, change, entry.verifiedAbsent())) return pending(position);
             event.ifPresent(this::reconcileEvent);
             store.preserveSingleUse(scope.attemptId());
             if (existing.isEmpty()) store.record(change);
@@ -220,9 +220,7 @@ public class OfflineRetentionServiceImpl implements OfflineRetentionService {
             return false;
         }
         var issuance = operations.issuance().orElseThrow();
-        if (stored.isPresent()) {
-            require(matchesIssuance(scope, issuance, stored.orElseThrow()), UNAVAILABLE);
-        }
+        stored.ifPresent(row -> requireMatchingIssuance(scope, issuance, row));
         if (ordinal <= operations.lastSequence()) {
             var sequence = restore.orElseThrow().sequence(window, ordinal);
             require(sequence != null && operations.evidenceId().equals(sequence.evidenceId())
@@ -285,12 +283,12 @@ public class OfflineRetentionServiceImpl implements OfflineRetentionService {
         return missingMarker;
     }
 
-    private static boolean matchesIssuance(Scope scope, Issuance issuance, OfflinePackageStore.Stored stored) {
+    private static void requireMatchingIssuance(Scope scope, Issuance issuance, OfflinePackageStore.Stored stored) {
         var header = stored.header();
-        return scope.subjectId().equals(header.subjectId()) && scope.attemptId().equals(header.attemptId())
+        require(scope.subjectId().equals(header.subjectId()) && scope.attemptId().equals(header.attemptId())
                 && issuance.packageId().equals(header.packageId()) && issuance.commandId().equals(stored.commandId())
                 && issuance.formId().equals(header.formId()) && issuance.manifestVersion() == header.version()
-                && issuance.issuedAt().equals(header.issuedAt()) && issuance.expiresAt().equals(header.expiresAt());
+                && issuance.issuedAt().equals(header.issuedAt()) && issuance.expiresAt().equals(header.expiresAt()), UNAVAILABLE);
     }
 
     private static Optional<SecurityEvent> revocationEvent(OfflineRestoreControl.Entry entry) {
@@ -314,7 +312,8 @@ public class OfflineRetentionServiceImpl implements OfflineRetentionService {
         return true;
     }
 
-    private boolean applyReplay(Scope scope, Change change, boolean absent) {
+    private boolean applyReplay(Scope scope, Issuance issuance, Change change, boolean absent) {
+        packages.lockPackage(scope.attemptId()).ifPresent(row -> requireMatchingIssuance(scope, issuance, row));
         var target = change.command().target();
         var pkg = store.packageState(scope.attemptId());
         if (pkg.isPresent()) {

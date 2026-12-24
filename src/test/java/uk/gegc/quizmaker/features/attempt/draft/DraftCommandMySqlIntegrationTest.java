@@ -1140,6 +1140,83 @@ class DraftCommandMySqlIntegrationTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    void restoreVerifiesIssuanceBeforeEachRemoval(boolean includesMetadataRemoval) {
+        Instant originalClock = clock.now;
+        var start = starts.start(command(prepared(), AnswerOrder.AUTHORED, "before-corrupt-offline-restore"));
+        var limits = new Limits(50, 64_000);
+        var issued = packages.issue(new OfflinePackageService.Command(start.attemptId(), start.formId(),
+                start.stateVersion(), UUID.randomUUID()), limits);
+        UUID packageId = issued.header().packageId();
+        UUID damagedForm = UUID.randomUUID();
+        var installation = new OfflineRetentionTestInstallation();
+        var scope = installation.allow(start.attemptId(), ownerId);
+        var retention = managedOfflineRetention(installation);
+        var snapshot = SCHEMA + "_before_gc";
+        var archive = SCHEMA + "_offline_gc_log";
+        try {
+            captureOfflineSnapshot(snapshot, OFFLINE_RESTORE_TABLES);
+            captureOfflineSnapshot(archive, List.of("attempt_offline_package", "attempt_offline_security_event"));
+            clock.now = issued.header().expiresAt();
+            var expiry = new OfflineRetentionService.Command(UUID.randomUUID(), scope, new OfflineRetentionService.Target(
+                    packageId, 1, OfflineRetentionService.Action.EXPIRE_PAYLOAD, issued.header().expiresAt(), null));
+            assertThat(retention.remove(expiry).outcome()).isEqualTo(OfflineRetentionService.Outcome.APPLIED);
+            var history = new ArrayList<UUID>();
+            history.add(expiry.id());
+            if (includesMetadataRemoval) {
+                clock.now = clock.now.plus(Duration.ofDays(30));
+                var metadata = new OfflineRetentionService.Command(UUID.randomUUID(), scope, new OfflineRetentionService.Target(
+                        packageId, 1, OfflineRetentionService.Action.REMOVE_METADATA, issued.header().expiresAt(), null));
+                assertThat(retention.remove(metadata).outcome()).isEqualTo(OfflineRetentionService.Outcome.APPLIED);
+                history.add(metadata.id());
+            }
+            sql.execute("CREATE TABLE " + archive + ".attempt_offline_removal LIKE attempt_offline_removal");
+            copyOfflineFixtureRows("attempt_offline_removal", archive + ".", "");
+            var archiveSql = archivedOffline(archive);
+            var journal = new JdbcOfflineRetentionRepository(archiveSql);
+            var changes = history.stream().map(id -> journal.change(start.attemptId(), id).orElseThrow()).toList();
+            var events = journal.events(packageId, null, 10);
+            var issuance = archivedIssuance(archiveSql, packageId);
+            var operations = new OfflineRestoreControl.Operations(UUID.randomUUID(), Optional.of(issuance), 0, events.size());
+            var window = recoveryWindow(scope, changes.size(), operations);
+            installation.windows.put(start.attemptId(), window);
+            installation.readEntry = position -> new OfflineRestoreControl.Entry(window.evidenceId(), position,
+                    changes.get(Math.toIntExact(position - 1)), false, null);
+            installSecurityProof(installation, operations, events);
+
+            restoreOfflineSnapshot(snapshot, OFFLINE_RESTORE_TABLES);
+            setOfflineFixtureForm(packageId, damagedForm);
+            assertDamagedRestoreLeavesPackageUntouched(retention, window, issued, damagedForm, 0);
+            offlineFailure(() -> managedOfflinePackages(installation).verify(start.attemptId(), packageId, limits),
+                    OfflineContractException.Reason.UNAVAILABLE);
+            assertThat(restoreAuditCount(expiry.id())).isEqualTo(1);
+
+            setOfflineFixtureForm(packageId, issuance.formId());
+            var first = retention.replay(scope, 0);
+            assertThat(first.outcome()).isEqualTo(OfflineRetentionService.Outcome.APPLIED);
+            assertThat(first.position()).isEqualTo(1);
+            assertThat(payloadAvailable(start.attemptId())).isFalse();
+            long next = first.position();
+            if (includesMetadataRemoval) {
+                UUID metadataId = history.get(1);
+                // Each replay step commits separately. Recheck before the subsequent metadata delete.
+                setOfflineFixtureForm(packageId, damagedForm);
+                assertDamagedRestoreLeavesPackageUntouched(retention, window, issued, damagedForm, 1);
+                assertThat(restoreAuditCount(metadataId)).isEqualTo(1);
+                setOfflineFixtureForm(packageId, issuance.formId());
+                next = retention.replay(scope, next).position();
+            }
+            assertThat(finishOfflineRecovery(retention, scope, next).complete()).isTrue();
+            assertThat(retention.replay(scope, 0)).isEqualTo(first);
+            assertThat(count("attempt_offline_package")).isEqualTo(includesMetadataRemoval ? 0 : 1);
+        } finally {
+            clock.now = originalClock;
+            admin.execute("DROP DATABASE IF EXISTS " + archive);
+            admin.execute("DROP DATABASE IF EXISTS " + snapshot);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     void restoredSecurityEventsRemainEligibleWithoutPackageMetadata(boolean retiredBeforeRestore) {
         Instant originalClock = clock.now;
         var start = starts.start(command(prepared(), AnswerOrder.AUTHORED, "before-revoked-package"));
@@ -1583,6 +1660,36 @@ class DraftCommandMySqlIntegrationTest {
         return new OfflineRetentionService.Command(UUID.randomUUID(), scope,
                 new OfflineRetentionService.Target(event.packageId(), event.version(),
                         OfflineRetentionService.Action.REMOVE_SECURITY, event.at(), event.id()));
+    }
+
+    private void setOfflineFixtureForm(UUID packageId, UUID formId) {
+        assertThat(sql.update("""
+                UPDATE attempt_offline_package SET form_id=UUID_TO_BIN(?) WHERE package_id=UUID_TO_BIN(?)
+                """, formId.toString(), packageId.toString())).isEqualTo(1);
+    }
+
+    private void assertDamagedRestoreLeavesPackageUntouched(OfflineRetentionService retention, OfflineRestoreControl.Window window,
+            OfflinePackageService.Package issued, UUID damagedForm, long position) {
+        var touched = new AtomicBoolean();
+        observer().beforeSql = (statement, connection) -> {
+            if (statement.contains("UPDATE attempt_offline_package SET protected_payload=NULL")
+                    || statement.contains("DELETE FROM attempt_offline_package")) touched.set(true);
+        };
+        try { offlineFailure(() -> retention.replay(window.scope(), position), OfflineContractException.Reason.UNAVAILABLE); }
+        finally { observer().reset(); }
+        assertThat(touched).isFalse();
+        var header = issued.header();
+        assertThat(sql.queryForObject("""
+                SELECT BIN_TO_UUID(form_id) FROM attempt_offline_package WHERE package_id=UUID_TO_BIN(?)
+                """, String.class, header.packageId().toString())).isEqualTo(damagedForm.toString());
+        var bytes = sql.queryForObject("""
+                SELECT protected_payload FROM attempt_offline_package WHERE package_id=UUID_TO_BIN(?)
+                """, (row, index) -> row.getBytes(1), header.packageId().toString());
+        assertThat(bytes).isEqualTo(position == 0 ? issued.protectedBytes() : null);
+        assertThat(count("attempt_offline_removal")).isEqualTo(position);
+        assertThat(offlineRetentionStore.checkpoint(window.restoreId(), header.attemptId())
+                .map(JdbcOfflineRetentionRepository.Checkpoint::position).orElse(0L)).isEqualTo(position);
+        if (position == 0) assertThat(count("attempt_offline_restore_checkpoint")).isZero();
     }
 
     private void captureOfflineSnapshot(String catalog, List<String> tables) {

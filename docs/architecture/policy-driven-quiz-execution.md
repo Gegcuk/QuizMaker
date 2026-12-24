@@ -9755,8 +9755,10 @@ the installation claims complete coverage. Historical telemetry and quota rows
 do not supply security-journal evidence.
 
 Each recovery step takes the same lifecycle lock and applies the next verified
-change to its exact package or event. Only independent absence evidence lets the
-step settle a target absent from the restored snapshot. Commit removal, the
+change to its exact package or event. If package metadata is present, verify it
+against the issuance proof before applying any removal in that step. A mismatch
+leaves the restore checkpoint and the affected records intact. Only independent
+absence evidence lets the step settle a target absent from the restored snapshot. Commit removal, the
 single-use marker, original journal fact, audit and checkpoint together. A
 replayed revocation also restores its original security event ID and timestamp.
 An older V219 removal fact with no event ID requires that ID from independent
