@@ -4,9 +4,10 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.annotation.ComponentScan;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.junit.jupiter.SpringJUnitConfig;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.features.question.infra.factory.QuestionHandlerFactory;
 import uk.gegc.quizmaker.features.question.infra.handler.QuestionHandler;
@@ -14,11 +15,15 @@ import uk.gegc.quizmaker.features.question.infra.handler.QuestionHandler;
 import static org.assertj.core.api.Assertions.assertThat;
 
 @Tag("db-serial")
-@SpringBootTest
+@SpringJUnitConfig(QuestionHandlerFactoryIntegrationTest.HandlerComponents.class)
 @ActiveProfiles("test")
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @DisplayName("QuestionHandlerFactory Integration Tests")
 class QuestionHandlerFactoryIntegrationTest {
+
+    @ComponentScan(basePackageClasses = {QuestionHandlerFactory.class, QuestionHandler.class})
+    static class HandlerComponents {
+    }
 
     @Autowired
     private QuestionHandlerFactory questionHandlerFactory;
