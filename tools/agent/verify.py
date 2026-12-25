@@ -21,15 +21,16 @@ import time
 import xml.etree.ElementTree as ET
 
 
-BUILD_INPUTS = ("pom.xml", "mvnw", "mvnw.cmd", ".mvn", "src", ".github", "tools", "server/backend",
-                "postman/fixtures")
+BUILD_DIRECTORIES = (".mvn", "src", ".github", "tools", "server/backend", "postman/fixtures")
+BUILD_INPUTS = ("pom.xml", "mvnw", "mvnw.cmd", *BUILD_DIRECTORIES)
 LOCAL_RESOURCES = ("src/main/resources/secret.properties", "src/main/resources/local-secret.properties")
 PRIVATE_PATHS = (*LOCAL_RESOURCES, "uploads", "postman/data", "postman/.postman", "postman/postman",
                  ".aws", ".env", "temp", "target")
+REPORT_VERSION = 2
 CONCERNS = {
     "attempt-start": ("AttemptStartValidationTest",),
     "verification-contracts": ("MavenVerificationContractTest", "DatabaseTestExecutionTagTest",
-                               "RealProviderTestExecutionContractTest"),
+                               "RealProviderTestExecutionContractTest", "LocalVerificationSpringConfigTest"),
 }
 TEST_CLASS = re.compile(r"(?:[A-Za-z_$][\w$]*\.)*[A-Za-z_$][\w$]*", re.ASCII)
 
@@ -112,8 +113,48 @@ def file_observations(root, paths):
             continue
         if not stat.S_ISREG(info.st_mode):
             raise VerificationError("Verification inputs must be regular files.")
-        observations[name] = (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        observations[name] = metadata(info)
     return observations
+
+
+def metadata(info):
+    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def directory_observations(root):
+    observations = {}
+
+    def interrupted(error):
+        raise VerificationError("A build input directory changed or could not be read.") from error
+
+    def observe(directory, required=False):
+        try:
+            info = directory.lstat()
+        except FileNotFoundError as error:
+            if required:
+                interrupted(error)
+            info = None
+        if info is not None and not stat.S_ISDIR(info.st_mode):
+            raise VerificationError("Build input directories must be regular directories.")
+        observations[directory] = metadata(info) if info is not None else None
+        return info is not None
+
+    for name in BUILD_DIRECTORIES:
+        directory = root / name
+        # Observe existing ancestors so creation and removal of a missing input directory is visible.
+        relative = Path(name)
+        for parent in reversed(relative.parents):
+            if parent != Path("."):
+                observe(root / parent)
+        if observe(directory):
+            for folder, children, _ in os.walk(directory, onerror=interrupted):
+                children[:] = [name for name in children if name != "__pycache__"]
+                observe(Path(folder), required=True)
+    return observations
+
+
+def input_observations(root, paths):
+    return file_observations(root, paths), directory_observations(root)
 
 
 @contextmanager
@@ -132,14 +173,14 @@ def snapshot(root, includes):
     selected_paths(root, includes)
     initial_head = git(root, "rev-parse", "HEAD").strip()
     paths = tracked_files(root) | set(includes)
-    observations = file_observations(root, paths)
+    observations = input_observations(root, paths)
     with isolated_index(root) as env:
         git(root, "add", "--update", "--", ".", extra_env=env)
         if includes:
             git(root, "add", "--", *includes, extra_env=env)
         tree = git(root, "write-tree", extra_env=env).strip()
     selected_paths(root, includes)
-    if (paths != tracked_files(root) | set(includes) or observations != file_observations(root, paths)
+    if (paths != tracked_files(root) | set(includes) or observations != input_observations(root, paths)
             or initial_head != git(root, "rev-parse", "HEAD").strip()):
         raise VerificationError("Git inputs changed while the verification tree was being recorded.")
     return initial_head, tree, observations
@@ -152,6 +193,7 @@ def runtime_env(folder):
             "SPRING_DATASOURCE_PASSWORD")
     env = {key: os.environ[key] for key in keys if key in os.environ}
     env.update(MAVEN_SKIP_RC="true", SPRING_PROFILES_ACTIVE="test", BILLING_PACK_SYNC_ENABLED="false",
+               SPRING_CONFIG_LOCATION="optional:classpath:/;optional:classpath:/config/",
                QUIZMAKER_LOCAL_ENV_FILE=str(folder / "absent-dotenv"), AWS_EC2_METADATA_DISABLED="true",
                OPENAI_API_KEY="offline-test-fixture", STRIPE_SECRET_KEY="offline-test-fixture",
                STRIPE_WEBHOOK_SECRET="offline-test-fixture",
@@ -200,11 +242,13 @@ def check_reports(root, selectors, started_ns):
             for key, count in counts.items():
                 totals[key] += count
             if counts["tests"] > counts["skipped"]:
-                executed.add(suite.attrib["name"].split("$", 1)[0])
+                package, separator, class_name = suite.attrib["name"].rpartition(".")
+                while class_name:
+                    executed.update((package + separator + class_name, class_name))
+                    class_name = class_name.rpartition("$")[0]
     except (ET.ParseError, KeyError, OSError, ValueError):
         return None, False
-    classes = executed | {name.rsplit(".", 1)[-1] for name in executed}
-    complete = totals["tests"] > totals["skipped"] and set(selectors) <= classes
+    complete = totals["tests"] > totals["skipped"] and set(selectors) <= executed
     return (totals if totals["tests"] else None), complete
 
 
@@ -292,7 +336,7 @@ def verify(root, args, selectors, folder):
                "-Plocal-verification-evidence", "clean", args.action]
     if selectors:
         command.append("-Dtest=" + ",".join(selectors))
-    result = {"schema_version": 1, "repository": str(root), "status": "running", "command": command,
+    result = {"schema_version": REPORT_VERSION, "repository": str(root), "status": "running", "command": command,
               "included_paths": args.include, "selectors": list(selectors), "started_at": datetime.now(timezone.utc).isoformat(),
               "maven_exit_code": None, "test_counts": None, "tree": None, "log": None}
     started = time.monotonic()
@@ -324,7 +368,7 @@ def verify(root, args, selectors, folder):
             result["status"] = "passed"
         try:
             matches = before == snapshot(root, args.include)
-        except VerificationError:
+        except (VerificationError, OSError):
             matches = False
         if not matches:
             result.update(status="stale", diagnostic="Verification inputs changed during the run. Run the checks again.")
@@ -350,7 +394,7 @@ def verify(root, args, selectors, folder):
 
 def check(root, args):
     data = json.loads(args.report.read_text(encoding="utf-8"))
-    if (not isinstance(data, dict) or data.get("schema_version") != 1 or data.get("repository") != str(root)
+    if (not isinstance(data, dict) or data.get("schema_version") != REPORT_VERSION or data.get("repository") != str(root)
             or data.get("status") != "passed" or data.get("maven_exit_code") != 0
             or not isinstance(data.get("included_paths"), list)
             or not all(isinstance(value, str) for value in data["included_paths"])):

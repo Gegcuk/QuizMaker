@@ -35,6 +35,10 @@ Path("target/observed").write_text(json.dumps({
         and "MAVEN_ARGS" not in os.environ
         and not Path(os.environ["QUIZMAKER_LOCAL_ENV_FILE"]).exists()
     ),
+    "spring_config_location": os.environ.get("SPRING_CONFIG_LOCATION"),
+    "spring_config_overrides": sorted(name for name in os.environ if name in (
+        "SPRING_CONFIG_ADDITIONAL_LOCATION", "SPRING_APPLICATION_JSON"
+    )),
 }))
 if scenario == "compile":
     print("Compilation failure: synthetic-private-excerpt")
@@ -52,7 +56,29 @@ if scenario == "race":
     value = path.read_text()
     path.write_text("transient")
     path.write_text(value)
+transient_inputs = {
+    "new-file": Path("src/Temporary.java"),
+    "new-package": Path("src/temporary/package_/Temporary.java"),
+    "new-resource": Path("src/main/resources/empty/transient.properties"),
+}
+if scenario in transient_inputs:
+    path = transient_inputs[scenario]
+    new_parents = [parent for parent in path.parents if not parent.exists()]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("transient build input")
+    Path("target/input-used").write_text(path.read_text())
+    path.unlink()
+    for parent in new_parents:
+        parent.rmdir()
 if scenario == "no-reports":
+    sys.exit(0)
+if scenario == "nested":
+    (reports / "TEST-ExampleTest$Nested$Deeper.xml").write_text(
+        '<testsuite name="example.ExampleTest$Nested$Deeper" tests="3" failures="0" errors="0" skipped="0"/>'
+    )
+    (reports / "TEST-ExampleTest$Skipped.xml").write_text(
+        '<testsuite name="example.ExampleTest$Skipped" tests="1" failures="0" errors="0" skipped="1"/>'
+    )
     sys.exit(0)
 for name in ("ExampleTest", "AttemptStartValidationTest"):
     (reports / f"TEST-{name}.xml").write_text(
@@ -161,9 +187,14 @@ class VerificationCliTest(unittest.TestCase):
         self.assertIn("outside private paths", data["diagnostic"])
 
     def test_complete_gate_and_offline_environment(self):
+        self.env.update(SPRING_CONFIG_LOCATION="file:./config/",
+                        SPRING_CONFIG_ADDITIONAL_LOCATION="file:./external/",
+                        SPRING_APPLICATION_JSON='{"spring.config.location":"file:./config/"}')
         _, result = self.evidence(self.cli("verify"))
         observations = json.loads((self.root / "target/observed").read_text())
         self.assertTrue(observations["offline_environment"])
+        self.assertEqual("optional:classpath:/;optional:classpath:/config/", observations["spring_config_location"])
+        self.assertEqual([], observations["spring_config_overrides"])
         self.assertIn("-o", observations["args"])
         self.assertIn("-Plocal-verification-evidence", observations["args"])
         self.assertEqual(["clean", "verify"], observations["args"][-2:])
@@ -213,6 +244,39 @@ class VerificationCliTest(unittest.TestCase):
         self.assertEqual("stale", result["status"])
         self.assertEqual("original", (self.root / "src/Tracked.java").read_text())
         self.assertEqual(1, self.cli("check", str(report)).returncode)
+
+    def test_transient_file_package_and_resource_in_empty_directory_invalidate_restored_tree(self):
+        (self.root / "src/main/resources/empty").mkdir(parents=True)
+        for scenario in ("new-file", "new-package", "new-resource"):
+            with self.subTest(scenario=scenario):
+                self.write("scenario", scenario)
+                self.git("add", "scenario")
+                tree = self.git("write-tree")
+                report, result = self.evidence(self.cli("test", "ExampleTest"), 1)
+                self.assertEqual("stale", result["status"])
+                self.assertEqual(0, result["maven_exit_code"])
+                self.assertEqual("transient build input", (self.root / "target/input-used").read_text())
+                self.assertEqual(tree, result["tree"])
+                self.assertEqual("M  scenario", self.git("status", "--short", "--untracked-files=all"))
+                self.assertFalse((self.root / "src/temporary").exists())
+                self.assertEqual(1, self.cli("check", str(report)).returncode)
+
+    def test_fully_qualified_and_simple_nested_names_and_ancestors_pass(self):
+        self.write("scenario", "nested")
+        _, result = self.evidence(self.cli("test", "example.ExampleTest$Nested$Deeper", "ExampleTest$Nested",
+                                           "example.ExampleTest", "ExampleTest$Nested$Deeper"))
+        self.assertEqual("passed", result["status"])
+        self.assertEqual(4, result["test_counts"]["tests"])
+        _, result = self.evidence(self.cli("test", "ExampleTest$Skipped"), 1)
+        self.assertEqual("incomplete", result["status"])
+
+    def test_evidence_generated_before_input_isolation_changes_requires_a_recheck_run(self):
+        report, data = self.evidence(self.cli("test", "ExampleTest"))
+        data["schema_version"] = 1
+        report.write_text(json.dumps(data))
+        checked = self.cli("check", str(report), "--against", "head")
+        self.assertEqual(1, checked.returncode)
+        self.assertIn("not passing verification evidence", checked.stderr)
 
     def test_interruption_and_concurrent_build_are_visible(self):
         self.write("scenario", "wait")
