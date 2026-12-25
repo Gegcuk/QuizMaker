@@ -11180,9 +11180,9 @@ Every implementation issue must:
 - use feature-owned interfaces across package boundaries;
 - use additive Flyway migrations;
 - preserve logs and metrics free of secrets and sensitive content;
-- follow the repository's local-only delivery rule: commits require an explicit request; AI agents do not push, create/merge pull requests, publish releases, or deploy.
+- follow the [repository branch and delivery rules](../../AGENTS.md#branch-and-deliver).
 
-Prefer about 1,000 or fewer added handwritten implementation lines per issue; tests and fixtures do not count toward that recommendation. This is a reviewability preference, not a hard gate. Split only into independently useful, backward-compatible, verifiable outcomes, and retain necessary test coverage. Use the current repository guidance when estimating a new implementation issue.
+Use the [repository review-size guidance](../../AGENTS.md#agree-on-the-work) when estimating an implementation issue.
 
 Documentation-only changes validate links, Markdown, and consistency with the tracker and child issues.
 

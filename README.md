@@ -115,7 +115,8 @@ Nginx gateway; external providers remain offline.
 
 Human contributors and AI agents use the same local-first workflow:
 
-- [Contribution and local Git rules](CONTRIBUTING.md)
+- [Repository instructions and delivery rules](AGENTS.md)
+- [Contribution guide](CONTRIBUTING.md)
 - [GitHub issue format](docs/github-issue-guide.md)
 - [Architecture decisions and sources](docs/architecture/decision-register.md)
 - [Open questions and near-term dependencies](docs/architecture/open-questions.md#near-term-order)
@@ -124,8 +125,6 @@ Human contributors and AI agents use the same local-first workflow:
 - [Testing guide](docs/testing-guide.md)
 - [Annotation study guide](docs/annotations/README.md)
 - [Article authoring guide](docs/article-authoring-guide.md)
-
-Implementation agents must not push, open or merge pull requests, release, or deploy. The repository owner controls all remote actions.
 
 ## Project structure
 

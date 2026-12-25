@@ -1,136 +1,142 @@
 # QuizMaker Developer Workflow
 
-This is the practical issue-to-local-commit workflow for human contributors and AI agents.
+For a specific issue, start at [Orient and validate](#orient-and-validate).
 
-## 1. Read And Orient
+## Select the next backend issue
 
-Read these documents in order:
+### Establish the base
 
-1. [Contribution and local Git rules](../CONTRIBUTING.md)
-2. [Issue-writing guide](github-issue-guide.md)
-3. [Approved architecture decisions](architecture/decision-register.md) and [near-term dependencies/open questions](architecture/open-questions.md#near-term-order)
-4. [Detailed development rules](agents.md)
-5. [Testing guide](testing-guide.md)
-6. [Known risk register](known-risk-register.md), when touching authentication, deployment, CI, or secrets.
+- Identify the primary checkout, remote, integration branch, current branch and HEAD, worktrees, and
+  staged, unstaged, and relevant untracked changes. Fetch refs safely and record the exact integration
+  SHA. Use that explicit ref for read-only planning when the checkout differs. Preserve the index,
+  local working files, and private Postman workspace. Apply the [checkout rules](../AGENTS.md#branch-and-deliver).
+- Read applicable `AGENTS.md` files, the [issue selection references](../AGENTS.md#choose-what-to-read),
+  relevant feature architecture, and [test evidence](testing-guide.md#choose-the-smallest-correct-test).
+  Check current issue bodies, owner comments and discussions, native and written dependencies, PRs, and
+  linked implementations. Trace references to [#472](https://github.com/Gegcuk/QuizMaker/issues/472)
+  or a documentation branch to the exact reviewed revision or available snapshot.
+  Identify conflicting or unverifiable sources. Consult frontend work for a concrete backend contract,
+  compatibility, or dependency question. Keep private payloads, credentials, and production data out of evidence.
 
-Then inspect the closest implementation and tests in the relevant feature package. Follow current feature conventions unless the issue explicitly includes an architectural migration.
+Evaluate code dependencies, deployment dependencies, and local resource ownership separately.
 
-## 2. Validate The Issue
+| Prior work | How to proceed |
+| --- | --- |
+| Independent PR or CI still running | Plan against the integration ref. After approval, refresh it and start when the primary checkout is available. |
+| Merged prerequisite awaiting deployment | Proceed if the next issue is independent of an applied migration, deployed contract, rollout state, or release ordering. |
+| Verified documentation-only change | Record deployment as not applicable for that revision. Use the refreshed integration ref for independent work. |
+| Required code exists only on an unmerged branch | Prefer another ready issue and identify the missing prerequisite. Follow the [branch rules](../AGENTS.md#branch-and-deliver) if considering a stacked branch. |
+| Another task owns the checkout, index, build output, database, or Postman stack | Plan read-only against explicit refs. Coordinate use of the occupied resource before implementation or verification. |
+| Prior CI or deployment failed | Determine the impact on the base, contract, and verification. Continue independent work where safe. |
 
-Before coding:
+Check deployment when requested or when it affects readiness. Trace the merged PR and SHA through target
+ancestry, the triggering CI revision, the artifact, and the rollout evidence. For `workflow_run`, use the
+triggering run's `head_sha`. Report CI success, deployment, and feature activation as separate facts. For a
+documentation-only revision, verify the [CI classification and expected skip](testing-guide.md#documentation-only-pull-requests-and-pushes).
+For other skips, use the workflow evidence to establish the release state and any unresolved dependency.
+Pending, failed, or unknown delivery blocks only work that depends on the missing evidence.
 
-- reproduce the bug or trace the current behavior;
-- compare acceptance criteria with current code, migrations, tests, and OpenAPI;
-- identify stale work, duplicates, dependencies, and frontend counterparts;
-- define one observable outcome and explicit out-of-scope boundaries;
-- identify API, data, compatibility, security, privacy, billing, and operability risks.
+### Evaluate candidates
 
-Do not implement a stale class-by-class checklist blindly. If the outcome already exists, report evidence and recommend closing or narrowing the issue.
+- Apply the [Definition of Ready](github-issue-guide.md#definition-of-ready). Verify that each outcome has
+  testable acceptance criteria, explicit scope and exclusions, an accountable data owner, authorization and
+  privacy rules, failure and applicable offline behavior, API and data changes, compatibility, sequencing,
+  and settled decisions. Distinguish each issue's acceptance criteria from later integrations and gates.
+- Trace direct and transitive prerequisites through the actual writers, readers, and consumers for each
+  mandatory operation and supported mode on the target ref. A closed issue needs backing implementation
+  evidence. A future consumer can be a later integration when the internal outcome is independently useful
+  and testable. Identify its current consumer and whether the feature is active.
+- Exclude trackers, duplicates, delivered or deferred work, incomplete issues, and work owned by an active
+  PR, branch, or chat. Resolve material ownership uncertainty. Compare up to three serious backend candidates
+  by impact, urgency, readiness, downstream value, roadmap order, and reviewability. Recommend one and
+  explain why it is timely. If none is ready, report specific blockers and the needed refinements. Keep
+  selection read-only.
 
-## 3. Make A Proportional Plan
+### Propose the outcome
 
-For nontrivial work, record:
+Give the owner a concise proposal in Russian. Use English for repository artifacts, GitHub updates,
+commit messages, and Postman content. Preserve exact identifiers, paths, commands, and error codes.
+Keep the proposal and in-scope review corrections in the same issue conversation.
 
-- problem, users, success criteria, and unchanged behavior;
-- likely touch points, happy path, and important edge/failure paths;
-- API DTOs, status codes, RFC 7807 errors, pagination, and OpenAPI group;
-- domain invariants, transactions, migrations, indexes, compatibility, and rollout;
-- permissions, ownership, visibility, organization boundaries, privacy, abuse, and rate limits;
-- unit, MVC/contract, repository, integration, and external-fake tests;
-- observability and documentation changes.
+1. Link the issue and explain who needs the outcome. Identify a defect, a missing capability, or preventive hardening.
+2. Show what happens today through a realistic example tied to code, tests, or runtime evidence.
+3. Follow the same person through the proposed outcome and reuse that example in the handoff.
+4. Give the exact base SHA, verified prerequisites, controlling decisions, and any dependency on prior work.
+5. Give ordered pseudocode for foundation, wiring, behavior, tests, and documentation. Name likely files,
+   scope boundaries, and the closest examples to read first, with what to reuse and which failure each step prevents.
+6. Identify affected contracts, compatibility, activation limits, and owned follow-ups.
+7. Map each acceptance criterion and material risk to evidence. Name reusable tests and applicable Postman checks.
 
-A narrow bug fix needs less design than a new aggregate or public API.
+Apply the [task and policy approval rules](../AGENTS.md#agree-on-the-work). Surface public contract, data,
+dependency, security, infrastructure, and cross-feature changes that need a decision. Batch independent
+questions. After approval, refresh the base and mutable prerequisites, recheck checkout ownership, and
+continue within the approved scope. If a new decision is required, pause the work that depends on it.
 
-## 4. Implement A Vertical Slice
+### Plan evidence for material risks
 
-Use the feature-first layout:
+For each applicable risk, state the user or operator scenario, the invariant, and the assertion that would
+expose a violation. Reuse existing evidence where it covers the actual boundary. A pure calculation may
+only need golden cases and boundary cases.
 
-```text
-features/<feature>/
-  api/              controllers and API DTOs
-  application/      service/use-case interfaces
-  application/impl/ service implementations
-  domain/           entities, value objects, rules, repository contracts
-  infra/            persistence/provider adapters and mappings
-```
+| Risk | Evidence to plan |
+| --- | --- |
+| First command, replay, and conflict | Distinguish new, exact retry, and changed input under one command ID. Check identity, scope, captured version, authorization, closure and quota precedence, and durable receipts and effects. |
+| Authorization and visibility | Trace commands, reads, lists, resume, replay, and workers as applicable. Pair a denial with a successful control through the same path. Test concurrent grant or revocation when authority must hold through commit. |
+| Transactions and contention | Identify isolation, lock order, and authoritative rows. Use real MySQL connections, committed fixtures, and reached barriers to prove conflicting work serializes and independent work commits before a held transaction releases. Distinguish row waits, timeouts, and deadlocks. |
+| Rollback and uncertain commit | Inject a fault at a reached write checkpoint and check durable state from a fresh transaction. Where supported, exercise caller rollback and retries after both committed and rolled-back outcomes when acknowledgement is lost. |
+| Privacy | Check authorized responses and redaction on success, failure, and replay, including exception chains, logs, metrics, and events where applicable. Prove the relevant path was reached. |
+| Historical facts and recovery | Distinguish captured versions from current access. Check supported historical formats, drift in both directions, and which fact is authoritative. Exercise replay and serving guards against a committed pre-deletion snapshot where relevant. |
+| Time, background work, migrations, and database cost | Cover clock and precision boundaries, worker progress and restart, representative existing data, and bounded relationship loading or scale evidence on touched database paths. |
 
-Recommended order:
+Use the [testing guide](testing-guide.md) and [Postman instructions](../postman/AGENTS.md) for the checks
+owned by the approved issue.
 
-1. Additive migration and constraints, if needed.
-2. Domain model and invariants.
-3. Repository/provider interfaces and adapters.
-4. Application-service interface.
-5. Service implementation with transactions and authorization.
-6. DTOs and mappings.
-7. Thin controller/API boundary.
-8. OpenAPI grouping, typed schemas, examples, and errors.
-9. Tests at each affected layer.
-10. User/developer documentation.
+## Orient and validate
 
-Controllers and other features depend on service interfaces, never `*ServiceImpl`. External systems stay behind project-owned ports so tests can use fakes or stubs.
+1. Choose the relevant references in the [repository instructions](../AGENTS.md#choose-what-to-read).
+2. Read the current issue, its actual prerequisites, and the closest feature implementation and tests.
+   Trace the user-visible behavior or reproduce the reported defect. Check for delivery elsewhere,
+   open decisions, concurrent work, and client or rollout dependencies.
+3. Use the [definition of ready](github-issue-guide.md#definition-of-ready) to identify one testable
+   outcome, its scope, authority, failure behavior, compatibility, and activation prerequisites. If the
+   outcome already exists, report the supporting code or tests and identify any remaining work.
+4. Apply the [task approval rules](../AGENTS.md#agree-on-the-work) before changing the implementation.
 
-## 5. Apply SOLID And KISS Together
+## Plan and implement the outcome
 
-- Keep responsibilities cohesive and dependency direction clear.
-- Prefer the smallest explicit implementation that satisfies current requirements.
-- Use Strategy for real interchangeable behavior, Factory for selection, Adapter for external providers, and events for decoupled reactions.
-- Do not add patterns, generic base services, or layers for hypothetical future needs.
-- Use constructor injection; keep business logic out of controllers and repositories.
-- Return DTOs, never JPA entities, from public APIs.
+Describe the happy path, important failures, and which paths or contracts the change touches.
+Identify current data ownership and authorize access through the appropriate resource boundary.
+For a public change, plan the request, response, status/error shape, exact OpenAPI group, compatibility
+fixtures, and applicable Postman coverage. For persistence, plan request validation, constraints, transaction
+participation, concurrency, migration and recovery evidence. Include billing, privacy, and visibility
+when affected.
 
-## 6. Review Security Explicitly
+Implement in dependency order. Start with any required additive constraints, then model the invariants,
+wire persistence or external ports, implement the application service, and expose the DTOs and HTTP
+boundary. Verify that the feature's normal entry point reaches the implementation. Keep the change focused
+and use the [backend development guide](agents.md) for area-specific conventions and maintained examples.
 
-For each use case, answer:
+## Verify the candidate
 
-- Must the caller be authenticated?
-- Which permission authorizes the action?
-- Must the caller own the resource?
-- Does visibility permit access?
-- Is organization membership or a role required?
-- Is rate limiting, quota, audit, PII masking, upload validation, SSRF protection, idempotency, or replay protection needed?
+Run the smallest tests that prove the changed behavior. Pick the layer from the
+[testing guide](testing-guide.md#choose-the-smallest-correct-test), then apply the
+[verification gate](testing-guide.md#canonical-verification-gate) for the affected behavior.
+Reproduce the original failure where practical and check the corresponding successful control.
+Review the complete candidate diff and verify authorization denials, compatibility, and failure effects
+where relevant. Use the [documentation-only checks](testing-guide.md#documentation-only-pull-requests-and-pushes)
+for prose-only work.
 
-Roles group permissions; they do not replace permission checks. Permissions do not replace ownership, visibility, or tenant checks. Resolve identity and organization context server-side and default to deny when context is missing.
+For changed HTTP behavior, compare the real response with the grouped OpenAPI and check discovery.
+Use the [Postman instructions](../postman/AGENTS.md) and [local runner guide](../postman/README.md) where
+applicable. Confirm the local serving build and run the affected scenarios against that build.
 
-Test relevant negative cases: unauthenticated, insufficient permission, wrong owner, wrong organization, private resource, invalid input, and exceeded limit.
+## Deliver and hand off
 
-## 7. Test At The Correct Layer
+Follow the [branch and delivery rules](../AGENTS.md#branch-and-deliver).
+Before publishing, check the candidate diff and verification inputs for secrets, personally identifiable
+information (PII), and sensitive payloads. Keep private run artifacts out of the diff and the handoff.
 
-- Pure rules/services: JUnit 5 with real values and narrow Mockito collaborators.
-- Controllers: `@WebMvcTest` or standalone MockMvc for validation, HTTP, serialization, security, and ProblemDetail.
-- Repositories: `@DataJpaTest`/integration tests for queries, constraints, locking, and fetch behavior.
-- Cross-layer behavior: integration tests for security, transactions, migrations, serialization, and jobs.
-- OpenAPI: contract tests for groups, schemas, examples, enums, and errors.
-
-Tests must assert meaningful behavior. Do not mock impossible collaborator output, load Spring/MySQL for pure parsing, use sleeps for time, or call real external providers.
-
-Run scoped checks first, then broader verification:
-
-```bash
-./mvnw test -Dtest=RelevantTest,RelevantContractTest
-./mvnw verify
-git diff --check
-```
-
-## 8. Treat OpenAPI As Product Code
-
-- Discover existing contracts from `/api/v1/api-summary`, then inspect only the relevant `/v3/api-docs/<group>` document. For question creation or generation, inspect `/api/v1/questions/schemas` and the specific question-type schema before deciding a payload shape.
-- Assign each endpoint to exactly one logical group in `OpenApiGroupConfig`.
-- Keep the group discoverable through `/api/v1/api-summary`.
-- Use named DTOs and typed page/list envelopes, not generic `object`, raw `Page`, or ambiguous collection shapes.
-- Document authentication, permissions, ownership/visibility, filters, sorting, pagination, units, nullability, enums, idempotency, and partial failures.
-- Document expected RFC 7807 errors and valid representative examples.
-- Preserve existing clients unless a breaking change is explicitly approved.
-
-## 9. Self-Review And Handoff
-
-- Inspect the diff and remove unrelated churn.
-- Verify acceptance criteria, negative paths, security, and compatibility.
-- Confirm no secrets, tokens, PII, or production data were added.
-- Report tests run, tests not run, remaining risks, and follow-ups.
-
-## 10. Keep Git Local
-
-- Never run `git push` or create/merge a PR, release, or deployment from an agent session.
-- Create a local commit only when the repository owner explicitly requests it.
-- Stage only issue-related files and preserve unrelated user changes.
-- The human repository owner controls every remote action.
+Explain what the user or operator experiences after the change, using the same example as the proposal
+where possible. Record actual evidence, including applicable failures, skips, and pending activation
+conditions. Put indispensable manual checks in the handoff and follow the
+[repository rule for standalone manual testing documents](../AGENTS.md#preserve-the-engineering-and-verification-gates).
