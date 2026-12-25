@@ -53,16 +53,27 @@ class ProductionFlywayConfigurationTest {
     }
 
     @Test
-    @DisplayName("checks a candidate before handing off from the healthy backend")
-    void deploymentChecksCandidateHealthBeforeStoppingHealthyBackend() throws IOException {
+    @DisplayName("checks a candidate before switching traffic and drains before retirement")
+    void deploymentChecksCandidateHealthBeforeHandoffAndRetirement() throws IOException {
         String workflow = Files.readString(Path.of(".github/workflows/deploy-backend.yml"));
-        int candidateStart = workflow.indexOf("docker compose --env-file .env run -d --name \"$candidate\"");
-        int candidateHealth = workflow.indexOf("if ! wait_for_health \"$candidate\" \"Candidate backend\"");
-        int healthyBackendStop = workflow.lastIndexOf("docker compose --env-file .env stop quizmaker-backend");
+        String rollout = Files.readString(Path.of("server/backend/rollout_backend.py"));
+        int candidateStart = rollout.indexOf("candidate = run([*compose");
+        int candidateHealth = rollout.indexOf("wait_for_ready(candidate)");
+        int routeSwitch = rollout.indexOf("switch(next_port, old_workers)");
+        int routeVerification = rollout.indexOf("verify_route(next_port, candidate)");
+        int drain = rollout.indexOf("drained_workers = wait_for_drain(old_workers, next_port, candidate)");
+        int finalRouteVerification = rollout.indexOf("verify_route(next_port, candidate)", drain);
+        int healthyBackendRetirement = rollout.indexOf("remove_if_drained(previous, drained_workers)");
 
         assertThat(candidateStart).isNotNegative().isLessThan(candidateHealth);
-        assertThat(candidateHealth).isNotNegative().isLessThan(healthyBackendStop);
-        assertThat(workflow).doesNotContain("flyway:repair", "flyway.repair");
+        assertThat(candidateHealth).isLessThan(routeSwitch);
+        assertThat(routeSwitch).isLessThan(routeVerification);
+        assertThat(routeVerification).isLessThan(drain);
+        assertThat(drain).isLessThan(finalRouteVerification);
+        assertThat(finalRouteVerification).isLessThan(healthyBackendRetirement);
+        for (String deploymentSource : new String[]{workflow, rollout}) {
+            assertThat(deploymentSource).doesNotContain("flyway:repair", "flyway.repair");
+        }
     }
 
     private static Stream<Arguments> runtimePropertyFiles() {

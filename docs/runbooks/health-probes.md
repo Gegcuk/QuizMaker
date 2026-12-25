@@ -57,10 +57,9 @@ The workflow stages the release bundle separately and checks the candidate
 Compose file with the active `COMPOSE_FILE` selection before installing the
 new Compose file and `.env`. The existing container must use the pinned amd64
 MySQL 8.4.13 image, and its writable data mount must match the configured
-external volume. A running container must report `healthy`. The workflow can
-start a stopped container only after a zero exit code with no OOM kill or
-Docker error. If the check fails, the installed Compose file and `.env` remain
-in place. Recover the database separately before retrying the backend rollout.
+external volume. The container must already be running and report `healthy`.
+If the check fails, the installed Compose file and `.env` remain in place.
+Recover the database separately before retrying the backend rollout.
 
 The image and Compose health checks run inside each container and call:
 
@@ -68,17 +67,18 @@ The image and Compose health checks run inside each container and call:
 http://127.0.0.1:8081/actuator/health/readiness
 ```
 
-Candidate and replacement containers must reach Docker `healthy` before the
-handoff succeeds. Each curl attempt has a 10-second timeout; four failed checks
-after the start period make the container unhealthy. The CD smoke check then
-verifies that Nginx can route to the public application listener at:
+The verified candidate reaches Docker `healthy` and responds through loopback
+HTTPS before it receives ordinary traffic. The CD smoke check then verifies
+that Nginx routes the canonical public application listener to that same
+running instance:
 
 ```text
 https://www.quizzence.com/actuator/health/liveness
 ```
 
-The external liveness check is not a substitute for readiness. It runs only
-after the workflow has accepted Docker's private readiness result.
+The external liveness check follows Docker's private readiness result. See
+[backend rollout and rollback](backend-rollout.md) for host preparation,
+the managed Nginx route, drain behavior and operator recovery.
 
 ## Incident triage
 

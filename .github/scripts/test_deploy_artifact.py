@@ -293,8 +293,12 @@ sys.exit(response.get('status', 0))
             root = Path(directory)
             backend = root / "server" / "backend"
             (backend / "mysql-init").mkdir(parents=True)
-            for name in ("docker-compose.yml", "Dockerfile", "application-prod.properties"):
+            for name in ("docker-compose.yml", "Dockerfile", "application-prod.properties", "rollout_backend.py"):
                 (backend / name).touch()
+            scripts = root / ".github" / "scripts"
+            scripts.mkdir(parents=True)
+            (scripts / "read_active_backend_release.sh").touch()
+            (scripts / "write_backend_environment.py").touch()
             artifacts = root / "deployment-artifact"
             artifacts.mkdir()
             jar = artifacts / "QuizMaker-fixture.jar"
@@ -312,12 +316,15 @@ sys.exit(response.get('status', 0))
                         self.assertEqual(0, result.returncode, result.stderr)
                         self.assertEqual(jar.read_bytes(), image_jar.read_bytes())
                         self.assertEqual(guard_script.read_bytes(), bundled_guard.read_bytes())
+                        self.assertTrue((root / "deployment" / "rollout_backend.py").is_file())
+                        self.assertTrue((root / "deployment" / "read_active_backend_release.sh").is_file())
+                        self.assertTrue((root / "deployment" / "write_backend_environment.py").is_file())
                     else:
                         self.assertEqual(1, result.returncode, result.stderr)
                         self.assertFalse(image_jar.exists())
                         self.assertFalse(bundled_guard.exists())
 
-    def test_installs_compose_and_environment_only_after_mysql_preflight_accepts_the_staged_files(self):
+    def test_mysql_preflight_leaves_active_configuration_untouched(self):
         server_root = "/var/www/quizmaker-backend"
         deployment_id = "123-2"
         copy_step = deployment_step("Copy deployment bundle")
@@ -353,18 +360,22 @@ assert current_env.read_bytes() == b'COMPOSE_FILE=docker-compose.yml:cutover.yml
 assert Path('docker-compose.yml').read_bytes() == b'original production Compose\\n'
 assert candidate_compose.read_bytes() == b'new Compose\\n'
 assert candidate_env.read_text().startswith('BACKEND_IMAGE="quizmaker-backend:')
+assert 'DB_USERNAME="isolated-fixture"' in candidate_env.read_text()
+assert not any(name.startswith('QM_DEPLOY_') for name in os.environ)
 if os.environ['GUARD_DECISION'] == 'reject':
     sys.exit('fixture MySQL preflight rejected the candidate')
 with candidate_env.open('a') as stream:
     stream.write(current_env.read_text())
 print('1' * 64, 'running')
 """, encoding="utf-8")
+                shutil.copy(HELPER.with_name("write_backend_environment.py"), bundle)
                 shutil.copytree(bundle, root / subdirectory)
 
                 result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10,
                                         env={"PATH": os.pathsep.join((str(Path(sys.executable).parent), os.defpath)),
                                              "TEST_ROOT": str(root), "DEPLOYMENT_ID": deployment_id,
-                                             "RELEASE_SHA": SHA, "GUARD_DECISION": decision})
+                                             "RELEASE_SHA": SHA, "GUARD_DECISION": decision,
+                                             "QM_DEPLOY_DB_USERNAME": "isolated-fixture"})
                 if decision == "reject":
                     self.assertEqual(1, result.returncode, result.stderr)
                     self.assertIn("fixture MySQL preflight rejected the candidate", result.stderr)
@@ -372,11 +383,27 @@ print('1' * 64, 'running')
                     self.assertEqual(b"COMPOSE_FILE=docker-compose.yml:cutover.yml\n", live_env.read_bytes())
                 else:
                     self.assertEqual(0, result.returncode, result.stderr)
-                    self.assertEqual(b"new Compose\n", live_compose.read_bytes())
-                    self.assertIn(f'BACKEND_IMAGE="quizmaker-backend:{SHA}"\n', live_env.read_text())
+                    self.assertEqual(b"original production Compose\n", live_compose.read_bytes())
+                    self.assertEqual(b"COMPOSE_FILE=docker-compose.yml:cutover.yml\n", live_env.read_bytes())
                     self.assertIn("COMPOSE_FILE=docker-compose.yml:cutover.yml\n", live_env.read_text())
+                self.assertNotIn("isolated-fixture", result.stdout + result.stderr)
                 self.assertFalse(list(root.glob(".env.deploy.*")))
                 self.assertFalse((root / subdirectory).exists())
+
+    def test_private_values_use_only_the_non_debug_ssh_environment(self):
+        step = deployment_step("Roll out CI-verified backend")
+        environment, _ = step.split("\n        with:", 1)
+        expected = set(re.findall(r"^          (?:([A-Z_0-9]+)): ", environment, re.MULTILINE))
+        transported = step.split("          envs: >-\n", 1)[1].split("          debug: false", 1)[0]
+        names = [name.strip() for name in transported.split(",")]
+        self.assertEqual(len(set(names)), len(names))
+        self.assertEqual(expected, set(names))
+        self.assertIn("QM_DEPLOY_DB_PASSWORD", names)
+        self.assertIn("          envs_format: 'set +x; export {NAME}={VALUE}'", step)
+        script = step.split("          script: |\n", 1)[1]
+        self.assertNotIn("${{", script)
+        self.assertIn('write_backend_environment.py" "$candidate_env"', script)
+        self.assertIn('for deployment_key in "${!QM_DEPLOY_@}"; do unset "$deployment_key"; done', script)
 
     def test_workflows_wire_the_verified_id_and_gate_cleanup_on_a_healthy_rollout(self):
         ci = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")

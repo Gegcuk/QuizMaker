@@ -19,7 +19,7 @@ CANONICAL = f"quizmaker-backend:{REVISION}"
 
 
 class ActiveBackendReleaseTest(unittest.TestCase):
-    def probe(self, **overrides):
+    def probe(self, active_route=None, **overrides):
         with tempfile.TemporaryDirectory(prefix="quizmaker-running-release-") as directory:
             root = Path(directory)
             responses = {"service": CONTAINER, "port": f"{CONTAINER} 127.0.0.1:8080->8080/tcp",
@@ -56,7 +56,12 @@ if value:
     print(value)
 ''', encoding="utf-8")
             docker.chmod(0o700)
-            result = subprocess.run(["bash", str(SCRIPTS / "read_active_backend_release.sh")], cwd=root,
+            probe = root / "read_active_backend_release.sh"
+            probe.write_text((SCRIPTS / probe.name).read_text().replace(
+                "/etc/nginx/quizmaker/backend-active.conf", str(root / "route.conf")))
+            if active_route is not None:
+                (root / "route.conf").write_text(active_route)
+            result = subprocess.run(["bash", str(probe)], cwd=root,
                                     env={"PATH": str(root) + os.pathsep + os.defpath},
                                     capture_output=True, text=True, timeout=10)
             calls = [json.loads(call) for call in (root / "calls").read_text().splitlines()]
@@ -77,6 +82,15 @@ if value:
         calls = self.assert_revision(REVISION, container=f"true {IMAGE} {ROLLBACK}", tags=None)
         self.assertEqual(1, sum(call[:2] == ["container", "inspect"] for call in calls))
         self.assertEqual(1, sum(call[:2] == ["image", "inspect"] for call in calls))
+
+    def test_managed_route_selects_the_serving_slot_while_both_backends_are_running(self):
+        ports = f"{'e' * 64} 127.0.0.1:8080->8080/tcp\n{CONTAINER} 127.0.0.1:18080->8080/tcp"
+        calls = self.assert_revision(REVISION, active_route="server 127.0.0.1:18080;\n", port=ports)
+        self.assertEqual(["ps", "container", "image"], [call[0] for call in calls])
+        result, calls = self.probe(active_route="server 127.0.0.1:18080;\n", port=ports.splitlines()[0])
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual("", result.stdout)
+        self.assertEqual(["ps"], [call[0] for call in calls])
 
     def test_legacy_current_and_rollback_tags_are_resolved_on_the_running_image(self):
         self.assert_revision(REVISION, revision="", tags=f"{CANONICAL}\n{ROLLBACK}")
@@ -138,7 +152,10 @@ class ReleaseOrderTest(unittest.TestCase):
                                 cwd=self.root, env=env, text=True, capture_output=True, timeout=10)
         if decision:
             self.assertEqual(0, result.returncode, result.stdout + result.stderr)
-            self.assertEqual(f"decision={decision}\n", output.read_text())
+            expected = f"decision={decision}\n"
+            if decision == "deploy":
+                expected += f"active_sha={observation.splitlines()[0].split('=', 1)[1]}\n"
+            self.assertEqual(expected, output.read_text())
         else:
             self.assertEqual(1, result.returncode)
             self.assertIn("::error::", result.stdout)

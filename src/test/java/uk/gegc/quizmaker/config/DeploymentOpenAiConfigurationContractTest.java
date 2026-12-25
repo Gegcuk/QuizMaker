@@ -71,8 +71,8 @@ class DeploymentOpenAiConfigurationContractTest {
         String workflow = Files.readString(DEPLOYMENT_WORKFLOW);
 
         SETTINGS.forEach(setting -> assertThat(workflow).contains(
-                setting.environmentVariable() + "=\"${{ secrets." + setting.environmentVariable()
-                        + " || '" + setting.defaultValue() + "' }}\""
+                "QM_DEPLOY_" + setting.environmentVariable() + ": ${{ secrets." + setting.environmentVariable()
+                        + " || '" + setting.defaultValue() + "' }}"
         ));
     }
 
