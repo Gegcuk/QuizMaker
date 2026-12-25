@@ -7,17 +7,28 @@ fail() {
   exit 1
 }
 
-# Include the serving port even if a manually restored container has no Compose labels.
-# Compose one-off candidates do not publish the service port.
-service_ids=$(docker ps --quiet --no-trunc \
-  --filter label=com.docker.compose.service=quizmaker-backend \
-  --filter label=com.docker.compose.oneoff=False 2>/dev/null) || fail 'Docker service inventory failed.'
-published_ids=$(docker ps --no-trunc --format '{{.ID}} {{.Ports}}' 2>/dev/null \
-  | awk '/:8080->[0-9]+\/tcp([, ]|$)/ {print $1}') || fail 'Docker port inventory failed.'
-container=$(printf '%s\n' "$service_ids" "$published_ids" | sed '/^$/d' | sort -u)
-if [[ -z "$container" ]]; then
-  printf 'QUIZMAKER_ACTIVE_RELEASE=none\n'
-  exit 0
+route=/etc/nginx/quizmaker/backend-active.conf
+if [[ -e "$route" || -L "$route" ]]; then
+  contents=$(cat -- "$route" 2>/dev/null) || fail 'Managed upstream is unavailable.'
+  case "$contents" in
+    'server 127.0.0.1:8080;') port=8080 ;;
+    'server 127.0.0.1:18080;') port=18080 ;;
+    *) fail 'Managed upstream is invalid.' ;;
+  esac
+  inventory=$(docker ps --no-trunc --format '{{.ID}} {{.Ports}}' 2>/dev/null) || fail 'Docker port inventory failed.'
+  container=$(awk -v port="$port" '$0 ~ "[ ,]127\\.0\\.0\\.1:" port "->8080/tcp([, ]|$)" {print $1}' <<< "$inventory")
+else
+  # Preserve read-only discovery of the original single-container installation.
+  service_ids=$(docker ps --quiet --no-trunc \
+    --filter label=com.docker.compose.service=quizmaker-backend \
+    --filter label=com.docker.compose.oneoff=False 2>/dev/null) || fail 'Docker service inventory failed.'
+  published_ids=$(docker ps --no-trunc --format '{{.ID}} {{.Ports}}' 2>/dev/null \
+    | awk '/:8080->[0-9]+\/tcp([, ]|$)/ {print $1}') || fail 'Docker port inventory failed.'
+  container=$(printf '%s\n' "$service_ids" "$published_ids" | sed '/^$/d' | sort -u)
+  if [[ -z "$container" ]]; then
+    printf 'QUIZMAKER_ACTIVE_RELEASE=none\n'
+    exit 0
+  fi
 fi
 [[ "$container" =~ ^[a-f0-9]{64}$ ]] || fail 'Expected one running backend container.'
 

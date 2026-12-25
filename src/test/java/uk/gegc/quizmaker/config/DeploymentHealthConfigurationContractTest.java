@@ -14,7 +14,6 @@ class DeploymentHealthConfigurationContractTest {
 
     private static final String PRIVATE_READINESS = "http://127.0.0.1:8081/actuator/health/readiness";
     private static final String LOCAL_LIVENESS = "http://localhost:8080/actuator/health/liveness";
-    private static final String PUBLIC_LIVENESS = "https://www.quizzence.com/actuator/health/liveness";
 
     @Test
     @DisplayName("Docker image and Compose use readiness for ongoing container health")
@@ -42,11 +41,13 @@ class DeploymentHealthConfigurationContractTest {
     @DisplayName("CD verifies canonical public liveness without exposing readiness")
     void productionDeploymentSmokeCheck_usesCanonicalLivenessUrl() throws IOException {
         String workflow = Files.readString(Path.of(".github/workflows/deploy-backend.yml"));
+        String rollout = Files.readString(Path.of("server/backend/rollout_backend.py"));
 
-        assertThat(workflow).contains("curl --fail --silent --show-error --max-time 15 " + PUBLIC_LIVENESS);
-        assertThat(workflow).doesNotContain("https://www.quizzence.com/actuator/health/readiness");
-        assertThat(workflow).doesNotContain("https://quizzence.com/actuator/health");
-        assertThat(workflow).doesNotContain("https://www.quizzence.com/actuator/health >/dev/null");
+        assertThat(workflow).contains("python3 -B \"$deployment_bundle/rollout_backend.py\" \"$candidate_env\" \"$mysql_container\"");
+        assertThat(rollout).contains("PUBLIC_HOST = \"www.quizzence.com\"",
+                "PUBLIC_URL = f\"https://{PUBLIC_HOST}/actuator/health/liveness\"",
+                "probe(next_port, private=True)", "verify_route(next_port, candidate)");
+        assertThat(rollout).doesNotContain("/actuator/health/readiness", "--insecure");
     }
 
     @Test

@@ -116,14 +116,12 @@ class CiWorkflowContractTest(unittest.TestCase):
         rollout = block(self.deploy, "      - name: Roll out CI-verified backend")
         script = block(rollout, "          script: |")
         guard = 'mysql_target=$(python3 -B "$deployment_bundle/verify_production_mysql.py"'
-        replace_compose = 'mv -- "$deployment_bundle/docker-compose.yml" docker-compose.yml'
-        replace_env = 'mv -- "$candidate_env" .env'
-        candidate = 'docker compose --env-file .env run --rm --no-deps quizmaker-backend --config-preflight'
+        candidate = 'python3 -B "$deployment_bundle/rollout_backend.py" "$candidate_env" "$mysql_container"'
         self.assertIn('.env "$candidate_env" "$deployment_bundle/docker-compose.yml")', script)
-        for replace in (replace_compose, replace_env):
-            self.assertLess(script.index(guard), script.index(replace))
-            self.assertLess(script.index(replace), script.index(candidate))
-        self.assertIn('docker start "$mysql_container"', script)
+        self.assertLess(script.index(guard), script.index(candidate))
+        self.assertLess(script.index('if [ "$mysql_status" != running ]'), script.index(candidate))
+        self.assertNotIn('mv -- "$candidate_env" .env', script)
+        self.assertNotIn('docker start "$mysql_container"', script)
         self.assertNotIn("up -d mysql", script)
         self.assertLess(self.deploy.index("      - name: Stage production MySQL preflight"),
                         self.deploy.index("      - name: Checkout the CI-verified commit"))

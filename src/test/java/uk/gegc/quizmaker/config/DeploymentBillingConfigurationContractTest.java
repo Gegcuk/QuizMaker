@@ -33,20 +33,19 @@ class DeploymentBillingConfigurationContractTest {
     }
 
     @Test
-    @DisplayName("uses the canonical ratio for preflight and backend startup before services start")
-    void deploymentWorkflow_usesTypedBillingPreflightBeforeStartingServices() throws IOException {
+    @DisplayName("preflights the candidate with the same Compose settings used to start it")
+    void deploymentWorkflow_usesTypedBillingPreflightBeforeCandidateStartup() throws IOException {
         String workflow = Files.readString(DEPLOYMENT_WORKFLOW);
         String compose = Files.readString(DEPLOYMENT_COMPOSE_FILE);
+        String rollout = Files.readString(Path.of("server/backend/rollout_backend.py"));
 
         String canonicalFallback = "BILLING_TOKEN_TO_LLM_RATIO=\"${{ secrets.BILLING_TOKEN_TO_LLM_RATIO || '1000' }}\"";
-        String preflightCommand = "docker compose --env-file .env run --rm --no-deps quizmaker-backend --config-preflight";
-        String mysqlStartup = "docker start \"$mysql_container\"";
-        String candidateStartup = "docker compose --env-file .env run -d --name \"$candidate\" --no-deps quizmaker-backend";
+        String preflight = "run([*compose, \"run\", \"--rm\", \"--no-deps\", \"quizmaker-backend\", \"--config-preflight\"]";
+        String startup = "candidate = run([*compose, \"run\", \"-d\", \"--no-deps\"";
 
-        assertThat(workflow).contains(canonicalFallback, preflightCommand, mysqlStartup, candidateStartup);
-        assertThat(workflow).doesNotContain("docker run --rm --env-file .env");
+        assertThat(workflow).contains(canonicalFallback, "rollout_backend.py\" \"$candidate_env\" \"$mysql_container\"");
+        assertThat(workflow).doesNotContain("docker run --rm --env-file .env", "docker start \"$mysql_container\"");
         assertThat(compose).contains("- BILLING_TOKEN_TO_LLM_RATIO=${BILLING_TOKEN_TO_LLM_RATIO}");
-        assertThat(workflow.indexOf(preflightCommand)).isLessThan(workflow.indexOf(mysqlStartup));
-        assertThat(workflow.indexOf(preflightCommand)).isLessThan(workflow.indexOf(candidateStartup));
+        assertThat(rollout.indexOf(preflight)).isNotNegative().isLessThan(rollout.indexOf(startup));
     }
 }

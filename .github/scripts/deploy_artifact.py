@@ -137,17 +137,21 @@ def deployment_decision(source):
     raise ArtifactError("The triggering CI attempt skipped build-and-test without a confirmed documentation-only diff.")
 
 
-def release_order(source, ssh_output):
+def parse_active_release(ssh_output):
     prefix = "QUIZMAKER_ACTIVE_RELEASE="
     observations = [line.removeprefix(prefix) for line in ssh_output.splitlines() if line.startswith(prefix)]
     if len(observations) != 1:
         raise ArtifactError("Expected one active backend observation from the deployment host.")
     active, = observations
+    if active != "none" and not re.fullmatch(r"[0-9a-f]{40}", active):
+        raise ArtifactError("The deployment host did not report a valid active backend SHA.")
+    return active
+
+
+def release_order(source, active):
     if active == "none":
         print("No running backend was found on the deployment host.")
         return "deploy"
-    if not re.fullmatch(r"[0-9a-f]{40}", active):
-        raise ArtifactError("The deployment host did not report a valid active backend SHA.")
 
     try:
         bases = subprocess.run(["git", "merge-base", "--all", source.sha, active],
@@ -207,7 +211,11 @@ def main(argv=None):
             print(f"Source CI run {source.run_id}, attempt {source.attempt}, SHA {source.sha}: {decision}")
             write_output("decision", decision)
         elif operation == "order":
-            write_output("decision", release_order(source, os.environ.get("ACTIVE_RELEASE_OBSERVATION", "")))
+            active = parse_active_release(os.environ.get("ACTIVE_RELEASE_OBSERVATION", ""))
+            decision = release_order(source, active)
+            write_output("decision", decision)
+            if decision == "deploy":
+                write_output("active_sha", active)
         elif operation == "select":
             write_output("artifact_id", select_artifact(source))
         else:

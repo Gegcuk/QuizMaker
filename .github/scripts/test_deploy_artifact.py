@@ -293,8 +293,11 @@ sys.exit(response.get('status', 0))
             root = Path(directory)
             backend = root / "server" / "backend"
             (backend / "mysql-init").mkdir(parents=True)
-            for name in ("docker-compose.yml", "Dockerfile", "application-prod.properties"):
+            for name in ("docker-compose.yml", "Dockerfile", "application-prod.properties", "rollout_backend.py"):
                 (backend / name).touch()
+            scripts = root / ".github" / "scripts"
+            scripts.mkdir(parents=True)
+            (scripts / "read_active_backend_release.sh").touch()
             artifacts = root / "deployment-artifact"
             artifacts.mkdir()
             jar = artifacts / "QuizMaker-fixture.jar"
@@ -312,12 +315,14 @@ sys.exit(response.get('status', 0))
                         self.assertEqual(0, result.returncode, result.stderr)
                         self.assertEqual(jar.read_bytes(), image_jar.read_bytes())
                         self.assertEqual(guard_script.read_bytes(), bundled_guard.read_bytes())
+                        self.assertTrue((root / "deployment" / "rollout_backend.py").is_file())
+                        self.assertTrue((root / "deployment" / "read_active_backend_release.sh").is_file())
                     else:
                         self.assertEqual(1, result.returncode, result.stderr)
                         self.assertFalse(image_jar.exists())
                         self.assertFalse(bundled_guard.exists())
 
-    def test_installs_compose_and_environment_only_after_mysql_preflight_accepts_the_staged_files(self):
+    def test_mysql_preflight_leaves_active_configuration_untouched(self):
         server_root = "/var/www/quizmaker-backend"
         deployment_id = "123-2"
         copy_step = deployment_step("Copy deployment bundle")
@@ -372,8 +377,8 @@ print('1' * 64, 'running')
                     self.assertEqual(b"COMPOSE_FILE=docker-compose.yml:cutover.yml\n", live_env.read_bytes())
                 else:
                     self.assertEqual(0, result.returncode, result.stderr)
-                    self.assertEqual(b"new Compose\n", live_compose.read_bytes())
-                    self.assertIn(f'BACKEND_IMAGE="quizmaker-backend:{SHA}"\n', live_env.read_text())
+                    self.assertEqual(b"original production Compose\n", live_compose.read_bytes())
+                    self.assertEqual(b"COMPOSE_FILE=docker-compose.yml:cutover.yml\n", live_env.read_bytes())
                     self.assertIn("COMPOSE_FILE=docker-compose.yml:cutover.yml\n", live_env.read_text())
                 self.assertFalse(list(root.glob(".env.deploy.*")))
                 self.assertFalse((root / subdirectory).exists())

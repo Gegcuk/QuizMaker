@@ -111,7 +111,8 @@ jobs:
           fi
           rm -rf deployment
           mkdir -p deployment/mysql-init image-build
-          cp server/backend/docker-compose.yml deployment/
+          cp server/backend/docker-compose.yml server/backend/rollout_backend.py deployment/
+          cp .github/scripts/read_active_backend_release.sh deployment/
           cp "$RUNNER_TEMP/verify_production_mysql.py" deployment/
           cp -r server/backend/mysql-init/. deployment/mysql-init/
           cp server/backend/Dockerfile image-build/
@@ -148,11 +149,13 @@ jobs:
         env:
           RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
           DEPLOYMENT_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+          EXPECTED_ACTIVE_SHA: ${{ steps.release-order.outputs.active_sha }}
+          CANDIDATE_MIN_AVAILABLE_MEMORY_MB: ${{ vars.CANDIDATE_MIN_AVAILABLE_MEMORY_MB || '768' }}
         with:
           host: ${{ secrets.SERVER_HOST }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SERVER_SSH_KEY }}
-          envs: RELEASE_SHA,DEPLOYMENT_ID
+          envs: RELEASE_SHA,DEPLOYMENT_ID,EXPECTED_ACTIVE_SHA,CANDIDATE_MIN_AVAILABLE_MEMORY_MB
           command_timeout: 25m
           script: |
             set -Eeuo pipefail
@@ -161,7 +164,16 @@ jobs:
             umask 077
             deployment_bundle=".deployments/$DEPLOYMENT_ID"
             candidate_env=$(mktemp .env.deploy.XXXXXXXX)
-            trap 'rm -f -- "$candidate_env"; rm -rf -- "$deployment_bundle"' EXIT
+            cleanup() {
+              status=$?
+              rm -f -- "$candidate_env" "$deployment_bundle/quizmaker-backend.tar"
+              if [ "$status" -eq 0 ] || [ ! -f "$deployment_bundle/previous-env" ]; then
+                rm -rf -- "$deployment_bundle"
+              else
+                echo 'Private restart configuration evidence retained in the deployment directory.' >&2
+              fi
+            }
+            trap cleanup EXIT
             printf 'BACKEND_IMAGE="quizmaker-backend:%s"\n' "$RELEASE_SHA" > "$candidate_env"
             cat >> "$candidate_env" <<'EOF'
             DB_USERNAME="${{ secrets.DB_PROD_USERNAME || 'quizmaker_user' }}"
@@ -169,7 +181,6 @@ jobs:
             DB_ROOT_PASSWORD="${{ secrets.DB_ROOT_PASSWORD }}"
             MYSQL_ROOT_PASSWORD="${{ secrets.DB_ROOT_PASSWORD }}"
             MYSQL_INIT_SHOW_SECRETS="0"
-            CANDIDATE_MIN_AVAILABLE_MEMORY_MB="${{ vars.CANDIDATE_MIN_AVAILABLE_MEMORY_MB || '768' }}"
             JWT_SECRET="${{ secrets.JWT_SECRET }}"
             TOKEN_PEPPER_SECRET="${{ secrets.TOKEN_PEPPER_SECRET }}"
             RESET_TOKEN_PEPPER="${{ secrets.RESET_TOKEN_PEPPER }}"
@@ -257,169 +268,20 @@ jobs:
             # Reservation TTL, estimate safety factor, and currency retain application defaults.
             BILLING_TOKEN_TO_LLM_RATIO="${{ secrets.BILLING_TOKEN_TO_LLM_RATIO || '1000' }}"
             EOF
-            # Validate the staged Compose base with the active overrides before installing either file.
+            # Keep the active Compose files intact until the external switch has been verified.
             mysql_target=$(python3 -B "$deployment_bundle/verify_production_mysql.py" \
               .env "$candidate_env" "$deployment_bundle/docker-compose.yml")
             read -r mysql_container mysql_status <<< "$mysql_target"
-            mv -- "$deployment_bundle/docker-compose.yml" docker-compose.yml
-            mv -- "$candidate_env" .env
-            cp -Rp -- "$deployment_bundle/mysql-init" .
+            if [ "$mysql_status" != running ]; then
+              echo 'A healthy MySQL instance must already be running for a graceful backend rollout.' >&2
+              exit 1
+            fi
             release_image="quizmaker-backend:${RELEASE_SHA}"
             docker load --input "$deployment_bundle/quizmaker-backend.tar"
             rm -f -- "$deployment_bundle/quizmaker-backend.tar"
             docker image inspect "$release_image" >/dev/null
-            docker compose --env-file .env config --quiet
-            # Run preflight through Compose so it receives precisely the environment
-            # that the candidate and replacement backend will receive.
-            docker compose --env-file .env run --rm --no-deps quizmaker-backend --config-preflight
-
-            wait_for_health() {
-              local container="$1"
-              local label="$2"
-              local max_attempts="$3"
-
-              for attempt in $(seq 1 "$max_attempts"); do
-                local status
-                status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$container" 2>/dev/null || true)
-                if [ "$status" = "healthy" ]; then
-                  echo "${label} is healthy"
-                  return 0
-                fi
-                if [ "$status" = "unhealthy" ] || [ "$status" = "exited" ]; then
-                  echo "${label} failed with status ${status}" >&2
-                  docker logs --tail=200 "$container" || true
-                  return 1
-                fi
-                sleep 5
-              done
-
-              echo "${label} did not become healthy" >&2
-              docker logs --tail=200 "$container" || true
-              return 1
-            }
-
-            is_container_healthy() {
-              local container="$1"
-              [ -n "$container" ] && [ "$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$container" 2>/dev/null || true)" = "healthy" ]
-            }
-
-            ensure_candidate_capacity() {
-              local live_backend="$1"
-              local available_kb
-              local available_mb
-              local required_mb="${CANDIDATE_MIN_AVAILABLE_MEMORY_MB:-768}"
-
-              if ! is_container_healthy "$live_backend"; then
-                echo "No healthy backend is running; candidate startup may use the full host"
-                return 0
-              fi
-
-              available_kb=$(awk '/MemAvailable:/ { print $2 }' /proc/meminfo)
-              case "$required_mb" in
-                ''|*[!0-9]*)
-                  echo "CANDIDATE_MIN_AVAILABLE_MEMORY_MB must be a positive integer" >&2
-                  return 1
-                  ;;
-              esac
-              if [ -z "$available_kb" ]; then
-                echo "Cannot determine available host memory; refusing candidate startup" >&2
-                return 1
-              fi
-              available_mb=$((available_kb / 1024))
-              if [ "$available_mb" -lt "$required_mb" ]; then
-                echo "Refusing candidate startup: ${available_mb}MiB available, ${required_mb}MiB required while the live backend remains running" >&2
-                return 1
-              fi
-            }
-
-            if [ "$mysql_status" = "exited" ]; then
-              docker start "$mysql_container" >/dev/null
-              wait_for_health "$mysql_container" "MySQL" 60
-            fi
-
-            previous_container=$(docker compose --env-file .env ps -q quizmaker-backend || true)
-            if [ -z "$previous_container" ]; then
-              previous_container=$(docker compose --env-file .env ps -aq quizmaker-backend | head -n 1 || true)
-            fi
-            rollback_image=""
-            if [ -n "$previous_container" ]; then
-              rollback_image="quizmaker-backend:rollback-${RELEASE_SHA:0:12}"
-              docker tag "$(docker inspect --format '{{.Image}}' "$previous_container")" "$rollback_image"
-            fi
-
-            restore_previous_backend() {
-              local force_restore="${1:-false}"
-              local current_backend
-
-              if [ -z "$rollback_image" ]; then
-                return 0
-              fi
-
-              current_backend=$(docker compose --env-file .env ps -q quizmaker-backend || true)
-              if [ "$force_restore" != true ] && is_container_healthy "$current_backend"; then
-                echo "Existing backend remains healthy"
-                return 0
-              fi
-
-              echo "Restoring the previous backend image"
-              docker compose --env-file .env stop quizmaker-backend || true
-              docker compose --env-file .env rm -f quizmaker-backend || true
-              BACKEND_IMAGE="$rollback_image" docker compose --env-file .env up -d --no-deps quizmaker-backend
-              restored_container=$(docker compose --env-file .env ps -q quizmaker-backend)
-              wait_for_health "$restored_container" "Restored backend" 108
-            }
-
-            if ! ensure_candidate_capacity "$previous_container"; then
-              exit 1
-            fi
-
-            candidate="quizmaker-backend-candidate-${RELEASE_SHA:0:12}"
-            docker rm -f "$candidate" >/dev/null 2>&1 || true
-            docker compose --env-file .env run -d --name "$candidate" --no-deps quizmaker-backend
-
-            if ! wait_for_health "$candidate" "Candidate backend" 108; then
-              docker rm -f "$candidate" || true
-              restore_previous_backend || true
-              exit 1
-            fi
-            docker rm -f "$candidate"
-
-            rollback_needed=false
-            rollback() {
-              trap - ERR
-              restore_previous_backend true || true
-            }
-
-            on_handoff_error() {
-              if [ "$rollback_needed" = true ]; then
-                rollback
-              fi
-            }
-            trap on_handoff_error ERR
-
-            if [ -n "$previous_container" ]; then
-              rollback_needed=true
-              docker compose --env-file .env stop quizmaker-backend
-              docker compose --env-file .env rm -f quizmaker-backend
-            fi
-
-            docker compose --env-file .env up -d --no-deps quizmaker-backend
-            active_container=$(docker compose --env-file .env ps -q quizmaker-backend)
-            if ! wait_for_health "$active_container" "Replacement backend" 108; then
-              rollback
-              exit 1
-            fi
-
-            if ! curl --fail --silent --show-error --max-time 15 https://www.quizzence.com/actuator/health/liveness >/dev/null; then
-              echo "External backend health check failed; restoring the previous release" >&2
-              rollback
-              exit 1
-            fi
-
-            rollback_needed=false
-            trap - ERR
+            python3 -B "$deployment_bundle/rollout_backend.py" "$candidate_env" "$mysql_container"
             docker image prune -f
-            echo "Deployed CI-verified release ${RELEASE_SHA}"
 
       - name: Delete consumed CI artifact
         id: artifact-cleanup
