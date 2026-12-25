@@ -79,9 +79,11 @@ if value:
         self.assert_revision("none", service="", port=f"{'e' * 64} 127.0.0.1:18080->8080/tcp")
 
     def test_uses_immutable_image_label_even_for_a_rollback_without_original_tags(self):
-        calls = self.assert_revision(REVISION, container=f"true {IMAGE} {ROLLBACK}", tags=None)
-        self.assertEqual(1, sum(call[:2] == ["container", "inspect"] for call in calls))
-        self.assertEqual(1, sum(call[:2] == ["image", "inspect"] for call in calls))
+        for tag in (ROLLBACK, f"quizmaker-backend:rollback-{OTHER_REVISION}"):
+            with self.subTest(tag=tag):
+                calls = self.assert_revision(REVISION, container=f"true {IMAGE} {tag}", tags=None)
+                self.assertEqual(1, sum(call[:2] == ["container", "inspect"] for call in calls))
+                self.assertEqual(1, sum(call[:2] == ["image", "inspect"] for call in calls))
 
     def test_managed_route_selects_the_serving_slot_while_both_backends_are_running(self):
         ports = f"{'e' * 64} 127.0.0.1:8080->8080/tcp\n{CONTAINER} 127.0.0.1:18080->8080/tcp"

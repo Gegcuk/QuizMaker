@@ -92,6 +92,11 @@ class CiWorkflowContractTest(unittest.TestCase):
         self.assertEqual("false", value(concurrency, "cancel-in-progress", 6))
         self.assertEqual("max", value(concurrency, "queue", 6))
 
+    def test_automatic_release_storage_handling_has_no_docker_image_deletion(self):
+        rollout = block(self.deploy, "      - name: Roll out CI-verified backend")
+        self.assertIn('python3 -B "$deployment_bundle/rollout_backend.py"', rollout)
+        self.assertNotRegex(rollout, r"docker\s+(?:(?:image|system)\s+(?:prune|rm)|rmi)\b")
+
     def test_mysql_pin_matches_compose_ci_and_local_verification(self):
         self.assertRegex(MYSQL_IMAGE, r"^mysql:8\.4\.13@sha256:[a-f0-9]{64}$")
         for path in ("server/backend/docker-compose.yml", "server/local/compose.yaml"):

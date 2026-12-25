@@ -111,7 +111,7 @@ jobs:
           fi
           rm -rf deployment
           mkdir -p deployment/mysql-init image-build
-          cp server/backend/docker-compose.yml server/backend/rollout_backend.py deployment/
+          cp server/backend/docker-compose.yml server/backend/rollout_backend.py server/backend/release_storage.py deployment/
           cp .github/scripts/read_active_backend_release.sh .github/scripts/write_backend_environment.py deployment/
           cp "$RUNNER_TEMP/verify_production_mysql.py" deployment/
           cp -r server/backend/mysql-init/. deployment/mysql-init/
@@ -322,7 +322,6 @@ jobs:
             rm -f -- "$deployment_bundle/quizmaker-backend.tar"
             docker image inspect "$release_image" >/dev/null
             python3 -B "$deployment_bundle/rollout_backend.py" "$candidate_env" "$mysql_container"
-            docker image prune -f
 
       - name: Delete consumed CI artifact
         id: artifact-cleanup

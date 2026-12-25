@@ -293,7 +293,8 @@ sys.exit(response.get('status', 0))
             root = Path(directory)
             backend = root / "server" / "backend"
             (backend / "mysql-init").mkdir(parents=True)
-            for name in ("docker-compose.yml", "Dockerfile", "application-prod.properties", "rollout_backend.py"):
+            for name in ("docker-compose.yml", "Dockerfile", "application-prod.properties", "rollout_backend.py",
+                         "release_storage.py"):
                 (backend / name).touch()
             scripts = root / ".github" / "scripts"
             scripts.mkdir(parents=True)
@@ -317,6 +318,7 @@ sys.exit(response.get('status', 0))
                         self.assertEqual(jar.read_bytes(), image_jar.read_bytes())
                         self.assertEqual(guard_script.read_bytes(), bundled_guard.read_bytes())
                         self.assertTrue((root / "deployment" / "rollout_backend.py").is_file())
+                        self.assertTrue((root / "deployment" / "release_storage.py").is_file())
                         self.assertTrue((root / "deployment" / "read_active_backend_release.sh").is_file())
                         self.assertTrue((root / "deployment" / "write_backend_environment.py").is_file())
                     else:

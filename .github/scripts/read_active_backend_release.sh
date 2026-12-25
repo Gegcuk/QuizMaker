@@ -42,7 +42,7 @@ release_ref='^quizmaker-backend:([a-f0-9]{40})$'
 configured_revision=''
 if [[ "$image_ref" =~ $release_ref ]]; then
   configured_revision=${BASH_REMATCH[1]}
-elif [[ ! "$image_ref" =~ ^quizmaker-backend:rollback-[a-f0-9]{12}$ ]]; then
+elif [[ ! "$image_ref" =~ ^quizmaker-backend:rollback-([a-f0-9]{12}|[a-f0-9]{40})$ ]]; then
   fail 'The running container does not use a managed backend image.'
 fi
 

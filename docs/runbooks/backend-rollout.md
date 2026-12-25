@@ -56,6 +56,39 @@ The SSH action runs with debug disabled. It transports settings separately from 
 4. To restore the previous route after confirming its container is still healthy, run `sudo -n /usr/local/sbin/quizmaker-nginx-rollout switch <previous-port>`. Verify the new Nginx worker generation and repeat the marked public probe with the previous port. If restoration is still uncertain, keep both containers and escalate with the release SHAs, probe stage and bounded outcome. If the report mentions retained restart settings, reconcile the private files with the identified serving release before resuming deployments. Keep these files out of reports.
 5. For deferred retirement, confirm the current route and healthy backend from another marked probe. Confirm there are no draining workers left and identify the exact inactive container by loopback binding and image. Then stop and remove only that inactive container by ID. Leave MySQL, shared volumes, images and unrelated containers in place.
 
+## Preview backend image retention
+
+The deployment job reports `Backend release storage preview` after verified HTTPS, private readiness and confirmed retirement of the old container. The report lists distinct image IDs, recognized backend tags and protection reasons. It is an inventory of references. Candidate counts do not estimate reclaimable bytes because images can share layers.
+
+1. In the rollout log, identify the active image and `verified-rollback` image. A successful A → B → C → C leaves C active and preserves B. The deployer records the previous image ID verified by the switch and tags it as `quizmaker-backend:rollback-<full-active-sha>`. The release-check script also recognizes existing 12-character rollback tags. A repeat of the first rollout with missing evidence skips the preview until a subsequent distinct rollout records a verified pair.
+2. Review the protected IDs. Stopped containers protect their images too. References from other repositories, unknown tags and ambiguous revisions also protect images. Docker can report the managed repository's own digest alongside its tags. Check `eligible` for recognized obsolete references. Image and tag removal stays disabled in this stage.
+3. To repeat the preview between deployments, use a copy of the reviewed scripts on the deployment host. Run as the deploy account from the normal deployment directory, using the existing Docker and Nginx privileges.
+
+   ```sh
+   cd /var/www/quizmaker-backend
+   python3 -B /path/to/reviewed-source/server/backend/rollout_backend.py --preview-storage
+   ```
+
+   Expect matching fresh route and readiness probes, an unchanged inventory across both reads, and the same protected IDs if the references are unchanged. If the report is skipped, keep the images and reconcile the serving image and the saved `backend-release-storage.json` with verified rollout evidence. A tag or timestamp alone cannot establish which release served traffic. Keep the state file across deployments and failed attempts. Preview failures after a healthy automated rollout are warnings.
+
+## Measure deployment storage on an isolated host
+
+1. Use a disposable Linux Docker host with the intended storage driver, filesystems and representative release layers. Stage only the verified application bundle and synthetic fixtures. Identify the actual directories used for the temporary transfer archive, extracted bundle and Docker storage. If Docker uses a separate snapshot store, include its filesystem too.
+2. On the isolated host, substitute the real disposable directories for the placeholders and run the following before transfer and throughout transfer, extraction, `docker load`, handoff and interrupted-load recovery. Label samples by phase and capture interval minima as well as the boundary samples.
+
+   ```sh
+   transfer_dir=/path/to/transfer
+   bundle_dir=/path/to/extracted-bundle
+   docker_root=$(docker info --format '{{.DockerRootDir}}')
+   stat -c '%d %n' "$transfer_dir" "$bundle_dir" "$docker_root"
+   df -PB1 "$transfer_dir" "$bundle_dir" "$docker_root"
+   docker system df -v
+   ```
+
+   For each filesystem, subtract the minimum available bytes from that filesystem's pre-transfer available bytes. When multiple directories resolve to the same device, use one observed minimum across the overlapping phases. When they use different devices, keep each device's result separate. Compare archive size, tar size and new layer allocations to explain the peak. Do not add bytes already present at a later checkpoint a second time. Record sampling limitations and unrelated writes separately.
+3. On the isolated host, run `docker history --no-trunc <candidate-image>` and confirm only one JAR-sized layer. Confirm UID/GID 1001, a writable uploads directory and the normal readiness check. Run three distinct releases and repeat the third. Record the protected IDs and the image/tag inventory before and after preview. Force a subsequent switch to fail after candidate traffic is observed. Verify the prior route serves again, the previously verified rollback ID is preserved, and the failed rollout publishes no storage preview.
+4. Remove only the drill's disposable inputs and inspect recovery after interrupting an owned transfer or load. Keep the measured peaks, the failure checkpoints and the proposed free-space reserve with the release evidence. Obtain release-owner approval of the numeric reserve before introducing capacity refusal or historical image deletion. Inspect shared caches separately from release references.
+
 ## Isolated drill
 
 Run against disposable services, with dedicated container names, ports, storage and synthetic data. Record the tested source tree and image identities. Hold one representative request across the switch with a reached barrier, continue sending new requests, and verify the held request committed once. Check pre-switch refusal, a failure after candidate traffic was observed, and restored traffic on the same prior instance. Verify a failed rollback check leaves both instances available. Check that MySQL keeps the same instance and that probe diagnostics expose only operation, identity and outcome. Preserve the resulting local report with the release evidence.
