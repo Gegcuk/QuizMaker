@@ -12,6 +12,8 @@ import sys
 import time
 from uuid import uuid4
 
+import release_storage as storage
+
 
 PORTS = {8080: 18443, 18080: 18444}
 PROXY = ("sudo", "-n", "/usr/local/sbin/quizmaker-nginx-rollout")
@@ -19,9 +21,9 @@ PUBLIC_HOST = "www.quizzence.com"
 PUBLIC_URL = f"https://{PUBLIC_HOST}/actuator/health/liveness"
 API_SUMMARY_PATH = "/api/v1/api-summary"
 READINESS_URL = "http://127.0.0.1:8081/actuator/health/readiness"
-SHA = re.compile(r"[a-f0-9]{40}")
-CONTAINER = re.compile(r"[a-f0-9]{64}")
-IMAGE = re.compile(r"sha256:[a-f0-9]{64}")
+SHA = storage.SHA
+CONTAINER = storage.CONTAINER
+IMAGE = storage.IMAGE
 HEALTH_ATTEMPTS = 108
 POLL_SECONDS = 5
 PROBE_SECONDS = 15
@@ -205,17 +207,18 @@ def wait_for_drain(old_workers, live_port, live_container):
 
 def remove_if_drained(container, drained_workers):
     if drained_workers is None:
-        return
+        return False
     try:
         # Recheck the worker generation after the final live probes before removing anything.
         if current_workers() == drained_workers:
             remove(container)
-            return
+            return True
     except RolloutInterrupted:
         raise
     except RolloutError:
         pass
     print("Backend retirement could not be confirmed. Inspect the retired slot before reuse.", flush=True)
+    return False
 
 
 def has_ready_route(port, container):
@@ -274,6 +277,53 @@ def verify_capacity():
         raise RolloutError(f"Insufficient capacity while live stays online ({available_mb} MiB available, {required} MiB required)")
 
 
+def storage_preview(verified, port, container):
+    serving = container_state(container)[:2]
+    if serving[0] != verified.active.image:
+        raise storage.StorageError("The serving image disagrees with the verified storage record")
+    report = storage.preview(verified, serving[1], run)
+    if not has_ready_route(port, container) or container_state(container)[:2] != serving:
+        raise storage.StorageError("The serving image changed during preview")
+    print(f"Backend release storage preview: {json.dumps(report, sort_keys=True)}", flush=True)
+
+
+def record_storage(previous, active, port, container, retired):
+    try:
+        verified = storage.record_verified(storage.STATE_FILE, previous, active)
+        if retired:
+            storage_preview(verified, port, container)
+        else:
+            print("Backend release storage preview skipped: previous backend retirement is unconfirmed.",
+                  flush=True)
+    except RolloutInterrupted:
+        raise
+    except (RolloutError, storage.StorageError) as warning:
+        print(f"Backend release storage preview skipped: {warning}.", flush=True)
+    except OSError:
+        print("Backend release storage preview skipped: could not save verified release identities.", flush=True)
+
+
+def publish_release_alias(active):
+    # The installed Compose file already points at the verified build, so alias failures
+    # cannot change what restarting the service would run.
+    try:
+        aliases = set(run(["docker", "image", "ls", "--quiet", "--no-trunc", active.tag],
+                          "Could not read the release alias").splitlines())
+        if aliases == {active.image}:
+            return
+        if aliases:
+            if len(aliases) != 1 or not IMAGE.fullmatch(next(iter(aliases))):
+                raise RolloutError("Could not determine the image previously held by the release alias")
+            displaced, = aliases
+            run(["docker", "tag", displaced, storage.retained_tag(active.revision, displaced)],
+                "Could not retain the previous build of this revision")
+        run(["docker", "tag", active.image, active.tag], "Could not publish the verified release alias")
+    except RolloutInterrupted:
+        raise
+    except RolloutError as warning:
+        print(f"Backend release alias update warning: {warning}.", flush=True)
+
+
 def rollout(release, expected_active, deployment_id, compose, publish_configuration):
     proxy("check")
     previous_port = routed_port()
@@ -290,6 +340,13 @@ def rollout(release, expected_active, deployment_id, compose, publish_configurat
     if port_container(next_port) is not None:
         raise RolloutError("The inactive slot is occupied. Confirm drain and recover the slot first.")
     verify_capacity()
+    candidate_ref = storage.build_tag(release, deployment_id)
+    loaded = run(["docker", "image", "inspect", "--format",
+                  '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}', candidate_ref],
+                 "Could not verify the loaded deployment build").split()
+    if len(loaded) != 2 or not IMAGE.fullmatch(loaded[0]) or loaded[1] != release:
+        raise RolloutError("Loaded build does not match the verified CI release")
+    active = storage.Release(release, loaded[0])
     run([*compose, "run", "--rm", "--no-deps", "quizmaker-backend", "--config-preflight"],
         "Candidate configuration preflight failed", timeout=90)
 
@@ -305,17 +362,15 @@ def rollout(release, expected_active, deployment_id, compose, publish_configurat
     try:
         wait_for_ready(candidate)
         image, image_ref, *_ = container_state(candidate)
-        revision = run(["docker", "image", "inspect", "--format",
-                        '{{index .Config.Labels "org.opencontainers.image.revision"}}', image],
-                       "Could not verify candidate image revision")
-        if image_ref != f"quizmaker-backend:{release}" or revision != release or port_container(next_port) != candidate:
+        if image != active.image or image_ref != candidate_ref or port_container(next_port) != candidate:
             raise RolloutError("Candidate does not match the verified CI release and port")
         probe(next_port, private=True)
         enable_restart(candidate)
         verify_route(previous_port, previous)
         old_workers = current_workers()
-        run(["docker", "tag", previous_image, f"quizmaker-backend:rollback-{release[:12]}"],
-            "Could not record the previous backend image for rollback")
+        if release != expected_active:
+            run(["docker", "tag", previous_image, active.rollback_tag],
+                "Could not record the previous backend image for rollback")
         if port_container(next_port) != candidate or not ready(candidate):
             raise RolloutError("Candidate identity or readiness changed before switching")
         verify_private_readiness(candidate, "The candidate did not pass private readiness before switching")
@@ -372,7 +427,9 @@ def rollout(release, expected_active, deployment_id, compose, publish_configurat
         raise
 
     print(f"Public HTTPS verified for CI release {release} on the original candidate.", flush=True)
-    remove_if_drained(previous, drained_workers)
+    retired = remove_if_drained(previous, drained_workers)
+    publish_release_alias(active)
+    record_storage(storage.Release(expected_active, previous_image), active, next_port, candidate, retired)
 
 
 def interrupted(_signum, _frame):
@@ -408,13 +465,23 @@ def install(staged_compose, staged_env):
 
 
 def main():
+    if sys.argv[1:] == ["--preview-storage"]:
+        port = routed_port()
+        container = port_container(port)
+        if container is None:
+            raise RolloutError("No backend serves the managed route")
+        verify_route(port, container)
+        verify_private_readiness(container, "The serving backend did not pass private readiness")
+        storage_preview(storage.read_verified(storage.STATE_FILE), port, container)
+        return
+
     from verify_production_mysql import GuardError, candidate_compose_options, compose_file_settings
 
     release = os.environ.get("RELEASE_SHA", "")
     expected_active = os.environ.get("EXPECTED_ACTIVE_SHA", "")
     deployment_id = os.environ.get("DEPLOYMENT_ID", "")
     if (not SHA.fullmatch(release) or not SHA.fullmatch(expected_active)
-            or not re.fullmatch(r"\d+-\d+", deployment_id) or len(sys.argv) != 3):
+            or not re.fullmatch(r"[0-9]+-[0-9]+", deployment_id) or len(sys.argv) != 3):
         raise RolloutError("Invalid release, deployment identity or verified previous release")
     staged_env, mysql = Path(sys.argv[1]), sys.argv[2]
     staged_compose = Path(__file__).with_name("docker-compose.yml")
@@ -437,5 +504,7 @@ if __name__ == "__main__":
         main()
     except RolloutError as failure:
         sys.exit(f"Backend rollout failed: {failure}")
+    except storage.StorageError as failure:
+        sys.exit(f"Backend release storage preview skipped: {failure}")
     except (OSError, ValueError):
         sys.exit("Backend rollout failed: local deployment evidence is unavailable")

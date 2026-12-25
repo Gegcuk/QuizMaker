@@ -92,6 +92,11 @@ class CiWorkflowContractTest(unittest.TestCase):
         self.assertEqual("false", value(concurrency, "cancel-in-progress", 6))
         self.assertEqual("max", value(concurrency, "queue", 6))
 
+    def test_automatic_release_storage_handling_has_no_docker_image_deletion(self):
+        rollout = block(self.deploy, "      - name: Roll out CI-verified backend")
+        self.assertIn('python3 -B "$deployment_bundle/rollout_backend.py"', rollout)
+        self.assertNotRegex(rollout, r"docker\s+(?:(?:image|system)\s+(?:prune|rm)|rmi)\b")
+
     def test_mysql_pin_matches_compose_ci_and_local_verification(self):
         self.assertRegex(MYSQL_IMAGE, r"^mysql:8\.4\.13@sha256:[a-f0-9]{64}$")
         for path in ("server/backend/docker-compose.yml", "server/local/compose.yaml"):
@@ -123,10 +128,22 @@ class CiWorkflowContractTest(unittest.TestCase):
         self.assertNotIn('mv -- "$candidate_env" .env', script)
         self.assertNotIn('docker start "$mysql_container"', script)
         self.assertNotIn("up -d mysql", script)
-        self.assertLess(self.deploy.index("      - name: Stage production MySQL preflight"),
+        self.assertLess(self.deploy.index("      - name: Stage deployment tooling"),
                         self.deploy.index("      - name: Checkout the CI-verified commit"))
         bundle = block(self.deploy, "      - name: Prepare deployment bundle")
-        self.assertIn('cp "$RUNNER_TEMP/verify_production_mysql.py" deployment/', bundle)
+        self.assertIn('"$tools"/verify_production_mysql.py deployment/', bundle)
+
+    def test_build_and_load_use_the_same_unique_reference_from_the_cd_attempt(self):
+        build = block(self.deploy, "      - name: Build CI-tested release image")
+        rollout = block(self.deploy, "      - name: Roll out CI-verified backend")
+        tag = 'build_image="quizmaker-backend:build-${RELEASE_SHA}-${DEPLOYMENT_ID}"'
+        self.assertEqual("github.run_id }}-${{ github.run_attempt", value(build, "DEPLOYMENT_ID", 10))
+        self.assertEqual(value(build, "DEPLOYMENT_ID", 10), value(rollout, "DEPLOYMENT_ID", 10))
+        self.assertIn(tag, build)
+        self.assertIn('--tag "$build_image" image-build', build)
+        self.assertIn('docker save --output deployment/quizmaker-backend.tar "$build_image"', build)
+        self.assertIn(tag, rollout)
+        self.assertLess(rollout.index('docker image ls --quiet --no-trunc "$build_image"'), rollout.index("docker load"))
 
     def test_running_release_is_checked_inside_the_lock_before_any_release_side_effect(self):
         deploy = block(self.deploy, "  deploy-backend:")

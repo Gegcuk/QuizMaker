@@ -4,12 +4,14 @@ import importlib.util
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, call, patch
 
 
 PATH = Path(__file__).resolve().parents[2] / "server/backend/rollout_backend.py"
+sys.path.insert(0, str(PATH.parent))
 SPEC = importlib.util.spec_from_file_location("rollout_backend", PATH)
 rollout = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(rollout)
@@ -19,6 +21,7 @@ OLD_ID = "c" * 64
 NEW_ID = "d" * 64
 OLD_IMAGE = "sha256:" + "1" * 64
 NEW_IMAGE = "sha256:" + "2" * 64
+BUILD_REF = rollout.storage.build_tag(RELEASE, "1-1")
 
 
 class RolloutTest(unittest.TestCase):
@@ -26,6 +29,7 @@ class RolloutTest(unittest.TestCase):
         self.port = 8080
         self.started = False
         self.previous_tagged = False
+        self.alias_updates = []
         self.restart_enabled = False
         self.events = []
         self.failure = None
@@ -36,6 +40,7 @@ class RolloutTest(unittest.TestCase):
         self.fallback_probes = 0
         self.database_unavailable = None
         self.readiness_checks = []
+        self.previous_revision = PREVIOUS
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -46,10 +51,11 @@ class RolloutTest(unittest.TestCase):
             (self.staged / name).write_text("candidate " + name)
         self.install = Mock(side_effect=self.publish_configuration)
         self.remove = Mock(side_effect=self.remove_container)
+        self.record_storage = Mock()
         mocks = patch.multiple(rollout, run=self.command, proxy=self.proxy, routed_port=lambda: self.port,
                                port_container=self.container, verify_capacity=Mock(), wait_for_ready=Mock(),
                                ready=self.ready, container_state=self.state, probe=self.probe,
-                               current_workers=self.workers, remove=self.remove)
+                               current_workers=self.workers, remove=self.remove, record_storage=self.record_storage)
         self.addCleanup(mocks.stop)
         mocks.start()
         clock = patch.multiple(rollout.time, sleep=self.poll, monotonic=lambda: self.elapsed)
@@ -58,9 +64,13 @@ class RolloutTest(unittest.TestCase):
 
     def command(self, arguments, operation, **_options):
         if arguments[0] == "bash":
-            return f"QUIZMAKER_ACTIVE_RELEASE={PREVIOUS}"
+            return f"QUIZMAKER_ACTIVE_RELEASE={self.previous_revision}"
         if arguments[:3] == ["docker", "image", "inspect"]:
-            return RELEASE
+            self.assertEqual(BUILD_REF, arguments[-1])
+            return f"{NEW_IMAGE} {RELEASE}"
+        if arguments[:3] == ["docker", "image", "ls"]:
+            self.assertEqual(f"quizmaker-backend:{RELEASE}", arguments[-1])
+            return OLD_IMAGE if self.previous_revision == RELEASE else ""
         if "--config-preflight" in arguments:
             if self.failure == "config":
                 raise rollout.RolloutError("configuration refused")
@@ -92,10 +102,17 @@ class RolloutTest(unittest.TestCase):
                 raise rollout.RolloutError(operation)
             return "200"
         if arguments[:2] == ["docker", "tag"]:
-            self.assertEqual(OLD_IMAGE, arguments[2])
-            self.previous_tagged = True
-            if self.failure == "pre-switch-database":
-                self.database_unavailable = NEW_ID
+            if arguments[-1] == f"quizmaker-backend:rollback-{RELEASE}":
+                self.assertEqual(OLD_IMAGE, arguments[2])
+                self.previous_tagged = True
+                if self.failure == "pre-switch-database":
+                    self.database_unavailable = NEW_ID
+                return ""
+            self.assertEqual((NEW_ID, ("api", 18080)), self.readiness_checks[-1])
+            self.assertTrue(self.install.called)
+            self.alias_updates.append(arguments[2:])
+            if self.failure == "alias-promotion":
+                raise rollout.RolloutError(operation)
             return ""
         self.fail("Unexpected rollout operation")
 
@@ -115,8 +132,9 @@ class RolloutTest(unittest.TestCase):
                     or (self.drain_polled and self.failure == "late-readiness"))
 
     def state(self, container):
-        image, revision = (OLD_IMAGE, PREVIOUS) if container == OLD_ID else (NEW_IMAGE, RELEASE)
-        return [image, f"quizmaker-backend:{revision}", "true", "healthy"]
+        image, ref = (OLD_IMAGE, f"quizmaker-backend:{self.previous_revision}") if container == OLD_ID else (
+            NEW_IMAGE, BUILD_REF)
+        return [image, ref, "true", "healthy"]
 
     def probe(self, port, *, private=False, api=False):
         self.events.append(("private" if private else "api" if api else "external", port))
@@ -199,7 +217,7 @@ class RolloutTest(unittest.TestCase):
         self.drain_polled = False
 
     def deploy(self):
-        rollout.rollout(RELEASE, PREVIOUS, "1-1", ["docker", "compose"], self.install)
+        rollout.rollout(RELEASE, self.previous_revision, "1-1", ["docker", "compose"], self.install)
 
     def test_validates_before_switch_then_checks_live_route_after_drain(self):
         self.deploy()
@@ -210,6 +228,42 @@ class RolloutTest(unittest.TestCase):
         self.remove.assert_called_once_with(OLD_ID)
         self.assertEqual((NEW_ID, ("api", 8080)), self.readiness_checks[0])
         self.assertEqual((NEW_ID, ("api", 18080)), self.readiness_checks[-1])
+        self.record_storage.assert_called_once_with(rollout.storage.Release(PREVIOUS, OLD_IMAGE),
+                                                   rollout.storage.Release(RELEASE, NEW_IMAGE),
+                                                   18080, NEW_ID, True)
+        self.assertEqual([[NEW_IMAGE, f"quizmaker-backend:{RELEASE}"]], self.alias_updates)
+
+    def test_same_release_does_not_repoint_an_existing_rollback_tag(self):
+        self.previous_revision = RELEASE
+        self.deploy()
+        self.assertFalse(self.previous_tagged)
+        self.assertEqual([[OLD_IMAGE, rollout.storage.retained_tag(RELEASE, OLD_IMAGE)],
+                          [NEW_IMAGE, f"quizmaker-backend:{RELEASE}"]], self.alias_updates)
+        self.record_storage.assert_called_once_with(rollout.storage.Release(RELEASE, OLD_IMAGE),
+                                                   rollout.storage.Release(RELEASE, NEW_IMAGE),
+                                                   18080, NEW_ID, True)
+
+    def test_failed_same_release_after_switch_never_repoints_the_restart_alias(self):
+        self.previous_revision = RELEASE
+        self.failure = "candidate-final-database"
+        with self.assertRaisesRegex(rollout.RolloutError, "final private readiness"):
+            self.deploy()
+        self.assertEqual(8080, self.port)
+        self.assert_restart_settings("previous")
+        self.assertIn(("switch", 18080), self.events)
+        self.assertEqual([], self.alias_updates)
+        self.record_storage.assert_not_called()
+
+    def test_failed_alias_publication_keeps_the_verified_build_serving(self):
+        self.failure = "alias-promotion"
+        output = StringIO()
+        with redirect_stdout(output):
+            self.deploy()
+        self.assertEqual(18080, self.port)
+        self.assert_restart_settings("candidate")
+        self.assertIn("Backend release alias update warning", output.getvalue())
+        self.remove.assert_called_once_with(OLD_ID)
+        self.record_storage.assert_called_once()
 
     def test_refused_configuration_never_starts_candidate_or_changes_route(self):
         self.failure = "config"
@@ -257,6 +311,7 @@ class RolloutTest(unittest.TestCase):
                           ("external", 8080), ("api", 8080), ("removed", NEW_ID)], self.events[-7:])
         self.install.assert_not_called()
         self.remove.assert_called_once_with(NEW_ID)
+        self.record_storage.assert_not_called()
 
     def test_fresh_private_readiness_refuses_switch_after_docker_reports_healthy(self):
         self.failure = "pre-switch-database"
@@ -417,6 +472,9 @@ class RolloutTest(unittest.TestCase):
         self.assert_restart_settings("candidate")
         self.assertIn("Nginx worker drain could not be confirmed", output.getvalue())
         self.remove.assert_not_called()
+        self.record_storage.assert_called_once_with(rollout.storage.Release(PREVIOUS, OLD_IMAGE),
+                                                   rollout.storage.Release(RELEASE, NEW_IMAGE),
+                                                   18080, NEW_ID, False)
 
     def test_inactive_container_remove_failure_warns_and_keeps_verified_candidate_live(self):
         self.failure = "remove"

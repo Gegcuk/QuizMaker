@@ -1,6 +1,6 @@
 # Backend rollout and rollback
 
-The deployment job is serialized on `production-backend`. It orders releases against the image serving the managed Nginx route and uses the artifact from the exact successful CI attempt on `master`. The same container that passes private readiness and a loopback HTTPS probe receives ordinary traffic after Docker confirms `unless-stopped` and the deployer rechecks its bound port and readiness. A failed switch restores traffic to the previous running container and records the release as failed. MySQL stays on the existing healthy service throughout.
+The deployment job is serialized on `production-backend`. It orders releases against the image serving the managed Nginx route and uses the artifact from the exact successful CI attempt on `master`. Deployment scripts come from the workflow revision so they can package and deploy an earlier compatible CI revision. The image inputs, Compose file and MySQL initialization files come from the verified CI revision. The same container that passes private readiness and a loopback HTTPS probe receives ordinary traffic after Docker confirms `unless-stopped` and the deployer rechecks its bound port and readiness. A failed switch restores traffic to the previous running container and records the release as failed. MySQL stays on the existing healthy service throughout.
 
 The SSH action runs with debug disabled. It transports settings separately from the logged commands. The remote writer creates the candidate dotenv in a private temporary file, and the workflow clears the transported settings from the shell environment before invoking Compose.
 
@@ -55,6 +55,41 @@ The SSH action runs with debug disabled. It transports settings separately from 
 3. The rollback restores the previous Compose and environment files and checks the previous container's identity and private readiness before reloading the route. The deployer checks private readiness again after the final marked public probes, regardless of worker observation. If the worker list is unavailable before or just after the reload, it retains both containers because it cannot confirm the drain. **Rollback verified** means the previous settings, public route and private readiness were confirmed. The release remains failed. If the outcome is unverified or the job was interrupted, pause other rollouts, retain both containers and run a fresh marked public probe. Compare the exact upstream with `docker ps` published ports and the running image revision. An on-disk route or image tag alone does not establish which instance is serving traffic.
 4. To restore the previous route after confirming its container is still healthy, run `sudo -n /usr/local/sbin/quizmaker-nginx-rollout switch <previous-port>`. Verify the new Nginx worker generation and repeat the marked public probe with the previous port. If restoration is still uncertain, keep both containers and escalate with the release SHAs, probe stage and bounded outcome. If the report mentions retained restart settings, reconcile the private files with the identified serving release before resuming deployments. Keep these files out of reports.
 5. For deferred retirement, confirm the current route and healthy backend from another marked probe. Confirm there are no draining workers left and identify the exact inactive container by loopback binding and image. Then stop and remove only that inactive container by ID. Leave MySQL, shared volumes, images and unrelated containers in place.
+
+Each deployment loads a unique `quizmaker-backend:build-<sha>-<cd-run-id>-<attempt>` tag and publishes that verified build reference in Compose. A retry of SHA C can load C2 while C still serves. If C2 fails, restarting from the restored settings still resolves to C. The `quizmaker-backend:<sha>` alias is updated only after the final HTTPS and readiness probes. The deployer retains the image previously referenced by that alias under `retained-<sha>-<image-id>`. If updating the alias fails, check the build reference in the installed configuration and the image ID serving the route. The verified build remains available through its own tag.
+
+## Preview backend image retention
+
+The deployment job reports `Backend release storage preview` after verified HTTPS, private readiness and confirmed retirement of the old container. The report lists distinct image IDs, recognized backend tags and protection reasons. It is an inventory of references. Candidate counts do not estimate reclaimable bytes because images can share layers.
+
+1. In the rollout log, identify the active image and `verified-rollback` image. A successful A → B → C → C leaves C active and preserves B. The deployer records the previous image ID verified by the switch and tags it as `quizmaker-backend:rollback-<full-active-sha>`. The release-check script also recognizes existing 12-character rollback tags. A repeat of the first rollout with missing evidence skips the preview until a subsequent distinct rollout records a verified pair.
+2. Review the protected IDs. Stopped containers protect their images too. References from other repositories, unknown tags and ambiguous revisions also protect images. Docker can report the managed repository's own digest alongside its tags. Check `eligible` for recognized obsolete references, including distinct image IDs built from the same SHA. Image and tag removal stays disabled in this stage.
+3. To repeat the preview between deployments, use a copy of the reviewed scripts on the deployment host. Run as the deploy account from the normal deployment directory, using the existing Docker and Nginx privileges.
+
+   ```sh
+   cd /var/www/quizmaker-backend
+   python3 -B /path/to/reviewed-source/server/backend/rollout_backend.py --preview-storage
+   ```
+
+   Expect matching fresh route and readiness probes, an unchanged inventory across both reads, and the same protected IDs if the references are unchanged. If the report is skipped, keep the images and reconcile the serving image and the saved `backend-release-storage.json` with verified rollout evidence. A tag or timestamp alone cannot establish which release served traffic. Keep the state file across deployments and failed attempts. Preview failures after a healthy automated rollout are warnings.
+
+## Measure deployment storage on an isolated host
+
+1. Use a disposable Linux Docker host with the intended storage driver, filesystems and representative release layers. Stage only the verified application bundle and synthetic fixtures. Identify the actual directories used for the temporary transfer archive, extracted bundle and Docker storage. If Docker uses a separate snapshot store, include its filesystem too.
+2. On the isolated host, substitute the real disposable directories for the placeholders and run the following before transfer and throughout transfer, extraction, `docker load`, handoff and interrupted-load recovery. Label samples by phase and capture interval minima as well as the boundary samples.
+
+   ```sh
+   transfer_dir=/path/to/transfer
+   bundle_dir=/path/to/extracted-bundle
+   docker_root=$(docker info --format '{{.DockerRootDir}}')
+   stat -c '%d %n' "$transfer_dir" "$bundle_dir" "$docker_root"
+   df -PB1 "$transfer_dir" "$bundle_dir" "$docker_root"
+   docker system df -v
+   ```
+
+   For each filesystem, subtract the minimum available bytes from that filesystem's pre-transfer available bytes. When multiple directories resolve to the same device, use one observed minimum across the overlapping phases. When they use different devices, keep each device's result separate. Compare archive size, tar size and new layer allocations to explain the peak. Do not add bytes already present at a later checkpoint a second time. Record sampling limitations and unrelated writes separately.
+3. On the isolated host, run `docker history --no-trunc <candidate-image>` and confirm only one JAR-sized layer. Confirm UID/GID 1001, a writable uploads directory and the normal readiness check. Run three distinct releases and repeat the third. Record the protected IDs and the image/tag inventory before and after preview. Force a subsequent switch to fail after candidate traffic is observed. Verify the prior route serves again, the previously verified rollback ID is preserved, and the failed rollout publishes no storage preview.
+4. Remove only the drill's disposable inputs and inspect recovery after interrupting an owned transfer or load. Keep the measured peaks, the failure checkpoints and the proposed free-space reserve with the release evidence. Obtain release-owner approval of the numeric reserve before introducing capacity refusal or historical image deletion. Inspect shared caches separately from release references.
 
 ## Isolated drill
 

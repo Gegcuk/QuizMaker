@@ -12,11 +12,13 @@ PREFIX = "QM_DEPLOY_"
 
 def write_environment(path, environment):
     release = environment.get("RELEASE_SHA", "")
+    deployment = environment.get("DEPLOYMENT_ID", "")
     settings = {name.removeprefix(PREFIX): value for name, value in environment.items() if name.startswith(PREFIX)}
-    if (not re.fullmatch(r"[a-f0-9]{40}", release) or not settings or "BACKEND_IMAGE" in settings
+    if (not re.fullmatch(r"[a-f0-9]{40}", release) or not re.fullmatch(r"[0-9]+-[0-9]+", deployment)
+            or not settings or "BACKEND_IMAGE" in settings
             or any(not re.fullmatch(r"[A-Z][A-Z_0-9]*", name) for name in settings)):
         raise ValueError("Invalid deployment settings")
-    settings["BACKEND_IMAGE"] = f"quizmaker-backend:{release}"
+    settings["BACKEND_IMAGE"] = f"quizmaker-backend:build-{release}-{deployment}"
 
     # A file created with mktemp must already exist. Do not follow a replacement symlink.
     descriptor = os.open(path, os.O_WRONLY | os.O_NOFOLLOW)

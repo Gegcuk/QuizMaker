@@ -69,9 +69,13 @@ jobs:
           ACTIVE_RELEASE_OBSERVATION: ${{ steps.active-release.outputs.stdout }}
         run: python3 -B .github/scripts/deploy_artifact.py order
 
-      - name: Stage production MySQL preflight
+      - name: Stage deployment tooling
         if: steps.release-order.outputs.decision == 'deploy'
-        run: cp .github/scripts/verify_production_mysql.py "$RUNNER_TEMP/verify_production_mysql.py"
+        run: |
+          mkdir -p "$RUNNER_TEMP/backend-deploy-tools"
+          cp .github/scripts/deploy_artifact.py .github/scripts/verify_production_mysql.py \
+            .github/scripts/read_active_backend_release.sh .github/scripts/write_backend_environment.py \
+            server/backend/rollout_backend.py server/backend/release_storage.py "$RUNNER_TEMP/backend-deploy-tools/"
 
       - name: Checkout the CI-verified commit
         if: steps.release-order.outputs.decision == 'deploy'
@@ -85,7 +89,7 @@ jobs:
         if: steps.release-order.outputs.decision == 'deploy'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -B .github/scripts/deploy_artifact.py select
+        run: python3 -B "$RUNNER_TEMP/backend-deploy-tools/deploy_artifact.py" select
 
       - name: Download CI-tested backend artifact
         id: artifact-download
@@ -111,9 +115,10 @@ jobs:
           fi
           rm -rf deployment
           mkdir -p deployment/mysql-init image-build
-          cp server/backend/docker-compose.yml server/backend/rollout_backend.py deployment/
-          cp .github/scripts/read_active_backend_release.sh .github/scripts/write_backend_environment.py deployment/
-          cp "$RUNNER_TEMP/verify_production_mysql.py" deployment/
+          cp server/backend/docker-compose.yml deployment/
+          tools="$RUNNER_TEMP/backend-deploy-tools"
+          cp "$tools"/rollout_backend.py "$tools"/release_storage.py "$tools"/read_active_backend_release.sh \
+            "$tools"/write_backend_environment.py "$tools"/verify_production_mysql.py deployment/
           cp -r server/backend/mysql-init/. deployment/mysql-init/
           cp server/backend/Dockerfile image-build/
           cp server/backend/application-prod.properties image-build/
@@ -123,10 +128,12 @@ jobs:
         if: steps.release-order.outputs.decision == 'deploy'
         env:
           RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+          DEPLOYMENT_ID: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
+          build_image="quizmaker-backend:build-${RELEASE_SHA}-${DEPLOYMENT_ID}"
           docker build --label "org.opencontainers.image.revision=${RELEASE_SHA}" \
-            --tag "quizmaker-backend:${RELEASE_SHA}" image-build
-          docker save --output deployment/quizmaker-backend.tar "quizmaker-backend:${RELEASE_SHA}"
+            --tag "$build_image" image-build
+          docker save --output deployment/quizmaker-backend.tar "$build_image"
           # The Docker-based SCP action reads this file through the runner workspace mount.
           chmod 0644 deployment/quizmaker-backend.tar
 
@@ -317,12 +324,15 @@ jobs:
               echo 'A healthy MySQL instance must already be running for a graceful backend rollout.' >&2
               exit 1
             fi
-            release_image="quizmaker-backend:${RELEASE_SHA}"
+            build_image="quizmaker-backend:build-${RELEASE_SHA}-${DEPLOYMENT_ID}"
+            existing_image=$(docker image ls --quiet --no-trunc "$build_image")
+            if [ -n "$existing_image" ]; then
+              echo 'The deployment build tag already exists. Inspect the previous attempt before retrying.' >&2
+              exit 1
+            fi
             docker load --input "$deployment_bundle/quizmaker-backend.tar"
             rm -f -- "$deployment_bundle/quizmaker-backend.tar"
-            docker image inspect "$release_image" >/dev/null
             python3 -B "$deployment_bundle/rollout_backend.py" "$candidate_env" "$mysql_container"
-            docker image prune -f
 
       - name: Delete consumed CI artifact
         id: artifact-cleanup
@@ -331,7 +341,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CONSUMED_ARTIFACT_ID: ${{ steps.source-artifact.outputs.artifact_id }}
-        run: python3 -B .github/scripts/deploy_artifact.py cleanup
+        run: python3 -B "$RUNNER_TEMP/backend-deploy-tools/deploy_artifact.py" cleanup
 
       - name: Summarize backend artifact and rollout
         if: always()

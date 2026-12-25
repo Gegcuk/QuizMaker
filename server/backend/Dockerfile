@@ -10,13 +10,13 @@ RUN addgroup -g 1001 -S quizmaker && \
 # Set working directory
 WORKDIR /app
 
-# The JAR is packaged by the successful CI run and placed in this build context.
-COPY QuizMaker-*.jar app.jar
-COPY application-prod.properties /app/config/application-prod.properties
+# Prepare writable directories without copying the application layer again.
+RUN mkdir -p /app/config /app/uploads/documents && \
+    chown quizmaker:quizmaker /app /app/config /app/uploads /app/uploads/documents
 
-# Create uploads directory and set permissions
-RUN mkdir -p /app/uploads/documents && \
-    chown -R quizmaker:quizmaker /app
+# The JAR is packaged by the successful CI run and placed in this build context.
+COPY --chown=1001:1001 QuizMaker-*.jar app.jar
+COPY --chown=1001:1001 application-prod.properties /app/config/application-prod.properties
 
 # Switch to non-root user
 USER quizmaker
