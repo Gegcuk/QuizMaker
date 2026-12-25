@@ -6,6 +6,7 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.classic.spi.ThrowableProxyUtil;
 import ch.qos.logback.core.read.ListAppender;
 import org.slf4j.LoggerFactory;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -71,8 +72,10 @@ import uk.gegc.quizmaker.features.attempt.audit.application.ExecutionAuditServic
 import uk.gegc.quizmaker.features.attempt.audit.application.impl.ExecutionAuditServiceImpl;
 import uk.gegc.quizmaker.features.attempt.support.OfflineRetentionTestInstallation;
 import uk.gegc.quizmaker.features.attempt.audit.infra.JdbcExecutionAuditRepository;
+import uk.gegc.quizmaker.features.attempt.api.FormalExamOpportunityController;
 import uk.gegc.quizmaker.features.attempt.api.OfflinePackageDownloadController;
 import uk.gegc.quizmaker.features.attempt.api.OfflinePackageDownloadErrorHandler;
+import uk.gegc.quizmaker.features.attempt.api.PublicPracticeStartErrorHandler;
 import uk.gegc.quizmaker.features.attempt.application.*;
 import uk.gegc.quizmaker.features.attempt.application.FixedFormMaterializer;
 import uk.gegc.quizmaker.features.attempt.application.impl.*;
@@ -95,6 +98,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.navigation.NavigationExce
 import uk.gegc.quizmaker.features.attempt.domain.model.response.ResponseAcceptanceException;
 import uk.gegc.quizmaker.features.attempt.domain.model.ordering.AuthoredQuestionOrder;
 import uk.gegc.quizmaker.features.attempt.domain.repository.FixedFormRepository;
+import uk.gegc.quizmaker.features.attempt.domain.repository.FormalExamOpportunityRepository.Closure;
 import uk.gegc.quizmaker.features.attempt.infra.selection.HmacSelectionSeedSource;
 import uk.gegc.quizmaker.features.attempt.infra.repository.*;
 import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcFixedFormRepository;
@@ -164,6 +168,8 @@ import uk.gegc.quizmaker.shared.security.MembershipResolver;
 import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 
 import static org.assertj.core.api.Assertions.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException.Reason.*;
 
 /** Real publication and five-family bindings feed the real atomic start. Only external storage is fake. */
@@ -1650,14 +1656,114 @@ class AttemptStartMySqlIntegrationTest {
         // Check the start before any opportunity read can persist the derived closure.
         denied(() -> starts.startFormalExam(assignmentCommand(publication, "after-success"), true), ENTRY_CLOSED);
         var progress = examOpportunities.read(command.publication());
-        assertThat(progress.closure()).isEqualTo(uk.gegc.quizmaker.features.attempt.domain.repository.FormalExamOpportunityRepository.Closure.SUCCESS);
-        assertThat(progress.finalizedAt()).isNotNull();
+        assertThat(progress.closure()).isNull();
+        assertThat(progress.finalizedAt()).isNull();
         assertThat(progress.currentScoreBasisPoints()).isEqualTo(early ? 8000 : null);
-        assertThat(progress.canContinue()).isFalse();
+        assertThat(progress.canContinue()).isNull();
         assertThat(proof(command.publication(), null)).isEmpty();
         assertThat(count("attempt_assignment_start_binding")).isOne();
         releaseFormalGrade(publication, grade);
+        var released = examOpportunities.read(command.publication());
+        assertThat(released.closure()).isEqualTo(Closure.SUCCESS);
+        assertThat(released.finalizedAt()).isEqualTo(StartClock.INITIAL);
+        assertThat(released.canContinue()).isFalse();
         assertThat(proof(command.publication(), null)).isPresent();
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void automaticExamStartCannotRaceWithAPassingGrade(boolean riskRetake) throws Exception {
+        var participant = formalParticipant();
+        var publication = certificateExam(participant, new FormalExamPolicy.CertificateTerms(
+                FormalExamPolicy.CompletionMode.AUTOMATIC_SUCCESS, 7200, riskRetake, null, false), true, 3);
+        authenticate(participant.name());
+        var first = assignmentCommand(publication, "grading-race-first");
+        var submission = submitFormal(randomStarts().startFormalExam(first, true), 16);
+        var retry = assignmentCommand(publication, "grading-race-retry");
+        denied(() -> starts.startFormalExam(retry, true), ELIGIBILITY_UNAVAILABLE);
+
+        var gradeSnapshotRead = new CountDownLatch(1);
+        var gradeCommitted = new CountDownLatch(1);
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            observer().afterSql = (statement, connection) -> {
+                if (statement.contains("projected_scope") && statement.contains("officially_released")) {
+                    gradeSnapshotRead.countDown();
+                    awaitAssignmentGate(gradeCommitted);
+                }
+            };
+            var contender = pool.submit(() -> {
+                authenticate(participant.name());
+                try {
+                    denied(() -> starts.startFormalExam(retry, true), riskRetake ? ELIGIBILITY_UNAVAILABLE : ENTRY_CLOSED);
+                } finally { SecurityContextHolder.clearContext(); }
+            });
+            assertThat(gradeSnapshotRead.await(15, TimeUnit.SECONDS)).isTrue();
+            grades.finalizeSubmission(submission);
+            gradeCommitted.countDown();
+            contender.get(20, TimeUnit.SECONDS);
+        } finally {
+            gradeCommitted.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+            observer().reset();
+        }
+        denied(() -> starts.startFormalExam(retry, true), ENTRY_CLOSED);
+        assertThat(count("attempt_assignment_start_binding")).isOne();
+    }
+
+    @ParameterizedTest @CsvSource({"AUTOMATIC_SUCCESS,1,SUCCESS", "AUTOMATIC_SUCCESS,3,SUCCESS", "LEARNER_CHOICE,1,EXHAUSTED"})
+    void formalOpportunityHttpWaitsForOfficialPassFailDisclosure(FormalExamPolicy.CompletionMode mode,
+            int limit, Closure passingClosure) throws Exception {
+        var passing = formalParticipant();
+        var failing = formalParticipant();
+        var roster = List.of(passing.id(), failing.id());
+        var publication = publishFormalDraft(formalDraft(formalBooleanBank(), roster, limit, 0, null, personal(),
+                new Capacity(null, null), false, new FormalExamPolicy.CertificateTerms(mode, 7200, false, null, false)), roster);
+        var command = assignmentCommand(publication, "disclosure-first");
+        authenticate(passing.name());
+        var pass = gradeFormal(randomStarts().startFormalExam(command, true), 16);
+        authenticate(failing.name());
+        var fail = gradeFormal(randomStarts().startFormalExam(command, true), 12);
+        var mvc = MockMvcBuilders.standaloneSetup(new FormalExamOpportunityController(examOpportunities))
+                .setControllerAdvice(new PublicPracticeStartErrorHandler()).build();
+
+        var reference = command.publication();
+        var beforeRelease = readFormalOpportunity(mvc, reference, passing);
+        assertThat(beforeRelease).isEqualTo(readFormalOpportunity(mvc, reference, failing));
+        assertThat(beforeRelease.has("currentScoreBasisPoints")).isFalse();
+        assertThat(beforeRelease.has("closure")).isFalse();
+        assertThat(beforeRelease.has("finalizedAt")).isFalse();
+        assertThat(beforeRelease.path("remainingAttempts").asInt()).isEqualTo(limit - 1);
+        if (limit == 1) assertThat(beforeRelease.path("canContinue").asText()).isEqualTo("false");
+        else assertThat(beforeRelease.has("canContinue")).isFalse();
+        if (mode == FormalExamPolicy.CompletionMode.LEARNER_CHOICE) assertThat(beforeRelease.has("canFinalize")).isFalse();
+        else assertThat(beforeRelease.path("canFinalize").asText()).isEqualTo("false");
+        assertThat(sql.queryForObject("""
+                SELECT finalization_reason FROM formal_exam_opportunities
+                WHERE assignment_id=UUID_TO_BIN(?) AND participant_id=UUID_TO_BIN(?)
+                """, String.class, reference.assignmentId().toString(), passing.id().toString())).isEqualTo(passingClosure.name());
+
+        clock.at(formalClose());
+        assertThat(readFormalOpportunity(mvc, reference, passing)).isEqualTo(readFormalOpportunity(mvc, reference, failing));
+        assertThat(count("attempt_result_release")).isZero();
+        releaseFormalGrade(publication, pass);
+        releaseFormalGrade(publication, fail);
+        var passed = readFormalOpportunity(mvc, reference, passing);
+        assertThat(passed.path("closure").asText()).isEqualTo(passingClosure.name());
+        assertThat(passed.has("finalizedAt")).isTrue();
+        assertThat(passed.path("currentScoreBasisPoints").asInt()).isEqualTo(8000);
+        var failed = readFormalOpportunity(mvc, reference, failing);
+        assertThat(failed.path("closure").asText()).isEqualTo(Closure.WINDOW_CLOSED.name());
+        assertThat(failed.path("currentScoreBasisPoints").asInt()).isEqualTo(6000);
+    }
+
+    private static JsonNode readFormalOpportunity(MockMvc mvc, Reference reference, AssignmentParticipant participant) throws Exception {
+        authenticate(participant.name());
+        var response = mvc.perform(get("/api/v2/attempts/assignments/{assignmentId}/formal/opportunity", reference.assignmentId())
+                        .param("publicationId", reference.snapshotId().toString())
+                        .param("publicationNumber", Integer.toString(reference.assignmentVersion())))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        return JSON.readTree(response.getContentAsString());
     }
 
     @ParameterizedTest @ValueSource(booleans = {false, true})
@@ -1796,7 +1902,7 @@ class AttemptStartMySqlIntegrationTest {
                 awaitAssignmentLock("result_selection_scope", issuer);
             }
             var correcting = pool.submit(() -> examSelection.projectVersion(correction));
-            awaitAssignmentLock("result_selection_scope", correcting);
+            awaitAssignmentLocks("result_selection_scope", List.of(proofFirst ? invalidator : issuer, correcting));
             release.countDown();
             var observed = issuer.get(20, TimeUnit.SECONDS);
             if (proofFirst) assertThat(observed.orElseThrow().resultId()).isEqualTo(risk.id());
@@ -1964,7 +2070,7 @@ class AttemptStartMySqlIntegrationTest {
         var grade = gradeFormal(randomStarts().startFormalExam(command, true), 16);
         var approved = new uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService.Approval(grade.id(), 1);
         var progress = examOpportunities.read(command.publication());
-        assertThat(progress.finalizedAt()).isNotNull();
+        assertThat(progress.finalizedAt()).isNull();
         assertThat(progress.currentScoreBasisPoints()).isEqualTo(8000);
         assertThat(proof(command.publication(), approved)).isEmpty();
         releaseFormalGrade(publication, grade);
@@ -1975,7 +2081,8 @@ class AttemptStartMySqlIntegrationTest {
         assertThat(proof(command.publication(), approved)).isEmpty();
         var matching = new uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService.Approval(grade.id(), 2);
         var ready = proof(command.publication(), matching).orElseThrow();
-        assertThat(ready.finalizedAt()).isEqualTo(progress.finalizedAt());
+        assertThat(ready.finalizedAt()).isEqualTo(StartClock.INITIAL);
+        assertThat(examOpportunities.read(command.publication()).finalizedAt()).isEqualTo(ready.finalizedAt());
         assertThat(ready.resultId()).isEqualTo(grade.id());
         assertThat(ready.resultVersion()).isEqualTo(2);
         assertThat(ready.releaseVersion()).isEqualTo(1);
@@ -3023,21 +3130,27 @@ class AttemptStartMySqlIntegrationTest {
     }
 
     private static void awaitAssignmentLock(String table, Future<?> waiter) throws Exception {
+        awaitAssignmentLocks(table, List.of(waiter));
+    }
+
+    private static void awaitAssignmentLocks(String table, List<Future<?>> waiters) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
         do {
-            if (waiter.isDone()) {
-                waiter.get();
-                fail("The contender finished before reaching the expected database lock");
+            for (var waiter : waiters) {
+                if (waiter.isDone()) {
+                    waiter.get();
+                    fail("The contender finished before reaching the expected database lock");
+                }
             }
             Integer waiting = admin.queryForObject("""
-                    SELECT COUNT(*) FROM performance_schema.data_lock_waits w
+                    SELECT COUNT(DISTINCT w.REQUESTING_ENGINE_TRANSACTION_ID) FROM performance_schema.data_lock_waits w
                     JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
                     WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME=?
                     """, Integer.class, SCHEMA, table);
-            if (waiting != null && waiting > 0) return;
+            if (waiting != null && waiting >= waiters.size()) return;
             Thread.sleep(20);
         } while (System.nanoTime() < deadline);
-        fail("No database lock wait observed for " + table);
+        fail("Expected " + waiters.size() + " distinct database lock waiters for " + table);
     }
 
     @Test void freshStartUsesCurrentPublicationWhileCommittedReplayKeepsOriginalAfterDraftEditAndRepublish() {

@@ -45,7 +45,7 @@ public class JdbcFormalExamOpportunityRepository implements FormalExamOpportunit
 
     @Override public List<GradedAttempt> grades(Scope scope, UUID publicationId) {
         return sql.query("""
-                SELECT BIN_TO_UUID(g.id) result_id, BIN_TO_UUID(e.scope_id) projected_scope,
+                SELECT BIN_TO_UUID(b.attempt_id) attempt_id, BIN_TO_UUID(g.id) result_id, BIN_TO_UUID(e.scope_id) projected_scope,
                        r.result_id IS NOT NULL officially_released
                 FROM attempt_assignment_start_binding b FORCE INDEX (ix_formal_assignment_participant)
                 JOIN attempt_automatic_result g ON g.attempt_id=b.attempt_id
@@ -55,7 +55,8 @@ public class JdbcFormalExamOpportunityRepository implements FormalExamOpportunit
                     AND b.assignment_version_id=UUID_TO_BIN(:publication)
                 ORDER BY g.created_at, g.id
                 """, parameters(scope).addValue("publication", publicationId.toString()),
-                (r, n) -> new GradedAttempt(uuid(r, "result_id"), uuid(r, "projected_scope"), r.getBoolean("officially_released")));
+                (r, n) -> new GradedAttempt(uuid(r, "attempt_id"), uuid(r, "result_id"),
+                        uuid(r, "projected_scope"), r.getBoolean("officially_released")));
     }
 
     @Override public Outcomes outcomes(Scope scope, UUID publicationId, int passingScore) {

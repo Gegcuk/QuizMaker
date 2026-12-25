@@ -58,6 +58,7 @@ public class FormalExamOpportunityController {
     @Operation(operationId = "readFormalExamOpportunity", summary = "Read the current learner's exam opportunity",
             description = "Requires current start and read access to the exact published assignment. "
                     + "The current score is private and omitted before official release unless earlyScore was explicitly enabled. "
+                    + "Automatic closure evidence and result-dependent action hints are omitted until pass/fail disclosure is permitted. "
                     + "The first-start-relative window cannot restart on a later attempt.")
     public ResponseEntity<OpportunityResponse> read(@PathVariable UUID assignmentId, @RequestParam UUID publicationId,
             @RequestParam @Positive int publicationNumber) {
@@ -102,7 +103,8 @@ public class FormalExamOpportunityController {
     @Schema(name = "FormalExamOpportunity")
     public record OpportunityResponse(CompletionMode completionMode, @NotNull Long remainingAttempts,
             @NotNull Instant closesAt, Instant finalizedAt, Closure closure,
-            boolean canContinue, boolean canFinalize,
+            @Schema(description = "Omitted when availability depends on an undisclosed examination outcome.") Boolean canContinue,
+            @Schema(description = "Omitted when availability depends on an undisclosed examination outcome.") Boolean canFinalize,
             @Schema(minimum = "0", maximum = "10000") Integer currentScoreBasisPoints, RiskOfferResponse riskOffer) {
         @Override public String toString() { return "FormalExamOpportunity[redacted]"; }
     }

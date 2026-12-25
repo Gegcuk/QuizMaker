@@ -13,7 +13,7 @@ public interface FormalExamOpportunityRepository {
     record State(UUID publicationId, UUID firstFormId, Instant firstStartedAt,
                  Instant finalizedAt, Closure closure, UUID finalizeKey) { }
 
-    record GradedAttempt(UUID resultId, UUID projectedScope, boolean officiallyReleased) { }
+    record GradedAttempt(UUID attemptId, UUID resultId, UUID projectedScope, boolean officiallyReleased) { }
     record Outcomes(boolean passingGrade, boolean awaitingGrade, boolean unresolvedResult, boolean unresolvedRisk) { }
     record Offer(UUID id, UUID resultId, long resultVersion, Instant deadline) { }
 

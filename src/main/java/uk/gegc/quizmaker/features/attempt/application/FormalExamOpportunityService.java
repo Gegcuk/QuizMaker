@@ -15,7 +15,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelecti
 public interface FormalExamOpportunityService {
     record RiskOffer(UUID id, Instant deadline) { }
     record Progress(CompletionMode completionMode, Long remainingAttempts, Instant closesAt,
-                    Instant finalizedAt, Closure closure, boolean canContinue, boolean canFinalize,
+                    Instant finalizedAt, Closure closure, Boolean canContinue, Boolean canFinalize,
                     Integer currentScoreBasisPoints, RiskOffer riskOffer) { }
     record Approval(UUID resultId, long resultVersion) { }
     record Proof(UUID assignmentId, UUID publicationId, UUID participantId, Instant finalizedAt,

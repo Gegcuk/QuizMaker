@@ -6,6 +6,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.stream.Collectors;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -241,7 +242,13 @@ public class FormalExamOpportunityServiceImpl implements FormalExamOpportunitySe
         boolean active = facts.starts().stream().anyMatch(a -> a.execution() == RetakeEligibility.Execution.ACTIVE);
         boolean automatic = exam.certificate() != null && exam.certificate().completionMode() == CompletionMode.AUTOMATIC_SUCCESS;
         var outcomes = state == null ? null : opportunities.outcomes(scope, assignment.id(), FormalExamPolicy.RULES.passBasisPoints());
-        boolean awaitingGrade = automatic && outcomes != null && outcomes.awaitingGrade();
+        var submittedIds = facts.starts().stream().filter(a -> a.execution() == RetakeEligibility.Execution.COMPLETED)
+                .map(RetakeEligibility.StartFact::id).toList();
+        var gradedIds = grades.stream().map(GradedAttempt::attemptId).collect(Collectors.toSet());
+        // READ_COMMITTED can see a grade in outcomes that the earlier selection did not see.
+        // Keep the admission gate closed until selection has also observed every submitted attempt.
+        boolean awaitingGrade = automatic && (outcomes != null && outcomes.awaitingGrade()
+                || !gradedIds.containsAll(submittedIds));
         boolean passingGrade = outcomes != null && outcomes.passingGrade();
         if (passingGrade && exam.certificate().riskRetake()) {
             // Risk retakes require earlyScore, so the selected version is visible to this learner.
@@ -250,8 +257,15 @@ public class FormalExamOpportunityServiceImpl implements FormalExamOpportunitySe
                     && selected.basisPoints() >= FormalExamPolicy.RULES.passBasisPoints();
         }
         var closure = closure(state, now, close, active, automatic, passingGrade, assessment.remainingAttempts());
+        // A submitted result can determine the closure even when it is not the learner's current score.
+        var releasedIds = grades.stream().filter(GradedAttempt::officiallyReleased)
+                .map(GradedAttempt::attemptId).collect(Collectors.toSet());
+        boolean passFailRestricted = !submittedIds.isEmpty()
+                && (!exam.release().rule().categories().contains(ResultDisclosure.Category.PASS_FAIL)
+                    || !releasedIds.containsAll(submittedIds));
         return new Snapshot(exam, state, now, close, facts, assessment, active, awaitingGrade,
-                outcomes != null && (outcomes.unresolvedResult() || outcomes.unresolvedRisk()), grades, selected, closure);
+                outcomes != null && (outcomes.unresolvedResult() || outcomes.unresolvedRisk()),
+                passFailRestricted, grades, selected, closure);
     }
 
     private ResultSelection.Reference select(List<GradedAttempt> grades, FormalExamPolicy exam) {
@@ -297,14 +311,24 @@ public class FormalExamOpportunityServiceImpl implements FormalExamOpportunitySe
         var terms = snapshot.exam().certificate();
         boolean canShowScore = snapshot.exam().earlyScore() != null
                 || snapshot.exam().release().rule().categories().contains(ResultDisclosure.Category.TOTAL_SCORE);
-        boolean open = snapshot.closure() == null && snapshot.now().isBefore(snapshot.close());
-        boolean canContinue = open && !snapshot.waitingForAutomaticGrade()
+        boolean learnerClosed = snapshot.closure() == Closure.LEARNER;
+        boolean windowOpen = snapshot.now().isBefore(snapshot.close());
+        boolean continuationAllowedWithoutResult = windowOpen && !learnerClosed
                 && snapshot.assessment().decision().outcome() == RetakeEligibility.Outcome.ALLOW
                 && assignments.evaluateFreshStart(context).outcome() == AssignmentEligibility.Outcome.ALLOW;
-        boolean canFinalize = open && !snapshot.active() && snapshot.state() != null
+        boolean finalizationAllowedWithoutResult = windowOpen && !learnerClosed && !snapshot.active() && snapshot.state() != null
                 && terms != null && terms.completionMode() == CompletionMode.LEARNER_CHOICE;
+        // A visible WINDOW_CLOSED would distinguish a missed pass from an earlier hidden SUCCESS.
+        boolean outcomeVisible = !snapshot.passFailRestricted() || learnerClosed;
+        Boolean canContinue = continuationAllowedWithoutResult
+                && snapshot.passFailRestricted() && terms != null && terms.completionMode() == CompletionMode.AUTOMATIC_SUCCESS
+                ? null : continuationAllowedWithoutResult && snapshot.closure() == null && !snapshot.waitingForAutomaticGrade();
+        Boolean canFinalize = finalizationAllowedWithoutResult
+                && snapshot.passFailRestricted() && snapshot.assessment().remainingAttempts() == 0
+                ? null : finalizationAllowedWithoutResult && snapshot.closure() == null;
         return new Progress(terms == null ? null : terms.completionMode(), snapshot.assessment().remainingAttempts(),
-                snapshot.close(), snapshot.state() == null ? null : snapshot.state().finalizedAt(), snapshot.closure(),
+                snapshot.close(), snapshot.state() == null || !outcomeVisible ? null : snapshot.state().finalizedAt(),
+                outcomeVisible ? snapshot.closure() : null,
                 canContinue, canFinalize, !canShowScore || snapshot.selected() == null ? null : snapshot.selected().basisPoints(), offer);
     }
 
@@ -344,5 +368,6 @@ public class FormalExamOpportunityServiceImpl implements FormalExamOpportunitySe
 
     private record Snapshot(FormalExamPolicy exam, State state, Instant now, Instant close, RetakeEligibility.Facts facts,
                             RetakeEligibility.Assessment assessment, boolean active, boolean waitingForAutomaticGrade,
-                            boolean unresolvedResult, List<GradedAttempt> grades, ResultSelection.Reference selected, Closure closure) { }
+                            boolean unresolvedResult, boolean passFailRestricted, List<GradedAttempt> grades,
+                            ResultSelection.Reference selected, Closure closure) { }
 }

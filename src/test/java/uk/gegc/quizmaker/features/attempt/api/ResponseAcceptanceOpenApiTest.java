@@ -99,8 +99,11 @@ class ResponseAcceptanceOpenApiTest {
             assertThat(finalize.path("operationId").asText()).isEqualTo("finalizeFormalExamOpportunity");
             assertThat(finalize.at("/responses/409/content/application~1problem+json/schema/$ref").asText())
                     .endsWith("/PublicPracticeStartProblem");
-            assertThat(spec.at("/components/schemas/FormalExamOpportunity/properties/currentScoreBasisPoints/maximum").asInt())
-                    .isEqualTo(10_000);
+            var opportunity = spec.at("/components/schemas/FormalExamOpportunity");
+            assertThat(opportunity.at("/properties/currentScoreBasisPoints/maximum").asInt()).isEqualTo(10_000);
+            assertThat(opportunity.at("/properties/canContinue/type").asText()).isEqualTo("boolean");
+            assertThat(opportunity.at("/properties/canFinalize/type").asText()).isEqualTo("boolean");
+            assertThat(opportunity.path("required").toString()).doesNotContain("\"canContinue\"", "\"canFinalize\"");
         }
         mvc.perform(get("/api/v1/api-summary")).andExpect(status().isOk())
                 .andExpect(jsonPath("$.groups[?(@.specUrl == '/v3/api-docs/attempts-v2')]").isNotEmpty());

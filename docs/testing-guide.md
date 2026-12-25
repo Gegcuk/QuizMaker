@@ -25,17 +25,27 @@ the selected result version, official release, completion and all configured cer
 the consuming transaction. A submitted attempt still blocks proof while its result can change
 selection. A risk commitment must settle through its result or a recorded authorized cancellation.
 Automatic completion uses the authoritative passing grade even when the participant cannot see
-the score. Score visibility and certificate proof retain their independent checks.
+the score. A retry stays blocked while the grade is missing from the admission read, including
+when grading commits between that read and the outcome query. Score visibility and certificate
+proof retain their independent checks.
+
+Before official `PASS_FAIL` disclosure, the opportunity response omits the closure reason,
+finalization time and any action hint that would reveal a hidden outcome. A deadline or exhausted
+attempt allowance can still make `canContinue` false independently. An explicit learner
+finalization remains visible. The HTTP regression compares the complete JSON for passing and
+failing learners with the same schedule and attempt allowance, including just before release.
 
 Cold opportunity reads prepare missing projections in bounded SQL batches. The query-count
 regression measures server-side SELECTs for one and four released results, then repeats the same
-reads after projection. The concurrency regression holds actual MySQL locks while proof,
-correction and invalidation contend for the same result scope.
+reads after projection. The concurrency regression holds an actual MySQL result-scope lock and
+verifies that two distinct transactions are waiting before allowing proof, correction or
+invalidation to proceed.
 
 Run the focused MySQL and HTTP tests before the canonical verification gate.
 
 ```shell
 ./mvnw -o test '-Dtest=AttemptStartMySqlIntegrationTest#formalEarlyScoreIsAnExplicitOptInEvenWithoutCertificates+realCertificateRetakesKeepTheComparableFormAndRestoreOnlyTheCurrentRiskPredecessor+certificateFinalizeAndStartSerializeOnTheRealAllowanceGuard+certificateProofRequiresCurrentApprovalAndOfficialReleaseEvenWithAnEarlyScore+automaticExamSuccessClosesAllStartsRegardlessOfEarlyScoreVisibility+certificateProofWaitsForACompletedOrdinaryOrRiskRetakeToBeGradedAndPublished+certificateProofRestoresThePredecessorAfterCommittedAndReplayedTechnicalCancellation+firstFormalReadBatchesSqlAcrossMultipleReleasedResults+certificateProofSerializesWithConcurrentCorrectionAndTechnicalInvalidation,ResponseAcceptanceOpenApiTest,AssignmentDraftOpenApiTest'
+./mvnw -o test '-Dtest=AttemptStartMySqlIntegrationTest#automaticExamStartCannotRaceWithAPassingGrade+formalOpportunityHttpWaitsForOfficialPassFailDisclosure'
 ```
 
 ## Author publication to first Learning review (#1082, stage 1)
