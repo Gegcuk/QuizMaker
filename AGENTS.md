@@ -9,7 +9,8 @@ with the section relevant to the change.
 
 | Work | Read first |
 | --- | --- |
-| Select or refine a GitHub issue | [Issue readiness](docs/github-issue-guide.md#definition-of-ready), the owning issue and current decisions, [decision register](docs/architecture/decision-register.md), [open questions](docs/architecture/open-questions.md), and [issue alignment review](docs/architecture/issue-alignment-review.md) |
+| Select the next GitHub issue | [Delivery Roadmap](docs/architecture/policy-driven-quiz-execution.md#delivery-roadmap), [Near-term dependencies and discussion order](docs/architecture/open-questions.md#near-term-dependencies-and-discussion-order), the owning issue, [decision register](docs/architecture/decision-register.md), and [issue alignment review](docs/architecture/issue-alignment-review.md) |
+| Write or refine a GitHub issue | [GitHub issue-writing guide](docs/github-issue-guide.md) and the applicable [approved decisions](docs/architecture/decision-register.md) |
 | Change a public endpoint or error | [HTTP and OpenAPI](docs/agents.md#http-and-openapi) and its controller, ProblemDetail, and contract-test examples |
 | Change authorization, account security, or secret handling | [Authorization and authentication](docs/agents.md#authorization-and-authentication) and the applicable section of the [known risk register](docs/known-risk-register.md) |
 | Change a service, database path, or migration | [Application services](docs/agents.md#application-services), [persistence and migrations](docs/agents.md#persistence-and-migrations), and the closest feature tests |
@@ -50,7 +51,8 @@ as unverified. For the issue-to-handoff sequence, see the [developer workflow](d
   behind project-owned ports. Use injected clocks for new time-dependent logic.
 - Resolve identity and authority server-side. Check permission, resource ownership, visibility, tenant
   boundary, and organization membership as applicable. Deny missing or ambiguous authority. Keep credentials,
-  tokens, auth headers, and sensitive payloads out of logs, tests, issues, and handoffs.
+  tokens, auth headers, personally identifiable information (PII), and sensitive payloads out of logs,
+  tests, issues, and handoffs.
 - Preserve existing client and data compatibility. Use additive Flyway migrations by default. Give each
   changed public endpoint one discoverable OpenAPI group, named schemas, expected ProblemDetail responses,
   and contract coverage. Compare document revisions with bounded persisted metadata and never rehash

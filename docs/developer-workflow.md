@@ -42,8 +42,8 @@ applicable. Confirm the local serving build and run the affected scenarios again
 ## Deliver and hand off
 
 Follow the [branch and delivery rules](../AGENTS.md#branch-and-deliver).
-Check the candidate diff and verification inputs before publishing. Keep sensitive values and private
-run artifacts out of the diff and the handoff.
+Before publishing, check the candidate diff and verification inputs for secrets, personally identifiable
+information (PII), and sensitive payloads. Keep private run artifacts out of the diff and the handoff.
 
 Explain what the user or operator experiences after the change, using the same example as the proposal
 where possible. Record actual evidence, including applicable failures, skips, and pending activation

@@ -53,7 +53,8 @@ examples by area. Match the closest existing code and tests in the affected feat
   semantics and tested enforcement. Use the same injected clock for token creation, validation, expiry,
   and cleanup. Consult the [known risk register](known-risk-register.md) for auth and security work.
 - Use parameterized structured logging and supported correlation IDs. Keep passwords, tokens, auth headers,
-  secrets, and sensitive payloads out of logs. If session correlation is necessary, use a salted fingerprint.
+  secrets, personally identifiable information (PII), and sensitive payloads out of logs. If session
+  correlation is necessary, use a salted fingerprint.
 - Check the boundaries implicated by the use case, including abuse limits, quotas, audit, redaction,
   upload validation, SSRF protection, idempotency, and replay. Prove the applicable denials and validation
   failures through the supported entry point.
