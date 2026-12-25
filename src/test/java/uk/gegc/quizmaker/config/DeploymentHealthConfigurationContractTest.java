@@ -46,8 +46,10 @@ class DeploymentHealthConfigurationContractTest {
         assertThat(workflow).contains("python3 -B \"$deployment_bundle/rollout_backend.py\" \"$candidate_env\" \"$mysql_container\"");
         assertThat(rollout).contains("PUBLIC_HOST = \"www.quizzence.com\"",
                 "PUBLIC_URL = f\"https://{PUBLIC_HOST}/actuator/health/liveness\"",
-                "probe(next_port, private=True)", "verify_route(next_port, candidate)");
-        assertThat(rollout).doesNotContain("/actuator/health/readiness", "--insecure");
+                "probe(next_port, private=True)", "verify_route(next_port, candidate)",
+                "READINESS_URL = \"" + PRIVATE_READINESS + "\"",
+                "[\"docker\", \"exec\", container, \"curl\"", "READINESS_URL], failure");
+        assertThat(rollout).doesNotContain("https://{PUBLIC_HOST}/actuator/health/readiness", "--insecure");
     }
 
     @Test

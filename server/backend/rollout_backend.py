@@ -18,12 +18,14 @@ PROXY = ("sudo", "-n", "/usr/local/sbin/quizmaker-nginx-rollout")
 PUBLIC_HOST = "www.quizzence.com"
 PUBLIC_URL = f"https://{PUBLIC_HOST}/actuator/health/liveness"
 API_SUMMARY_PATH = "/api/v1/api-summary"
+READINESS_URL = "http://127.0.0.1:8081/actuator/health/readiness"
 SHA = re.compile(r"[a-f0-9]{40}")
 CONTAINER = re.compile(r"[a-f0-9]{64}")
 IMAGE = re.compile(r"sha256:[a-f0-9]{64}")
 HEALTH_ATTEMPTS = 108
 POLL_SECONDS = 5
 PROBE_SECONDS = 15
+READINESS_SECONDS = 10
 
 
 class RolloutError(Exception):
@@ -136,6 +138,8 @@ def probe(port, *, private=False, api=False):
         try:
             proxy("verify", marker, port)
             return
+        except RolloutInterrupted:
+            raise
         except RolloutError:
             if time.monotonic() >= until:
                 raise RolloutError("HTTPS probe did not establish the expected upstream") from None
@@ -149,13 +153,23 @@ def current_workers():
     return dict(line.split() for line in entries)
 
 
-def switch(port, previous_workers):
+def switch(port, previous_workers, *, allow_unobserved=False):
     proxy("switch", port)
+    if previous_workers is None:
+        return False
     until = time.monotonic() + PROBE_SECONDS
     while time.monotonic() < until:
-        accepting = {worker for worker, status in current_workers().items() if status == "active"}
+        try:
+            workers = current_workers()
+        except RolloutInterrupted:
+            raise
+        except RolloutError:
+            if allow_unobserved:
+                return False
+            raise
+        accepting = {worker for worker, status in workers.items() if status == "active"}
         if accepting and accepting.isdisjoint(previous_workers):
-            return
+            return True
         time.sleep(0.2)
     raise RolloutError("Nginx did not confirm a new accepting worker generation")
 
@@ -165,9 +179,11 @@ def remove(container):
     run(["docker", "rm", container], "Could not remove the stopped backend")
 
 
-def wait_for_drain(old_workers):
+def wait_for_drain(old_workers, live_port, live_container):
     stable_workers = None
-    for _ in range(HEALTH_ATTEMPTS):
+    until = time.monotonic() + HEALTH_ATTEMPTS * POLL_SECONDS
+    while time.monotonic() < until:
+        verify_drain_backend(live_port, live_container)
         try:
             workers = current_workers()
         except RolloutInterrupted:
@@ -182,7 +198,7 @@ def wait_for_drain(old_workers):
             return workers
         else:
             stable_workers = workers
-        time.sleep(POLL_SECONDS)
+        time.sleep(min(POLL_SECONDS, max(0, until - time.monotonic())))
     print("Previous Nginx workers are still draining. Backend retained for operator follow-up.", flush=True)
     return None
 
@@ -202,13 +218,47 @@ def remove_if_drained(container, drained_workers):
     print("Backend retirement could not be confirmed. Inspect the retired slot before reuse.", flush=True)
 
 
+def has_ready_route(port, container):
+    return routed_port() == port and port_container(port) == container and ready(container)
+
+
+def verify_private_readiness(container, failure):
+    # Docker may still report healthy until its scheduled readiness checks fail.
+    status = run(["docker", "exec", container, "curl", "--fail", "--silent", "--show-error", "--noproxy", "*",
+                  "--max-time", str(READINESS_SECONDS), "--output", "/dev/null", "--write-out", "%{http_code}",
+                  READINESS_URL], failure, timeout=READINESS_SECONDS + 1)
+    if status != "200":
+        raise RolloutError(failure)
+
+
+def verify_drain_backend(port, container):
+    if not has_ready_route(port, container):
+        raise RolloutError("Live backend identity or readiness changed during Nginx worker drain")
+    verify_private_readiness(container, "Live backend readiness probe failed during Nginx worker drain")
+
+
 def verify_route(port, container):
-    if routed_port() != port or port_container(port) != container or not ready(container):
+    if not has_ready_route(port, container):
         raise RolloutError("Configured route and ready backend do not agree")
     probe(port)
     probe(port, api=True)
-    if routed_port() != port or port_container(port) != container or not ready(container):
+    if not has_ready_route(port, container):
         raise RolloutError("Backend identity or readiness changed during the HTTPS probe")
+
+
+def verify_route_after_reload(port, container):
+    # Without a worker census, the first request may reach the old accepting generation.
+    until = time.monotonic() + PROBE_SECONDS
+    while True:
+        try:
+            verify_route(port, container)
+            return
+        except RolloutInterrupted:
+            raise
+        except RolloutError:
+            if time.monotonic() >= until:
+                raise
+            time.sleep(0.2)
 
 
 def verify_capacity():
@@ -273,7 +323,7 @@ def rollout(release, expected_active, deployment_id, compose, publish_configurat
         switch(next_port, old_workers)
         verify_route(next_port, candidate)
         restore_configuration = publish_configuration()
-        drained_workers = wait_for_drain(old_workers)
+        drained_workers = wait_for_drain(old_workers, next_port, candidate)
         verify_route(next_port, candidate)
     except RolloutError as failure:
         if not switching:
@@ -290,15 +340,29 @@ def rollout(release, expected_active, deployment_id, compose, publish_configurat
             except ConfigurationRestoreError:
                 configuration_recovered = False
         try:
-            candidate_workers = current_workers()
+            try:
+                candidate_workers = current_workers()
+            except RolloutInterrupted:
+                raise
+            except RolloutError:
+                candidate_workers = None
             if port_container(previous_port) != previous or not ready(previous):
                 raise RolloutError("The previous backend cannot be verified for rollback")
-            switch(previous_port, candidate_workers)
-            verify_route(previous_port, previous)
+            verify_private_readiness(previous, "The previous backend did not pass private readiness for rollback")
+            generation_confirmed = switch(previous_port, candidate_workers, allow_unobserved=True)
+            if generation_confirmed:
+                verify_route(previous_port, previous)
+            else:
+                print("Nginx worker drain could not be confirmed. Both backends retained for operator follow-up.",
+                      flush=True)
+                verify_route_after_reload(previous_port, previous)
             if not configuration_recovered:
                 raise RolloutError("Previous restart settings could not be restored")
-            drained_workers = wait_for_drain(candidate_workers)
+            drained_workers = (wait_for_drain(candidate_workers, previous_port, previous)
+                               if generation_confirmed else None)
             verify_route(previous_port, previous)
+            if not generation_confirmed:
+                verify_private_readiness(previous, "The restored backend did not pass final private readiness")
         except RolloutError as rollback_failure:
             raise RolloutError(f"Rollback could not be verified: {rollback_failure}. "
                                "Both backends retained for operator recovery.") from None

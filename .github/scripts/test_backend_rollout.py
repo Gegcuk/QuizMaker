@@ -32,6 +32,8 @@ class RolloutTest(unittest.TestCase):
         self.generation = 1
         self.drain_polled = False
         self.observation_failed = False
+        self.elapsed = 0
+        self.fallback_probes = 0
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -42,15 +44,15 @@ class RolloutTest(unittest.TestCase):
             (self.staged / name).write_text("candidate " + name)
         self.install = Mock(side_effect=self.publish_configuration)
         self.remove = Mock(side_effect=self.remove_container)
-        mocks = patch.multiple(rollout, run=self.command, proxy=Mock(), routed_port=lambda: self.port,
+        mocks = patch.multiple(rollout, run=self.command, proxy=self.proxy, routed_port=lambda: self.port,
                                port_container=self.container, verify_capacity=Mock(), wait_for_ready=Mock(),
                                ready=self.ready, container_state=self.state, probe=self.probe,
-                               current_workers=self.workers, switch=self.switch, remove=self.remove)
+                               current_workers=self.workers, remove=self.remove)
         self.addCleanup(mocks.stop)
         mocks.start()
-        sleep = patch.object(rollout.time, "sleep", side_effect=self.poll_drain)
-        self.addCleanup(sleep.stop)
-        sleep.start()
+        clock = patch.multiple(rollout.time, sleep=self.poll, monotonic=lambda: self.elapsed)
+        self.addCleanup(clock.stop)
+        clock.start()
 
     def command(self, arguments, _operation, **_options):
         if arguments[0] == "bash":
@@ -72,6 +74,18 @@ class RolloutTest(unittest.TestCase):
         if arguments[:3] == ["docker", "container", "inspect"]:
             self.assertEqual(["--format", "{{.HostConfig.RestartPolicy.Name}}", NEW_ID], arguments[3:])
             return "unless-stopped" if self.restart_enabled and self.failure != "restart" else "no"
+        if arguments[:2] == ["docker", "exec"]:
+            container, command = arguments[2:4]
+            self.assertIn(container, (OLD_ID, NEW_ID))
+            self.assertEqual("curl", command)
+            self.assertEqual("http://127.0.0.1:8081/actuator/health/readiness", arguments[-1])
+            if container == NEW_ID and self.drain_polled and self.failure == "private-readiness":
+                raise rollout.RolloutError(_operation)
+            if container == OLD_ID and self.port == 18080 and self.failure == "rollback-private-readiness":
+                raise rollout.RolloutError(_operation)
+            if container == OLD_ID and self.port == 8080 and self.failure == "workers-after-switch-private-readiness":
+                raise rollout.RolloutError(_operation)
+            return "200"
         if arguments[:2] == ["docker", "tag"]:
             self.assertEqual(OLD_IMAGE, arguments[2])
             self.previous_tagged = True
@@ -83,6 +97,8 @@ class RolloutTest(unittest.TestCase):
             return OLD_ID
         if not self.started or (self.previous_tagged and self.failure == "candidate-missing"):
             return None
+        if self.drain_polled and self.failure == "changed-binding":
+            return "e" * 64
         return NEW_ID
 
     def ready(self, container):
@@ -99,27 +115,46 @@ class RolloutTest(unittest.TestCase):
         self.events.append(("private" if private else "api" if api else "external", port))
         if private and self.failure == "candidate":
             raise rollout.RolloutError("candidate HTTPS refused")
-        if not private and port == 18080 and self.failure in {"external", "rollback", "rollback-final"}:
+        if not private and port == 18080 and self.failure in {
+                "external", "rollback", "rollback-final", "rollback-private-readiness",
+                "workers-after-switch", "workers-after-switch-private-readiness"}:
             raise rollout.RolloutError("new external route refused")
         if api and port == 18080 and self.failure == "split-route":
             raise rollout.RolloutError("API still reaches the old upstream")
         if api and port == 18080 and self.drain_polled and self.failure in {"late-https", "rollback-settings"}:
             self.assert_restart_settings("candidate")
             raise rollout.RolloutError("candidate final HTTPS failed")
-        if api and port == 18080 and self.observation_failed and self.failure == "workers-and-https":
+        if api and port == 18080 and self.observation_failed and self.failure in {
+                "workers-and-https", "persistent-workers", "persistent-workers-bad-route"}:
             raise rollout.RolloutError("candidate final HTTPS failed")
         if api and port == 8080 and self.drain_polled and self.failure == "rollback-final":
             raise rollout.RolloutError("restored route final HTTPS failed")
+        if not api and port == 8080 and self.generation == 3 and self.failure in {
+                "persistent-workers", "persistent-workers-bad-route"}:
+            self.fallback_probes += 1
+            if self.fallback_probes == 1 or self.failure == "persistent-workers-bad-route":
+                raise rollout.RolloutError("marked probe has not reached the restored route")
 
     def workers(self):
-        if self.port == 18080 and not self.observation_failed and self.failure in {"workers", "workers-and-https"}:
+        persistent = self.failure in {"persistent-workers", "persistent-workers-bad-route"}
+        first_failure = self.failure in {"workers", "workers-and-https"} and not self.observation_failed
+        if self.port == 18080 and self.install.called and (persistent or first_failure):
             self.observation_failed = True
             raise rollout.RolloutError("worker observation unavailable")
+        if self.port == 18080 and self.failure == "workers-forward-accept":
+            raise rollout.RolloutError("forward worker generation unavailable")
+        if self.port == 8080 and self.generation == 3 and self.failure in {
+                "workers-after-switch", "workers-after-switch-private-readiness"}:
+            raise rollout.RolloutError("worker observation unavailable after rollback reload")
+        if self.port == 18080 and self.failure in {"late-readiness", "private-readiness", "changed-binding"}:
+            return {"1:1": "draining", "2:2": "active"}
         return {f"{self.generation}:{self.generation}": "active"}
 
-    def poll_drain(self, _seconds):
-        self.drain_polled = True
-        self.events.append(("drain", self.port))
+    def poll(self, seconds):
+        self.elapsed += seconds
+        if seconds == rollout.POLL_SECONDS:
+            self.drain_polled = True
+            self.events.append(("drain", self.port))
 
     def publish_configuration(self):
         self.events.append("installed")
@@ -138,7 +173,11 @@ class RolloutTest(unittest.TestCase):
         if self.failure == "remove":
             raise rollout.RolloutError("could not remove inactive container")
 
-    def switch(self, port, _workers):
+    def proxy(self, action, *args):
+        if action == "check":
+            return ""
+        self.assertEqual("switch", action)
+        port, = args
         self.events.append(("switch", port))
         if port == 8080 and self.failure == "rollback":
             raise rollout.RolloutError("restore signal was not confirmed")
@@ -217,8 +256,16 @@ class RolloutTest(unittest.TestCase):
         self.assertIn("Rollback verified", output.getvalue())
 
     def test_candidate_readiness_lost_during_drain_rolls_back_route_and_saved_settings(self):
-        self.assert_final_candidate_failure_rolls_back("late-readiness", "Configured route and ready backend do not agree")
-        self.assertIn(("drain", 18080), self.events)
+        self.assert_final_candidate_failure_rolls_back("late-readiness", "Live backend identity or readiness changed")
+        self.assertEqual(1, self.events.count(("drain", 18080)))
+
+    def test_private_readiness_failure_while_docker_reports_healthy_rolls_back_without_waiting_for_drain(self):
+        self.assert_final_candidate_failure_rolls_back("private-readiness", "Live backend readiness probe failed")
+        self.assertEqual(1, self.events.count(("drain", 18080)))
+
+    def test_candidate_binding_changed_during_drain_rolls_back_without_waiting_for_drain(self):
+        self.assert_final_candidate_failure_rolls_back("changed-binding", "Live backend identity or readiness changed")
+        self.assertEqual(1, self.events.count(("drain", 18080)))
 
     def test_candidate_https_failure_after_drain_rolls_back_route_and_saved_settings(self):
         self.assert_final_candidate_failure_rolls_back("late-https", "candidate final HTTPS failed")
@@ -227,6 +274,68 @@ class RolloutTest(unittest.TestCase):
     def test_candidate_verification_is_mandatory_even_when_worker_observation_fails(self):
         self.assert_final_candidate_failure_rolls_back("workers-and-https", "candidate final HTTPS failed")
         self.assertTrue(self.observation_failed)
+
+    def test_persistent_worker_observation_failure_allows_verified_rollback_without_retirement(self):
+        self.failure = "persistent-workers"
+        output = StringIO()
+        with redirect_stdout(output), self.assertRaisesRegex(rollout.RolloutError, "candidate final HTTPS failed"):
+            self.deploy()
+        self.assertEqual(8080, self.port)
+        self.assert_restart_settings("previous")
+        self.assertEqual(3, self.fallback_probes)
+        self.assertEqual(1, self.events.count(("switch", 8080)))
+        self.remove.assert_not_called()
+        self.assertIn("Nginx worker drain could not be confirmed", output.getvalue())
+        self.assertIn("Rollback verified", output.getvalue())
+
+    def test_worker_observation_failure_after_rollback_reload_still_checks_https_and_retains_both(self):
+        self.failure = "workers-after-switch"
+        with self.assertRaisesRegex(rollout.RolloutError, "new external route refused"):
+            self.deploy()
+        self.assertEqual(8080, self.port)
+        self.assertEqual(1, self.events.count(("switch", 8080)))
+        self.assertEqual([("external", 8080), ("api", 8080)] * 2, self.events[-4:])
+        self.remove.assert_not_called()
+
+    def test_rollback_requires_private_readiness_even_when_previous_container_reports_healthy(self):
+        self.failure = "rollback-private-readiness"
+        with self.assertRaisesRegex(rollout.RolloutError,
+                "Rollback could not be verified: The previous backend did not pass private readiness for rollback"):
+            self.deploy()
+        self.assertEqual(18080, self.port)
+        self.assertNotIn(("switch", 8080), self.events)
+        self.remove.assert_not_called()
+
+    def test_worker_observation_failure_requires_final_private_readiness_before_confirming_rollback(self):
+        self.failure = "workers-after-switch-private-readiness"
+        output = StringIO()
+        with redirect_stdout(output), self.assertRaisesRegex(rollout.RolloutError,
+                "Rollback could not be verified: The restored backend did not pass final private readiness"):
+            self.deploy()
+        self.assertEqual(8080, self.port)
+        self.assertEqual([("external", 8080), ("api", 8080)] * 2, self.events[-4:])
+        self.assertNotIn("Rollback verified", output.getvalue())
+        self.remove.assert_not_called()
+
+    def test_forward_switch_still_requires_a_confirmed_worker_generation(self):
+        self.failure = "workers-forward-accept"
+        with self.assertRaisesRegex(rollout.RolloutError, "forward worker generation unavailable"):
+            self.deploy()
+        self.assertEqual(8080, self.port)
+        self.install.assert_not_called()
+        self.assertNotIn(("api", 18080), self.events)
+        self.remove.assert_not_called()
+
+    def test_worker_observation_failure_cannot_mask_an_unverified_restored_route(self):
+        self.failure = "persistent-workers-bad-route"
+        output = StringIO()
+        with patch.object(rollout, "PROBE_SECONDS", 1), redirect_stdout(output), self.assertRaisesRegex(
+                rollout.RolloutError, "Rollback could not be verified: marked probe has not reached the restored route"):
+            self.deploy()
+        self.assertEqual(8080, self.port)
+        self.assert_restart_settings("previous")
+        self.assertNotIn("Rollback verified", output.getvalue())
+        self.remove.assert_not_called()
 
     def test_failed_final_restored_route_probe_reports_unverified_rollback_and_retains_both(self):
         self.failure = "rollback-final"
@@ -295,24 +404,27 @@ class BoundaryTest(unittest.TestCase):
         original = {"10:123": "active"}
         active = {"10:456": "active"}
         with patch.object(rollout, "current_workers", side_effect=[{"10:123": "draining"}, active, active, active]), \
+                patch.object(rollout, "verify_drain_backend"), \
                 patch.object(rollout, "remove") as remove, \
                 patch.object(rollout.time, "sleep") as pause:
-            drained = rollout.wait_for_drain(original)
+            drained = rollout.wait_for_drain(original, 18080, NEW_ID)
             rollout.remove_if_drained(OLD_ID, drained)
         self.assertEqual([call(rollout.POLL_SECONDS)] * 2, pause.call_args_list)
         remove.assert_called_once_with(OLD_ID)
 
     def test_intervening_reload_generations_are_protected_during_switch_and_rollback(self):
-        for retired in (OLD_ID, NEW_ID):
+        for retired, live_port, live in ((OLD_ID, 18080, NEW_ID), (NEW_ID, 8080, OLD_ID)):
             with self.subTest(retired=retired):
                 active = {"12:345": "active"}
                 observed = [active | {"11:234": "draining"}, active, active, active]
                 with patch.object(rollout, "current_workers", side_effect=observed), \
+                        patch.object(rollout, "verify_drain_backend") as verify, \
                         patch.object(rollout, "remove") as remove, \
                         patch.object(rollout.time, "sleep") as pause:
-                    drained = rollout.wait_for_drain({"10:123": "active"})
+                    drained = rollout.wait_for_drain({"10:123": "active"}, live_port, live)
                     rollout.remove_if_drained(retired, drained)
                 self.assertEqual([call(rollout.POLL_SECONDS)] * 2, pause.call_args_list)
+                self.assertEqual([call(live_port, live)] * 3, verify.call_args_list)
                 remove.assert_called_once_with(retired)
 
     def test_worker_change_during_live_probe_prevents_removal(self):
@@ -324,11 +436,27 @@ class BoundaryTest(unittest.TestCase):
 
     def test_unverified_worker_state_never_stops_backend(self):
         with patch.object(rollout, "current_workers", side_effect=rollout.RolloutError("unavailable")), \
+                patch.object(rollout, "verify_drain_backend"), \
                 patch.object(rollout, "remove") as remove:
-            drained = rollout.wait_for_drain({"10:123": "active"})
+            drained = rollout.wait_for_drain({"10:123": "active"}, 18080, NEW_ID)
             self.assertIsNone(drained)
             rollout.remove_if_drained(OLD_ID, drained)
         remove.assert_not_called()
+
+    def test_readiness_probe_duration_does_not_extend_worker_drain_budget(self):
+        now = 0
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        with patch.object(rollout, "HEALTH_ATTEMPTS", 3), \
+                patch.object(rollout.time, "monotonic", side_effect=lambda: now), \
+                patch.object(rollout.time, "sleep", side_effect=advance), \
+                patch.object(rollout, "verify_drain_backend", side_effect=lambda *_: advance(3)) as verify, \
+                patch.object(rollout, "current_workers", return_value={"10:123": "draining", "11:456": "active"}):
+            self.assertIsNone(rollout.wait_for_drain({"10:123": "active"}, 18080, NEW_ID))
+        self.assertEqual(3 * rollout.POLL_SECONDS, now)
+        self.assertEqual(2, verify.call_count)
 
     def test_failed_install_restores_original_restart_files(self):
         with tempfile.TemporaryDirectory() as directory:

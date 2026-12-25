@@ -61,7 +61,7 @@ class ProductionFlywayConfigurationTest {
         int candidateHealth = rollout.indexOf("wait_for_ready(candidate)");
         int routeSwitch = rollout.indexOf("switch(next_port, old_workers)");
         int routeVerification = rollout.indexOf("verify_route(next_port, candidate)");
-        int drain = rollout.indexOf("drained_workers = wait_for_drain(old_workers)");
+        int drain = rollout.indexOf("drained_workers = wait_for_drain(old_workers, next_port, candidate)");
         int finalRouteVerification = rollout.indexOf("verify_route(next_port, candidate)", drain);
         int healthyBackendRetirement = rollout.indexOf("remove_if_drained(previous, drained_workers)");
 
