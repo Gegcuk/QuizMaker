@@ -91,7 +91,8 @@ examples by area. Match the closest existing code and tests in the affected feat
 - Default associations to LAZY, keep both sides of managed relationships consistent, fetch what the
   use case needs inside its transaction, and avoid relying on OSIV to load relationships. Use `@Version`
   where concurrent edits require optimistic locking. Prefer value objects for domain concepts, explicitly
-  define entity equality, and avoid Lombok `@Data` on entities. Use `Optional` as a return type.
+  define entity equality, and avoid Lombok `@Data` on entities. Use `Optional` only as a return type.
+  Keep it out of fields and parameters.
 - Audit each touched JPA list, aggregate, mapper, and serialization path. With realistic multiple parents
   and children, capture SQL or assert a bounded statement count across fixture sizes. A fetch annotation
   alone cannot prove query behavior. Verify applicable index use, rows read, and execution plans where
@@ -140,8 +141,8 @@ examples by area. Match the closest existing code and tests in the affected feat
 ## Attempts and scoring
 
 Use the [execution architecture and its feature evidence](architecture/policy-driven-quiz-execution.md).
-Model scoring in the domain with deterministic rules and versioned inputs. Preserve captured revisions,
-approved lifecycles, and compatibility boundaries. Follow the feature transaction and lock order in
+Keep domain scoring deterministic and free of I/O. Supply versioned inputs from the application boundary.
+Preserve captured revisions, approved lifecycles, and compatibility boundaries. Follow the feature transaction and lock order in
 start, resume, submit, and result changes. Reuse the
 [canonical start integration tests](../src/test/java/uk/gegc/quizmaker/features/attempt/start/AttemptStartMySqlIntegrationTest.java)
 for guidance on real writes, replay, conflicts, and rollback.

@@ -24,13 +24,17 @@ Evaluate code dependencies, deployment dependencies, and local resource ownershi
 | --- | --- |
 | Independent PR or CI still running | Plan against the integration ref. After approval, refresh it and start when the primary checkout is available. |
 | Merged prerequisite awaiting deployment | Proceed if the next issue is independent of an applied migration, deployed contract, rollout state, or release ordering. |
-| Required code exists only on an unmerged branch | Prefer another ready issue and identify the missing prerequisite. Stack work only with explicit approval. |
+| Verified documentation-only change | Record deployment as not applicable for that revision. Use the refreshed integration ref for independent work. |
+| Required code exists only on an unmerged branch | Prefer another ready issue and identify the missing prerequisite. Follow the [branch rules](../AGENTS.md#branch-and-deliver) if considering a stacked branch. |
 | Another task owns the checkout, index, build output, database, or Postman stack | Plan read-only against explicit refs. Coordinate use of the occupied resource before implementation or verification. |
 | Prior CI or deployment failed | Determine the impact on the base, contract, and verification. Continue independent work where safe. |
 
 Check deployment when requested or when it affects readiness. Trace the merged PR and SHA through target
 ancestry, the triggering CI revision, the artifact, and the rollout evidence. For `workflow_run`, use the
-triggering run's `head_sha`. Report CI success, deployment, and feature activation as separate facts.
+triggering run's `head_sha`. Report CI success, deployment, and feature activation as separate facts. For a
+documentation-only revision, verify the [CI classification and expected skip](testing-guide.md#documentation-only-pull-requests-and-pushes).
+For other skips, use the workflow evidence to establish the release state and any unresolved dependency.
+Pending, failed, or unknown delivery blocks only work that depends on the missing evidence.
 
 ### Evaluate candidates
 
@@ -46,7 +50,7 @@ triggering run's `head_sha`. Report CI success, deployment, and feature activati
   PR, branch, or chat. Resolve material ownership uncertainty. Compare up to three serious backend candidates
   by impact, urgency, readiness, downstream value, roadmap order, and reviewability. Recommend one and
   explain why it is timely. If none is ready, report specific blockers and the needed refinements. Keep
-  selection read-only. Change backlog entries only when requested.
+  selection read-only.
 
 ### Propose the outcome
 
@@ -63,12 +67,10 @@ Keep the proposal and in-scope review corrections in the same issue conversation
 6. Identify affected contracts, compatibility, activation limits, and owned follow-ups.
 7. Map each acceptance criterion and material risk to evidence. Name reusable tests and applicable Postman checks.
 
-Ask the owner to confirm the problem and solution before editing files or switching branches. Apply the
-[task and policy approval rules](../AGENTS.md#agree-on-the-work). Surface public contract, data, dependency,
-security, infrastructure, and cross-feature changes that need a decision. Where options matter, present two
-or three mutually exclusive choices, their consequences, a recommendation, and a realistic example. Batch
-independent decisions. After approval, refresh the base and mutable prerequisites, recheck checkout ownership,
-and continue within the approved scope. If a new decision is required, pause the work that depends on it.
+Apply the [task and policy approval rules](../AGENTS.md#agree-on-the-work). Surface public contract, data,
+dependency, security, infrastructure, and cross-feature changes that need a decision. Batch independent
+questions. After approval, refresh the base and mutable prerequisites, recheck checkout ownership, and
+continue within the approved scope. If a new decision is required, pause the work that depends on it.
 
 ### Plan evidence for material risks
 

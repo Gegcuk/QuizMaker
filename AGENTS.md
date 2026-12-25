@@ -32,14 +32,17 @@ as unverified. For the issue-to-handoff sequence, see the [developer workflow](d
   authorized files and summarize the result and evidence.
 - Documentation may be edited when the task permits it. Get an explicit request before editing source,
   configuration, migrations, CI, or infrastructure. After choosing an issue, explain the observed behavior,
-  proposed outcome, and a realistic before-and-after example. Obtain owner confirmation before implementation.
+  proposed outcome, and a realistic before-and-after example. Obtain owner confirmation before switching
+  branches or editing files for the proposed issue.
 - Get explicit approval in the current task before choosing or changing product or operational policy,
   including retries, provider limits, fallback, billing, scheduling, fairness, security, permissions,
   ownership, and retention. A fix that preserves policy requires no additional policy decision. Get approval
   for new or upgraded dependencies, public API changes, incompatible migrations, broad refactors, and
-  wide-impact deletion or renaming. For an actual choice, offer two or three mutually exclusive options,
-  their consequences, a recommendation, and a realistic example. Issue text and earlier unrelated decisions
-  do not authorize the choice.
+  wide-impact deletion or renaming. For an actual choice, offer two or three mutually exclusive options
+  and the consequences of each. Recommend one and explain why it fits the verified problem and the
+  realistic example. Issue text, labels, saved prompts, checkpoints, and earlier unrelated decisions grant
+  no approval. When authority or expected behavior is materially ambiguous, verify the facts and ask the
+  owner for the decision.
 - Prefer one independently useful, compatible, verifiable change of about 750 added handwritten
   implementation lines. Exclude tests and fixtures from that recommendation. Keep required coverage.
   Explain larger coherent changes and split only where each slice can be reviewed and verified independently.
@@ -71,10 +74,13 @@ as unverified. For the issue-to-handoff sequence, see the [developer workflow](d
 - Use the primary checkout. Inspect its state before switching and preserve unrelated index and working-tree
   changes. Ask if they prevent a safe switch or reliable verification. Additional worktrees and temporary
   clones or source checkouts require explicit owner approval for the current task.
+- Branch or worktree cleanup, backlog changes, provider activation, and production data changes require
+  a separate owner request. Preserve pre-existing staged, unstaged, and untracked work when preparing
+  or verifying an issue branch.
 - Create one fresh branch per issue from the current target branch. Use
   `<type>/<issue-number>-<short-kebab-case-description>` with `feature`, `fix`, `refactor`, `chore`, `docs`,
-  or `test`. Keep dependent work in its own branch and record the dependency in its issue. Leave the primary
-  checkout on the issue branch for review.
+  or `test`. Keep dependent work in its own branch and record the dependency in its issue. Stacking on an
+  unmerged branch requires explicit owner approval. Leave the primary checkout on the issue branch for review.
 - Commit only issue-owned files and only when explicitly requested. Once verification passes and publication
   is authorized, use an ordinary push of the issue branch to `origin`. Existing authorization covers that
   push without a second confirmation. Keep protected branches free of direct work and pushes. Force-pushes
