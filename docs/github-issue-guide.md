@@ -173,8 +173,7 @@ Every setup or operational issue must be executable by the project owner without
 - One issue, one branch. Never work directly on `main` or `master`.
 - Name branches by intent and issue number: `feature/123-record-local-activity`, `fix/167-prevent-duplicate-upload`, `refactor/204-extract-route-policy`, or `chore/219-upgrade-testcontainers`.
 - Use Conventional Commits, for example `feat(activity): persist local recording checkpoints`.
-- Keep commits local until the project owner reviews the work and explicitly instructs a push.
-- AI agents must not push, create/merge pull requests, deploy, or alter production outside an explicit user instruction.
+- Follow the [repository's branch and delivery rules](../AGENTS.md#branch-and-deliver) for commit authorization and publication of a verified issue branch.
 
 ## Bug-Specific Evidence
 
