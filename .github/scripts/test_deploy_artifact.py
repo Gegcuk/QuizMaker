@@ -293,34 +293,38 @@ sys.exit(response.get('status', 0))
             root = Path(directory)
             backend = root / "server" / "backend"
             (backend / "mysql-init").mkdir(parents=True)
-            for name in ("docker-compose.yml", "Dockerfile", "application-prod.properties", "rollout_backend.py",
-                         "release_storage.py"):
-                (backend / name).touch()
-            scripts = root / ".github" / "scripts"
-            scripts.mkdir(parents=True)
-            (scripts / "read_active_backend_release.sh").touch()
-            (scripts / "write_backend_environment.py").touch()
+            for name in ("docker-compose.yml", "Dockerfile", "application-prod.properties", "rollout_backend.py"):
+                (backend / name).write_text("source revision " + name)
+            self.assertFalse((backend / "release_storage.py").exists())
+            workflow_checkout = HELPER.parents[2]
+            runner = root / "runner"
+            runner.mkdir()
+            stage = subprocess.run(["bash", "-e", "-c", deployment_shell_step("Stage deployment tooling")],
+                                   cwd=workflow_checkout, env={"PATH": os.defpath, "RUNNER_TEMP": str(runner)},
+                                   capture_output=True, timeout=10)
+            self.assertEqual(0, stage.returncode, stage.stderr)
             artifacts = root / "deployment-artifact"
             artifacts.mkdir()
             jar = artifacts / "QuizMaker-fixture.jar"
             jar.write_bytes(b"fixture jar payload")
             image_jar = root / "image-build" / jar.name
-            guard_script = root / "verify_production_mysql.py"
-            guard_script.write_bytes(b"fixture production MySQL guard")
-            bundled_guard = root / "deployment" / guard_script.name
+            staged_tools = runner / "backend-deploy-tools"
+            bundled_guard = root / "deployment" / "verify_production_mysql.py"
             for outcome in ("skipped", "failure", "cancelled", "success"):
                 with self.subTest(outcome=outcome):
                     result = subprocess.run(["bash", "-e", "-c", command], cwd=root, capture_output=True,
                                             env={"PATH": os.defpath, "DOWNLOAD_OUTCOME": outcome,
-                                                 "RUNNER_TEMP": str(root)}, timeout=10)
+                                                 "RUNNER_TEMP": str(runner)}, timeout=10)
                     if outcome == "success":
                         self.assertEqual(0, result.returncode, result.stderr)
                         self.assertEqual(jar.read_bytes(), image_jar.read_bytes())
-                        self.assertEqual(guard_script.read_bytes(), bundled_guard.read_bytes())
-                        self.assertTrue((root / "deployment" / "rollout_backend.py").is_file())
-                        self.assertTrue((root / "deployment" / "release_storage.py").is_file())
-                        self.assertTrue((root / "deployment" / "read_active_backend_release.sh").is_file())
-                        self.assertTrue((root / "deployment" / "write_backend_environment.py").is_file())
+                        for name in ("verify_production_mysql.py", "rollout_backend.py", "release_storage.py",
+                                     "read_active_backend_release.sh", "write_backend_environment.py"):
+                            self.assertEqual((staged_tools / name).read_bytes(),
+                                             (root / "deployment" / name).read_bytes())
+                        for name, destination in (("docker-compose.yml", "deployment"), ("Dockerfile", "image-build"),
+                                                  ("application-prod.properties", "image-build")):
+                            self.assertEqual((backend / name).read_bytes(), (root / destination / name).read_bytes())
                     else:
                         self.assertEqual(1, result.returncode, result.stderr)
                         self.assertFalse(image_jar.exists())
@@ -337,7 +341,7 @@ sys.exit(response.get('status', 0))
         self.assertTrue(subdirectory.strip("/"), "SCP would overwrite production configuration before preflight")
         rollout = deployment_step("Roll out CI-verified backend")
         script = textwrap.dedent(rollout.split("          script: |\n", 1)[1])
-        script = script.split('release_image="quizmaker-backend:', 1)[0]
+        script = script.split('build_image="quizmaker-backend:', 1)[0]
         script = re.sub(r"\$\{\{[^}]+}}", "fixture", script)
         script = script.replace(f"cd {server_root}", 'cd "$TEST_ROOT"')
 
@@ -361,7 +365,8 @@ current_env, candidate_env, candidate_compose = map(Path, sys.argv[1:])
 assert current_env.read_bytes() == b'COMPOSE_FILE=docker-compose.yml:cutover.yml\\n'
 assert Path('docker-compose.yml').read_bytes() == b'original production Compose\\n'
 assert candidate_compose.read_bytes() == b'new Compose\\n'
-assert candidate_env.read_text().startswith('BACKEND_IMAGE="quizmaker-backend:')
+assert candidate_env.read_text().startswith('BACKEND_IMAGE="quizmaker-backend:build-' + os.environ['RELEASE_SHA']
+                                            + '-' + os.environ['DEPLOYMENT_ID'] + '"')
 assert 'DB_USERNAME="isolated-fixture"' in candidate_env.read_text()
 assert not any(name.startswith('QM_DEPLOY_') for name in os.environ)
 if os.environ['GUARD_DECISION'] == 'reject':
@@ -420,8 +425,8 @@ print('1' * 64, 'running')
         self.assertIn("id: artifact-cleanup\n        if: success() && "
                       "steps.artifact-download.outcome == 'success' && steps.rollout.outcome == 'success'\n"
                       "        continue-on-error: true", deploy)
-        steps = ["deploy_artifact.py select", "Download CI-tested backend artifact",
-                 "Prepare deployment bundle", "Roll out CI-verified backend", "deploy_artifact.py cleanup",
+        steps = ['deploy_artifact.py" select', "Download CI-tested backend artifact",
+                 "Prepare deployment bundle", "Roll out CI-verified backend", 'deploy_artifact.py" cleanup',
                  "Summarize backend artifact and rollout"]
         positions = [deploy.index(step) for step in steps]
         self.assertEqual(sorted(positions), positions)

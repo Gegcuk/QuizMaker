@@ -39,9 +39,14 @@ read -r running image_id image_ref extra <<< "$identity"
   || fail 'Invalid running container identity.'
 
 release_ref='^quizmaker-backend:([a-f0-9]{40})$'
+build_ref='^quizmaker-backend:build-([a-f0-9]{40})-[0-9]+-[0-9]+$'
 configured_revision=''
+managed_build=false
 if [[ "$image_ref" =~ $release_ref ]]; then
   configured_revision=${BASH_REMATCH[1]}
+elif [[ "$image_ref" =~ $build_ref ]]; then
+  configured_revision=${BASH_REMATCH[1]}
+  managed_build=true
 elif [[ ! "$image_ref" =~ ^quizmaker-backend:rollback-([a-f0-9]{12}|[a-f0-9]{40})$ ]]; then
   fail 'The running container does not use a managed backend image.'
 fi
@@ -49,6 +54,7 @@ fi
 revision=$(docker image inspect --format '{{if .Config.Labels}}{{index .Config.Labels "org.opencontainers.image.revision"}}{{end}}' \
   "$image_id" 2>/dev/null) || fail 'Could not inspect the running image.'
 if [[ -z "$revision" ]]; then
+  [[ "$managed_build" == false ]] || fail 'The managed build has no verified release SHA.'
   # Images created before the revision label can retain original SHA tags alongside rollback tags.
   tags=$(docker image inspect --format '{{range .RepoTags}}{{println .}}{{end}}' "$image_id" 2>/dev/null) \
     || fail 'Could not inspect release tags on the running image.'

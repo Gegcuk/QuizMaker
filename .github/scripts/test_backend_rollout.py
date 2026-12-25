@@ -21,6 +21,7 @@ OLD_ID = "c" * 64
 NEW_ID = "d" * 64
 OLD_IMAGE = "sha256:" + "1" * 64
 NEW_IMAGE = "sha256:" + "2" * 64
+BUILD_REF = rollout.storage.build_tag(RELEASE, "1-1")
 
 
 class RolloutTest(unittest.TestCase):
@@ -28,6 +29,7 @@ class RolloutTest(unittest.TestCase):
         self.port = 8080
         self.started = False
         self.previous_tagged = False
+        self.alias_updates = []
         self.restart_enabled = False
         self.events = []
         self.failure = None
@@ -64,7 +66,11 @@ class RolloutTest(unittest.TestCase):
         if arguments[0] == "bash":
             return f"QUIZMAKER_ACTIVE_RELEASE={self.previous_revision}"
         if arguments[:3] == ["docker", "image", "inspect"]:
-            return RELEASE
+            self.assertEqual(BUILD_REF, arguments[-1])
+            return f"{NEW_IMAGE} {RELEASE}"
+        if arguments[:3] == ["docker", "image", "ls"]:
+            self.assertEqual(f"quizmaker-backend:{RELEASE}", arguments[-1])
+            return OLD_IMAGE if self.previous_revision == RELEASE else ""
         if "--config-preflight" in arguments:
             if self.failure == "config":
                 raise rollout.RolloutError("configuration refused")
@@ -96,10 +102,17 @@ class RolloutTest(unittest.TestCase):
                 raise rollout.RolloutError(operation)
             return "200"
         if arguments[:2] == ["docker", "tag"]:
-            self.assertEqual([OLD_IMAGE, f"quizmaker-backend:rollback-{RELEASE}"], arguments[2:])
-            self.previous_tagged = True
-            if self.failure == "pre-switch-database":
-                self.database_unavailable = NEW_ID
+            if arguments[-1] == f"quizmaker-backend:rollback-{RELEASE}":
+                self.assertEqual(OLD_IMAGE, arguments[2])
+                self.previous_tagged = True
+                if self.failure == "pre-switch-database":
+                    self.database_unavailable = NEW_ID
+                return ""
+            self.assertEqual((NEW_ID, ("api", 18080)), self.readiness_checks[-1])
+            self.assertTrue(self.install.called)
+            self.alias_updates.append(arguments[2:])
+            if self.failure == "alias-promotion":
+                raise rollout.RolloutError(operation)
             return ""
         self.fail("Unexpected rollout operation")
 
@@ -119,8 +132,9 @@ class RolloutTest(unittest.TestCase):
                     or (self.drain_polled and self.failure == "late-readiness"))
 
     def state(self, container):
-        image, revision = (OLD_IMAGE, PREVIOUS) if container == OLD_ID else (NEW_IMAGE, RELEASE)
-        return [image, f"quizmaker-backend:{revision}", "true", "healthy"]
+        image, ref = (OLD_IMAGE, f"quizmaker-backend:{self.previous_revision}") if container == OLD_ID else (
+            NEW_IMAGE, BUILD_REF)
+        return [image, ref, "true", "healthy"]
 
     def probe(self, port, *, private=False, api=False):
         self.events.append(("private" if private else "api" if api else "external", port))
@@ -217,14 +231,39 @@ class RolloutTest(unittest.TestCase):
         self.record_storage.assert_called_once_with(rollout.storage.Release(PREVIOUS, OLD_IMAGE),
                                                    rollout.storage.Release(RELEASE, NEW_IMAGE),
                                                    18080, NEW_ID, True)
+        self.assertEqual([[NEW_IMAGE, f"quizmaker-backend:{RELEASE}"]], self.alias_updates)
 
     def test_same_release_does_not_repoint_an_existing_rollback_tag(self):
         self.previous_revision = RELEASE
         self.deploy()
         self.assertFalse(self.previous_tagged)
+        self.assertEqual([[OLD_IMAGE, rollout.storage.retained_tag(RELEASE, OLD_IMAGE)],
+                          [NEW_IMAGE, f"quizmaker-backend:{RELEASE}"]], self.alias_updates)
         self.record_storage.assert_called_once_with(rollout.storage.Release(RELEASE, OLD_IMAGE),
                                                    rollout.storage.Release(RELEASE, NEW_IMAGE),
                                                    18080, NEW_ID, True)
+
+    def test_failed_same_release_after_switch_never_repoints_the_restart_alias(self):
+        self.previous_revision = RELEASE
+        self.failure = "candidate-final-database"
+        with self.assertRaisesRegex(rollout.RolloutError, "final private readiness"):
+            self.deploy()
+        self.assertEqual(8080, self.port)
+        self.assert_restart_settings("previous")
+        self.assertIn(("switch", 18080), self.events)
+        self.assertEqual([], self.alias_updates)
+        self.record_storage.assert_not_called()
+
+    def test_failed_alias_publication_keeps_the_verified_build_serving(self):
+        self.failure = "alias-promotion"
+        output = StringIO()
+        with redirect_stdout(output):
+            self.deploy()
+        self.assertEqual(18080, self.port)
+        self.assert_restart_settings("candidate")
+        self.assertIn("Backend release alias update warning", output.getvalue())
+        self.remove.assert_called_once_with(OLD_ID)
+        self.record_storage.assert_called_once()
 
     def test_refused_configuration_never_starts_candidate_or_changes_route(self):
         self.failure = "config"

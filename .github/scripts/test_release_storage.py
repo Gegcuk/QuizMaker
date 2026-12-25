@@ -89,7 +89,7 @@ class StoragePreviewTest(unittest.TestCase):
         self.fail("Preview attempted an unexpected Docker operation")
 
     def test_lists_each_image_once_and_protects_every_ambiguous_or_live_reference(self):
-        report = storage.preview(self.verified, self.docker)
+        report = storage.preview(self.verified, C.tag, self.docker)
         self.assertEqual([{"image": A.image, "release_tags": sorted([A.tag, B.rollback_tag])}],
                          report["eligible"])
         protected = {item["image"]: item["reasons"] for item in report["protected"]}
@@ -101,13 +101,13 @@ class StoragePreviewTest(unittest.TestCase):
         self.assertEqual(["ambiguous-release"], protected[ALIASED.image])
         self.assertEqual(6, report["protected_count"])
         self.assertEqual(1, report["eligible_count"])
-        self.assertEqual(report, storage.preview(self.verified, self.docker))
+        self.assertEqual(report, storage.preview(self.verified, C.tag, self.docker))
         self.assertNotIn("private-project", json.dumps(report))
         self.assertNotIn("local-unrecognized", json.dumps(report))
 
     def test_digest_reference_protects_an_image_even_without_an_extra_tag(self):
         self.images[A.image][2].append("private-project@sha256:" + "1" * 64)
-        report = storage.preview(self.verified, self.docker)
+        report = storage.preview(self.verified, C.tag, self.docker)
         self.assertEqual([], report["eligible"])
         self.assertNotIn("private-project", json.dumps(report))
 
@@ -115,7 +115,7 @@ class StoragePreviewTest(unittest.TestCase):
         self.images[B.image][1].remove(C.rollback_tag)
         self.images[C.image][1].append(C.rollback_tag)
         with self.assertRaisesRegex(storage.StorageError, "disagree"):
-            storage.preview(self.verified, self.docker)
+            storage.preview(self.verified, C.tag, self.docker)
 
     def test_drift_during_inventory_cannot_produce_candidates(self):
         before = storage.snapshot(self.docker)
@@ -123,11 +123,40 @@ class StoragePreviewTest(unittest.TestCase):
         after = storage.snapshot(self.docker)
         with patch.object(storage, "snapshot", side_effect=[before, after]):
             with self.assertRaisesRegex(storage.StorageError, "changed during preview"):
-                storage.preview(self.verified, self.docker)
+                storage.preview(self.verified, C.tag, self.docker)
+
+    def test_rebuilt_revision_remains_visible_by_image_id_without_its_release_alias(self):
+        retired_build = storage.Release(C.revision, release("9").image)
+        retired_tag = storage.build_tag(C.revision, "12-1")
+        live_tag = storage.build_tag(C.revision, "12-2")
+        retained = storage.retained_tag(C.revision, C.image)
+        self.images[C.image][1].append(retained)
+        self.images[retired_build.image] = [retired_build.image, [retired_tag], [], C.revision]
+        self.images[REBUILT_C.image] = [REBUILT_C.image, [live_tag], [], C.revision]
+        self.containers["a" * 64] = REBUILT_C.image
+
+        verified = storage.VerifiedReleases(REBUILT_C, B)
+        # Preview still works if publishing the optional release alias failed.
+        first = storage.preview(verified, live_tag, self.docker)
+        self.assertIn({"image": C.image, "release_tags": sorted([C.tag, retained])}, first["eligible"])
+        self.images[C.image][1].remove(C.tag)
+        self.images[REBUILT_C.image][1].append(C.tag)
+        report = storage.preview(verified, live_tag, self.docker)
+        eligible = {item["image"]: item["release_tags"] for item in report["eligible"]}
+        self.assertEqual([retained], eligible[C.image])
+        self.assertEqual([retired_tag], eligible[retired_build.image])
+        self.assertNotIn(REBUILT_C.image, eligible)
+
+    def test_managed_build_tags_without_a_matching_label_are_protected(self):
+        self.images[A.image] = [A.image, [storage.build_tag(A.revision, "12-1")], [], None]
+        report = storage.preview(self.verified, C.tag, self.docker)
+        protected = {item["image"]: item["reasons"] for item in report["protected"]}
+        self.assertEqual(["ambiguous-release"], protected[A.image])
 
     def test_failed_inventory_does_not_change_verified_rollout_result(self):
         output = StringIO()
         with (patch.object(storage, "record_verified", return_value=self.verified),
+              patch.object(rollout, "container_state", return_value=[C.image, C.tag, "true", "healthy"]),
               patch.object(storage, "preview", side_effect=rollout.RolloutError("Docker inventory unavailable")),
               redirect_stdout(output)):
             rollout.record_storage(B, C, 18080, "a" * 64, True)

@@ -14,7 +14,9 @@ REPOSITORY = "quizmaker-backend:"
 SHA = re.compile(r"[a-f0-9]{40}")
 IMAGE = re.compile(r"sha256:[a-f0-9]{64}")
 CONTAINER = re.compile(r"[a-f0-9]{64}")
-RELEASE_TAG = re.compile(REPOSITORY + r"[a-f0-9]{40}")
+RELEASE_TAG = re.compile(REPOSITORY + r"([a-f0-9]{40})")
+BUILD_TAG = re.compile(REPOSITORY + r"build-([a-f0-9]{40})-[0-9]+-[0-9]+")
+RETAINED_TAG = re.compile(REPOSITORY + r"retained-([a-f0-9]{40})-([a-f0-9]{64})")
 ROLLBACK_TAG = re.compile(REPOSITORY + r"rollback-(?:[a-f0-9]{12}|[a-f0-9]{40})")
 BACKEND_DIGEST = re.compile(r"(?:docker\.io/library/)?quizmaker-backend@sha256:[a-f0-9]{64}")
 STATE_FILE = Path("backend-release-storage.json")
@@ -22,6 +24,14 @@ STATE_FILE = Path("backend-release-storage.json")
 
 class StorageError(Exception):
     """An inventory or release identity cannot support a retention decision."""
+
+
+def build_tag(release, deployment):
+    return f"{REPOSITORY}build-{release}-{deployment}"
+
+
+def retained_tag(release, image):
+    return f"{REPOSITORY}retained-{release}-{image.split(':', 1)[1]}"
 
 
 @dataclass(frozen=True)
@@ -149,13 +159,15 @@ def snapshot(run):
         raise StorageError("Docker storage inventory is inconsistent") from None
 
 
-def preview(verified, run):
+def preview(verified, active_tag, run):
     images, containers = snapshot(run)
     if (images, containers) != snapshot(run):
         raise StorageError("Docker storage inventory changed during preview")
 
     active, rollback = verified.active, verified.rollback
-    if (active.image not in images or active.tag not in images[active.image].tags
+    active_ref = RELEASE_TAG.fullmatch(active_tag) or BUILD_TAG.fullmatch(active_tag)
+    if (active_ref is None or active_ref[1] != active.revision
+            or active.image not in images or active_tag not in images[active.image].tags
             or images[active.image].revision != active.revision
             or rollback.image not in images or active.rollback_tag not in images[rollback.image].tags
             or images[rollback.image].revision not in (None, "", rollback.revision)):
@@ -165,8 +177,16 @@ def preview(verified, run):
     eligible = []
     in_use = set(containers.values())
     for image, references in sorted(images.items()):
-        release_tags = {tag for tag in references.tags if RELEASE_TAG.fullmatch(tag)}
-        managed_tags = release_tags | {tag for tag in references.tags if ROLLBACK_TAG.fullmatch(tag)}
+        release_tags = {}
+        has_build_tag = False
+        for tag in references.tags:
+            build = BUILD_TAG.fullmatch(tag)
+            retained = RETAINED_TAG.fullmatch(tag)
+            identity = build or retained or RELEASE_TAG.fullmatch(tag)
+            if identity and (not retained or retained[2] == image.split(':', 1)[1]):
+                release_tags[tag] = identity[1]
+                has_build_tag |= build is not None
+        managed_tags = release_tags.keys() | {tag for tag in references.tags if ROLLBACK_TAG.fullmatch(tag)}
         reasons = []
         if image == active.image:
             reasons.append("active")
@@ -176,8 +196,9 @@ def preview(verified, run):
             reasons.append("container-reference")
         if references.tags != managed_tags or any(not BACKEND_DIGEST.fullmatch(ref) for ref in references.digests):
             reasons.append("additional-reference")
-        if (len(release_tags) != 1
-                or (references.revision and f"{REPOSITORY}{references.revision}" not in release_tags)):
+        revisions = set(release_tags.values())
+        if (len(revisions) != 1 or (has_build_tag and not references.revision)
+                or (references.revision and references.revision not in revisions)):
             reasons.append("ambiguous-release")
         entry = {"image": image, "release_tags": sorted(managed_tags)}
         if reasons:

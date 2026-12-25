@@ -85,6 +85,15 @@ if value:
                 self.assertEqual(1, sum(call[:2] == ["container", "inspect"] for call in calls))
                 self.assertEqual(1, sum(call[:2] == ["image", "inspect"] for call in calls))
 
+    def test_managed_build_requires_the_revision_encoded_in_its_reference(self):
+        build = f"quizmaker-backend:build-{REVISION}-123-2"
+        self.assert_revision(REVISION, container=f"true {IMAGE} {build}")
+        for revision in ("", OTHER_REVISION):
+            with self.subTest(revision=revision):
+                result, _ = self.probe(container=f"true {IMAGE} {build}", revision=revision)
+                self.assertEqual(1, result.returncode)
+                self.assertEqual("", result.stdout)
+
     def test_managed_route_selects_the_serving_slot_while_both_backends_are_running(self):
         ports = f"{'e' * 64} 127.0.0.1:8080->8080/tcp\n{CONTAINER} 127.0.0.1:18080->8080/tcp"
         calls = self.assert_revision(REVISION, active_route="server 127.0.0.1:18080;\n", port=ports)
