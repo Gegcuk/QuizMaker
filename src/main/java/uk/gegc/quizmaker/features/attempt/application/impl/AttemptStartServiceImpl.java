@@ -81,6 +81,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
     private final ObjectProvider<AssignedScenarioParticipantFlow> scenarioFlow;
     private final ObjectProvider<AssignedCompletionActivityService> assignedActivities;
     private final ObjectProvider<AssignedActivityNoticeRepository> assignedNotices;
+    private final ObjectProvider<FormalExamOpportunityService> formalOpportunities;
     private final AttemptTimingService timing;
     private final AuthenticatedSubjectResolver identity;
     private final QuizPracticeSourceService sources;
@@ -111,7 +112,8 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                                    ObjectProvider<BranchingAttemptService> branchStarts,
                                    ObjectProvider<AssignedScenarioParticipantFlow> scenarioFlow,
                                    ObjectProvider<AssignedCompletionActivityService> assignedActivities,
-                                   ObjectProvider<AssignedActivityNoticeRepository> assignedNotices) {
+                                   ObjectProvider<AssignedActivityNoticeRepository> assignedNotices,
+                                   ObjectProvider<FormalExamOpportunityService> formalOpportunities) {
         this.read = AttemptTransactions.readCommitted(manager); this.read.setReadOnly(true);
         this.allowance = allowance; this.timing = timing; this.activities = activities;
         this.practiceLanguages = practiceLanguages;
@@ -121,6 +123,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         this.scenarioFlow = scenarioFlow;
         this.assignedActivities = assignedActivities;
         this.assignedNotices = assignedNotices;
+        this.formalOpportunities = formalOpportunities;
         this.identity = identity; this.sources = sources; this.presets = presets; this.policies = policies;
         this.snapshots = snapshots; this.contracts = contracts; this.selection = selection; this.forms = forms;
         this.subjects = subjects; this.lifecycle = lifecycle; this.trace = trace; this.receipts = receipts; this.metrics = metrics; this.navigation = navigation;
@@ -179,6 +182,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                     .put("assignment", publication.assignmentId().toString())
                     .put("publication", publication.snapshotId().toString())
                     .put("publicationVersion", publication.assignmentVersion());
+            if (command.riskOfferId() != null) input.put("riskOfferId", command.riskOfferId().toString());
             var request = new CommandReceipt.Request(1, subject.userId(), publication.assignmentId(),
                     AttemptCommands.Type.START, publication.snapshotId(), publication.assignmentVersion(),
                     command.key(), CanonicalCommandInput.fingerprint(1, input));
@@ -192,10 +196,13 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                 if (channel == AssignmentChannel.FORMAL_OPEN || channel == AssignmentChannel.FORMAL_PAUSED) {
                     require(FormalExamPolicy.REFERENCE.equals(definition.policy().preset()), ACCESS_DENIED);
                     var exam = definition.policy().formalExam();
-                    require(exam != null && exam.supportsD38()
-                            && !exam.release().rule().schedule().instant().isBefore(definition.availability().closesAt()),
+                    require(exam != null && exam.supportsParticipantStart()
+                            && (exam.release().rule().schedule() == null || !exam.release().rule().schedule().instant()
+                                    .isBefore(definition.availability().closesAt())),
                             UNSUPPORTED_CAPABILITY);
                 }
+                require(command.riskOfferId() == null || channel == AssignmentChannel.FORMAL_OPEN
+                        || channel == AssignmentChannel.FORMAL_PAUSED, UNSUPPORTED_CAPABILITY);
                 var source = scenario ? sources.lockPublishedScenario(definition.quizRevisionId())
                         : sources.lockPublishedRevision(definition.quizRevisionId());
                 RetakeEligibility.Scope allowanceScope = null;
@@ -407,12 +414,20 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                 UNSUPPORTED_PRESET);
         var closesAt = input.context.closesAt();
         AttemptLimitPolicy formalTerms = null;
+        FormalExamOpportunityService opportunities = null;
+        FormalExamOpportunityService.StartPlan opportunity = null;
         if (formal) {
             var exam = definition.policy().formalExam();
             require(exam != null && exam.release() != null && closesAt != null, ELIGIBILITY_UNAVAILABLE);
             formalTerms = new AttemptLimitPolicy(AttemptLimitMode.FIXED_COUNT, exam.attemptLimit(),
                     Duration.ofSeconds(exam.cooldownSeconds()));
             allowance.checkAssignment(input.allowanceScope, formalTerms);
+            if (exam.certificate() != null || command.riskOfferId() != null) {
+                opportunities = formalOpportunities.getIfUnique();
+                require(opportunities != null, ELIGIBILITY_UNAVAILABLE);
+                opportunity = opportunities.prepare(input.context, input.allowanceScope, input.source.ownerId(), command.riskOfferId());
+                closesAt = opportunity.deadline();
+            }
         }
         var admission = service.checkCapacity(input.context);
         require(admission != CapacityAdmission.EXHAUSTED, CAPACITY_EXHAUSTED);
@@ -431,10 +446,16 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                 : policies.resolve(new PolicyResolutionRequest(1, 1, PolicyResolutionRequest.HASH_ALGORITHM,
                         preset, content, List.of()));
         var acknowledgement = persistStart(subject, source.ownerId(), revision, resolution,
-                commandId, null, null, null, null, false, false);
+                commandId, null, null, null, null, false, false, opportunity == null ? null : opportunity.retainedSelection(),
+                opportunity != null && opportunity.first() ? opportunity.acceptedAt() : null);
         // The binding both spends the formal entrant's allowance and freezes the shared terms
         // for publication. The shared assignment head and entrant guard are held until commit.
         service.bindAttempt(command.publication(), input.context, acknowledgement.attemptId(), admission);
+        if (opportunity != null) {
+            var started = lifecycle.lock(acknowledgement.attemptId());
+            require(started.startedAt().isBefore(opportunity.deadline()), ENTRY_CLOSED);
+            opportunities.bind(input.context, input.allowanceScope, opportunity, acknowledgement.attemptId(), started.startedAt());
+        }
         input.admission = admission;
         return acknowledgement;
     }
@@ -705,13 +726,23 @@ public class AttemptStartServiceImpl implements AttemptStartService {
             UUID commandId, RetakeEligibility.Scope allowanceScope, UngradedConfiguration ungraded,
             PracticeLanguageCapture.Plan languages, PracticeTranslationService.Selection language, boolean editable,
             boolean publicPractice) {
+        return persistStart(subject, ownerId, revision, resolution, commandId, allowanceScope, ungraded,
+                languages, language, editable, publicPractice, null, null);
+    }
+
+    private CommandReceipt.Acknowledgement persistStart(AttemptSubject subject, UUID ownerId,
+            QuizRevision revision, PolicyResolution resolution,
+            UUID commandId, RetakeEligibility.Scope allowanceScope, UngradedConfiguration ungraded,
+            PracticeLanguageCapture.Plan languages, PracticeTranslationService.Selection language, boolean editable,
+            boolean publicPractice, QuestionSelection.Result retainedSelection, java.time.Instant anchor) {
         if (allowanceScope != null) allowance.check(allowanceScope, resolution.policy().attempts());
         var snapshot = snapshots.createOrReplay(ownerId, new PolicySnapshot(UUID.randomUUID(), resolution));
         var policy = resolution.policy();
         var config = policy.questionSelection().configuration();
-        var context = config.strategy().random() ? new QuestionSelection.SelectionContext(1, commandId) : null;
+        var context = config.strategy().random() ? retainedSelection == null ? new QuestionSelection.SelectionContext(1, commandId)
+                : retainedSelection.evidence().random().context() : null;
         var input = QuestionSelection.Input.fromRevision(policy.content(), revision, config, List.of(), context);
-        var selected = selection.select(input);
+        var selected = retainedSelection == null ? selection.select(input) : retainedSelection;
         require(selected != null && selected.evidence().configuration().equals(config)
                 && selected.evidence().quizRevisionId().equals(revision.id())
                 && selected.evidence().revisionSchemaVersion() == revision.schemaVersion()
@@ -730,18 +761,26 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                 .mapToObj(n -> new FixedForm.Item(UUID.randomUUID(), ordered.itemIds().get(n), n)).toList());
         forms.materializeSelected(ownerId, new FixedFormMaterializer.Command(form, selected, ordered, policy.answerOrdering()));
         return persistFormStart(subject, snapshot, form, commandId, allowanceScope, ungraded, languages, language,
-                publicPractice, null);
+                publicPractice, null, anchor);
     }
 
     private CommandReceipt.Acknowledgement persistFormStart(AttemptSubject subject, PolicySnapshot snapshot, FixedForm form,
             UUID commandId, RetakeEligibility.Scope allowanceScope, UngradedConfiguration ungraded,
             PracticeLanguageCapture.Plan languages, PracticeTranslationService.Selection language,
             boolean publicPractice, SectionedAttemptStart sectionStart) {
+        return persistFormStart(subject, snapshot, form, commandId, allowanceScope, ungraded, languages, language,
+                publicPractice, sectionStart, null);
+    }
+
+    private CommandReceipt.Acknowledgement persistFormStart(AttemptSubject subject, PolicySnapshot snapshot, FixedForm form,
+            UUID commandId, RetakeEligibility.Scope allowanceScope, UngradedConfiguration ungraded,
+            PracticeLanguageCapture.Plan languages, PracticeTranslationService.Selection language,
+            boolean publicPractice, SectionedAttemptStart sectionStart, java.time.Instant anchor) {
         var policy = snapshot.resolution().policy();
         subjects.bindOrReplay(subject.userId(), subject);
         if (languages != null) practiceLanguages.save(subject.attemptId(), languages, language);
-        var initial = ungraded == null ? lifecycle.initialize(subject.attemptId())
-                : lifecycle.initializeUngraded(subject.attemptId());
+        var initial = anchor != null ? lifecycle.initializeAt(subject.attemptId(), anchor)
+                : ungraded == null ? lifecycle.initialize(subject.attemptId()) : lifecycle.initializeUngraded(subject.attemptId());
         if (sectionStart == null) {
             var decision = AttemptCommands.evaluate(new AttemptCommands.Command(1, AttemptCommands.Type.START),
                     new AttemptCommands.Context(AttemptCommands.Access.VERIFIED, policy, initial.state(), 0, null, null),
@@ -749,7 +788,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
             require(decision.outcome() == AttemptCommands.Outcome.ALLOWED, UNSUPPORTED_CAPABILITY);
         }
         // A structured start has already validated its published form and policy; both paths use the same lifecycle transition.
-        var started = begin(snapshot, initial);
+        var started = begin(snapshot, initial, anchor);
         if (sectionStart == null && policy.navigation().mode() == NavigationMode.SEQUENTIAL) {
             require(!form.items().isEmpty(), UNSUPPORTED_CAPABILITY);
             navigation.initialize(subject.attemptId(), new uk.gegc.quizmaker.features.attempt.domain.model.navigation.FlatNavigation.Cursor(
@@ -774,9 +813,15 @@ public class AttemptStartServiceImpl implements AttemptStartService {
     }
 
     private LifecycleState begin(PolicySnapshot snapshot, LifecycleState initial) {
+        return begin(snapshot, initial, null);
+    }
+
+    private LifecycleState begin(PolicySnapshot snapshot, LifecycleState initial, java.time.Instant anchor) {
         var transition = AttemptLifecycle.evaluate(initial.state(), AttemptLifecycle.Event.START, AttemptLifecycle.Context.fresh());
         require(transition instanceof AttemptLifecycle.Advance, UNSUPPORTED_CAPABILITY);
-        var started = lifecycle.save(initial.attemptId(), 0, ((AttemptLifecycle.Advance) transition).state());
+        var next = ((AttemptLifecycle.Advance) transition).state();
+        var started = anchor == null ? lifecycle.save(initial.attemptId(), 0, next)
+                : lifecycle.startAt(initial.attemptId(), next, anchor);
         timing.capture(snapshot, started);
         UncommittedAttemptStarts.record(started.attemptId());
         return started;

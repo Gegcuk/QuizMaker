@@ -45,9 +45,11 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 @WebMvcTest(controllers = {PracticeHintController.class, ResponseAcceptanceController.class, ResponseBatchController.class,
-        PublicPracticeStartController.class, ApiDiscoveryController.class})
+        PublicPracticeStartController.class, FormalExamStartController.class, FormalExamOpportunityController.class,
+        ApiDiscoveryController.class})
 @TestPropertySource(properties = {"quizmaker.attempts.practice-feedback-enabled=true", "quizmaker.attempts.response-acceptance-enabled=true",
-        "quizmaker.attempts.response-batch-enabled=true", "quizmaker.attempts.practice-flow-enabled=true"})
+        "quizmaker.attempts.response-batch-enabled=true", "quizmaker.attempts.practice-flow-enabled=true",
+        "quizmaker.attempts.formal-exam-flow-enabled=true"})
 @Import({SecurityConfig.class, ResponseBatchErrorHandler.class, ResponseBatchJsonConfig.class, ResponseAcceptanceErrorHandler.class, ResponseAcceptanceJsonConfig.class, OpenApiConfig.class, OpenApiGroupConfig.class, ApiDocumentationService.class,
         SpringDocConfiguration.class, SpringDocWebMvcConfiguration.class, MultipleOpenApiSupportConfiguration.class,
         ResponseAcceptanceOpenApiTest.DocConfig.class})
@@ -57,6 +59,7 @@ class ResponseAcceptanceOpenApiTest {
     static class DocConfig { }
     @MockitoBean PracticeHintService hints;
     @MockitoBean AttemptStartService starts;
+    @MockitoBean uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService opportunities;
     @Autowired MockMvc mvc;
     @Autowired ObjectMapper json;
     @Autowired List<org.springdoc.core.models.GroupedOpenApi> groups;
@@ -72,6 +75,38 @@ class ResponseAcceptanceOpenApiTest {
     @MockitoBean OAuth2LoginAuthorizationRequestResolver oauthResolver;
     @MockitoBean OAuth2AuthorizationRequestContextRepository oauthRequests;
     static final String PATH = "/api/v2/attempts/{attemptId}/responses";
+    static final String EXAM_OPPORTUNITY = "/api/v2/attempts/assignments/{assignmentId}/formal/opportunity";
+
+    @Test void formalOpportunityOperationsAreDiscoverableAndDescribePrivateScores() throws Exception {
+        for (var path : List.of("/v3/api-docs/attempts-v2", "/v3/api-docs")) {
+            var spec = json.readTree(mvc.perform(get(path)).andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+            var paths = spec.path("paths");
+            assertThat(paths.path(EXAM_OPPORTUNITY).path("get").path("operationId").asText())
+                    .isEqualTo("readFormalExamOpportunity");
+            assertThat(paths.path(EXAM_OPPORTUNITY + "/risk-offers").path("post").path("operationId").asText())
+                    .isEqualTo("offerFormalExamRiskRetake");
+            var finalize = paths.path(EXAM_OPPORTUNITY + "/finalize").path("post");
+            assertThat(finalize.path("operationId").asText()).isEqualTo("finalizeFormalExamOpportunity");
+            assertThat(finalize.at("/responses/409/content/application~1problem+json/schema/$ref").asText())
+                    .endsWith("/PublicPracticeStartProblem");
+            assertThat(spec.at("/components/schemas/FormalExamOpportunity/properties/currentScoreBasisPoints/maximum").asInt())
+                    .isEqualTo(10_000);
+        }
+        mvc.perform(get("/api/v1/api-summary")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.groups[?(@.specUrl == '/v3/api-docs/attempts-v2')]").isNotEmpty());
+    }
+
+    @Test @WithMockUser void formalOpportunityOmitsUnavailablePrivateScoreAndDisablesCaching() throws Exception {
+        var assignment = UUID.randomUUID();
+        var publication = UUID.randomUUID();
+        var reference = new uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Reference(assignment, publication, 1);
+        when(opportunities.read(reference)).thenReturn(new uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService.Progress(
+                null, 1L, java.time.Instant.parse("2026-12-31T18:00:00Z"), null, null, true, false, null, null));
+        mvc.perform(get(EXAM_OPPORTUNITY, assignment).param("publicationId", publication.toString()).param("publicationNumber", "1"))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.remainingAttempts").value(1))
+                .andExpect(jsonPath("$.currentScoreBasisPoints").doesNotExist());
+    }
 
     private static final String BODY = """
             {"formItemId":"00000000-0000-0000-0000-000000000002","expectedStateVersion":1,"response":{"type":"TRUE_FALSE","answer":true}}

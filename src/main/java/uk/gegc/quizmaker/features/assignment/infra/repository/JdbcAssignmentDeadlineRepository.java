@@ -35,10 +35,24 @@ public class JdbcAssignmentDeadlineRepository implements AssignmentDeadlineRepos
     private static final String OPEN_ATTEMPT = "l.execution_state='IN_PROGRESS'";
     private static final String EFFECTIVE_DEADLINE = "COALESCE(d.effective_deadline,t.effective_deadline)";
     private static final String PERSONAL_DEADLINE = "COALESCE(d.personal_deadline,t.duration_deadline)";
+    private static final String CERTIFICATE_WINDOW_SECONDS =
+            "JSON_VALUE(v.formal_exam,'$.certificate.windowSeconds' RETURNING SIGNED)";
+    private static final String ADJUSTED_ASSIGNMENT_DEADLINE = """
+            LEAST(:close, COALESCE(risk.deadline,:close),
+                CASE WHEN CAST(%1$s AS DECIMAL(20,0)) * 1000000
+                            < TIMESTAMPDIFF(MICROSECOND, opportunity.first_started_at, :close)
+                     THEN TIMESTAMPADD(SECOND, %1$s, opportunity.first_started_at)
+                     ELSE :close END)
+            """.formatted(CERTIFICATE_WINDOW_SECONDS);
     private static final String TIMING_BINDING = """
             JOIN assignment_versions v ON v.id=b.assignment_version_id AND v.assignment_id=b.assignment_id
             LEFT JOIN attempt_trace_stream s ON s.attempt_id=b.attempt_id
             LEFT JOIN attempt_policy_snapshot p ON p.id=s.policy_snapshot_id AND p.quiz_revision_id=v.quiz_revision_id
+            """;
+    private static final String OPPORTUNITY_LIMITS = """
+            LEFT JOIN formal_exam_opportunities opportunity ON opportunity.assignment_id=b.assignment_id
+                AND opportunity.participant_id=b.formal_participant_id AND opportunity.publication_id=b.assignment_version_id
+            LEFT JOIN result_selection_risk risk ON risk.attempt_id=b.attempt_id
             """;
     private static final String VALID_TIMING = """
             t.attempt_id IS NOT NULL AND t.schema_version=1 AND t.grace_seconds=0
@@ -125,11 +139,11 @@ public class JdbcAssignmentDeadlineRepository implements AssignmentDeadlineRepos
         return jdbc.queryForObject("""
                 SELECT COUNT(CASE WHEN l.attempt_id IS NULL OR l.execution_state='CREATED'
                         OR (%1$s AND NOT COALESCE((%2$s),FALSE)) THEN 1 END) invalid,
-                    COUNT(CASE WHEN %1$s AND %3$s>:at AND LEAST(%4$s,:close)>%3$s THEN 1 END) extended,
-                    COUNT(CASE WHEN %1$s AND %3$s>:at AND LEAST(%4$s,:close)<=%3$s THEN 1 END) unchanged,
+                    COUNT(CASE WHEN %1$s AND %3$s>:at AND LEAST(%4$s,%5$s)>%3$s THEN 1 END) extended,
+                    COUNT(CASE WHEN %1$s AND %3$s>:at AND LEAST(%4$s,%5$s)<=%3$s THEN 1 END) unchanged,
                     COUNT(CASE WHEN %1$s AND %3$s<=:at THEN 1 END) expired
-                """.formatted(OPEN_ATTEMPT, VALID_TIMING, EFFECTIVE_DEADLINE, PERSONAL_DEADLINE)
-                + ATTEMPT_LIMITS + TIMING_BINDING + PUBLICATION_SCOPE,
+                """.formatted(OPEN_ATTEMPT, VALID_TIMING, EFFECTIVE_DEADLINE, PERSONAL_DEADLINE, ADJUSTED_ASSIGNMENT_DEADLINE)
+                + ATTEMPT_LIMITS + TIMING_BINDING + OPPORTUNITY_LIMITS + PUBLICATION_SCOPE,
                 scope(assignment, publication).addValue("at", local(at)).addValue("close", local(newClose)),
                 (row, index) -> {
                     require(row.getLong("invalid") == 0, CORRUPT);
@@ -190,12 +204,13 @@ public class JdbcAssignmentDeadlineRepository implements AssignmentDeadlineRepos
                 INSERT INTO formal_exam_attempt_deadlines (attempt_id,revision,decision_id,previous_deadline,
                     personal_deadline,assignment_deadline,effective_deadline)
                 SELECT b.attempt_id,:version,UUID_TO_BIN(:decision),COALESCE(d.effective_deadline,t.effective_deadline),
-                    COALESCE(d.personal_deadline,t.duration_deadline),:close,
-                    LEAST(COALESCE(d.personal_deadline,t.duration_deadline),:close)
-                """ + ATTEMPT_LIMITS + PUBLICATION_SCOPE + """
+                    COALESCE(d.personal_deadline,t.duration_deadline),%1$s,
+                    LEAST(COALESCE(d.personal_deadline,t.duration_deadline),%1$s)
+                """.formatted(ADJUSTED_ASSIGNMENT_DEADLINE) + ATTEMPT_LIMITS + TIMING_BINDING
+                + OPPORTUNITY_LIMITS + PUBLICATION_SCOPE + """
                     AND l.execution_state='IN_PROGRESS' AND COALESCE(d.effective_deadline,t.effective_deadline)>:at
-                    AND COALESCE(d.assignment_deadline,t.overall_deadline)<:close
-                """, parameters);
+                    AND COALESCE(d.assignment_deadline,t.overall_deadline)<%1$s
+                """.formatted(ADJUSTED_ASSIGNMENT_DEADLINE), parameters);
         reschedule(saved);
     }
 

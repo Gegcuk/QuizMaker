@@ -42,7 +42,8 @@ public class JdbcResultSelectionRepository implements ResultSelectionRepository 
                     IF(a.attempt_id IS NULL,'PUBLICATION','ASSIGNMENT') context_kind,
                     BIN_TO_UUID(COALESCE(a.assignment_version_id,q.revision_id)) context_id,
                     IF(a.attempt_id IS NULL,b.publication_version,av.version) context_version,
-                    BIN_TO_UUID(p.id) policy_id,p.policy_hash,BIN_TO_UUID(f.id) form_id,f.item_count,
+                    BIN_TO_UUID(p.id) policy_id,COALESCE(comparison.policy_hash,p.policy_hash) policy_hash,
+                    BIN_TO_UUID(f.id) form_id,f.item_count,
                     l.started_at,t.effective_deadline
                 FROM attempt_lifecycle_state l
                 JOIN attempt_participant_subject u ON u.attempt_id=l.attempt_id AND u.schema_version=1
@@ -55,6 +56,11 @@ public class JdbcResultSelectionRepository implements ResultSelectionRepository 
                 LEFT JOIN quiz_publications q ON q.revision_id=b.revision_id AND q.canonical_version=1
                 LEFT JOIN attempt_assignment_start_binding a ON a.attempt_id=l.attempt_id
                 LEFT JOIN assignment_versions av ON av.id=a.assignment_version_id AND av.assignment_id=a.assignment_id
+                LEFT JOIN formal_exam_opportunities o ON o.assignment_id=a.assignment_id
+                    AND o.participant_id=u.user_id AND o.publication_id=a.assignment_version_id
+                LEFT JOIN attempt_trace_stream first_stream ON first_stream.attempt_id=o.first_attempt_id
+                LEFT JOIN attempt_policy_snapshot comparison ON comparison.id=first_stream.policy_snapshot_id
+                    AND comparison.quiz_revision_id=f.quiz_revision_id
                 LEFT JOIN attempt_timing t ON t.attempt_id=l.attempt_id AND t.policy_snapshot_id=p.id
                     AND t.started_at=l.started_at AND t.schema_version=1
                 WHERE l.attempt_id=UUID_TO_BIN(:attempt) AND l.lifecycle_version=1 AND l.started_at IS NOT NULL
@@ -150,10 +156,20 @@ public class JdbcResultSelectionRepository implements ResultSelectionRepository 
     }
 
     @Override public Optional<Location> location(UUID resultId) {
+        return location(resultId, "");
+    }
+
+    @Override public Optional<Location> officialProjection(UUID resultId) {
+        return location(resultId, """
+                AND NOT EXISTS (SELECT 1 FROM formal_exam_early_scores early WHERE early.result_id=e.result_id)
+                """);
+    }
+
+    private Optional<Location> location(UUID resultId, String predicate) {
         return one("SELECT BIN_TO_UUID(s.id) scope_id," + SCOPE + """
                  FROM result_selection_entry e JOIN result_selection_scope s ON s.id=e.scope_id
                  WHERE e.result_id=UUID_TO_BIN(:result)
-                """, id("result", resultId), (row, n) -> new Location(uuid(row, "scope_id"), scopeKey(row), resultId));
+                """ + predicate, id("result", resultId), (row, n) -> new Location(uuid(row, "scope_id"), scopeKey(row), resultId));
     }
 
     @Override public Optional<Version> version(UUID resultId, long number) {
@@ -164,6 +180,23 @@ public class JdbcResultSelectionRepository implements ResultSelectionRepository 
     @Override public Optional<Version> event(UUID eventId) {
         return one("SELECT " + VERSION + " FROM result_selection_version WHERE event_id=UUID_TO_BIN(:event)",
                 id("event", eventId), JdbcResultSelectionRepository::storedVersion);
+    }
+
+    @Override public boolean earlyScoreEnabled(UUID attemptId) {
+        return one("""
+                SELECT av.formal_exam->'$.earlyScore'=CAST('true' AS JSON) enabled
+                FROM attempt_assignment_start_binding b
+                JOIN assignment_versions av ON av.id=b.assignment_version_id AND av.assignment_id=b.assignment_id
+                WHERE b.attempt_id=UUID_TO_BIN(:attempt) AND b.formal_participant_id IS NOT NULL
+                    AND av.preset_id='FORMAL_EXAM' AND av.preset_version=1 AND av.status='PUBLISHED'
+                """, id("attempt", attemptId), (r, n) -> r.getBoolean("enabled")).orElse(false);
+    }
+
+    @Override public void recordEarlyScore(UUID resultId, UUID disclosureId) {
+        update("""
+                INSERT INTO formal_exam_early_scores(result_id,disclosure_id)
+                VALUES (UUID_TO_BIN(:result),UUID_TO_BIN(:disclosure))
+                """, id("result", resultId).addValue("disclosure", disclosureId.toString()));
     }
 
     @Override public void insertFirst(UUID scopeId, Version version, GradedSource source) {

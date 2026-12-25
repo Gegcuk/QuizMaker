@@ -56,7 +56,9 @@ public class ResultSelectionServiceImpl implements ResultSelectionService {
     @Override public Location projectReleased(UUID resultId) {
         require(resultId != null, INVALID_INPUT);
         return execute("release", true, () -> {
-            var existing = results.location(resultId);
+            // A projection created from official release already validated its immutable source.
+            // An early score is only participant disclosure and still needs the official evidence.
+            var existing = results.officialProjection(resultId);
             if (existing.isPresent()) {
                 committed("release", "replayed");
                 return existing.get();
@@ -82,6 +84,30 @@ public class ResultSelectionServiceImpl implements ResultSelectionService {
                 count("release", "applied");
                 releaseLag(release.releasedAt());
             });
+            return new Location(scopeId, scope, resultId);
+        });
+    }
+
+    @Override public Location projectEarlyScore(UUID resultId) {
+        require(resultId != null, INVALID_INPUT);
+        return execute("early_score", true, () -> {
+            var grade = results.grade(resultId);
+            require(results.earlyScoreEnabled(grade.attemptId()), UNSUPPORTED);
+            var scope = results.start(grade.attemptId()).scope();
+            UUID scopeId = results.lockScope(scope);
+            var existing = results.location(resultId);
+            if (existing.isPresent()) {
+                require(existing.get().scopeId().equals(scopeId), CORRUPT);
+                return existing.get();
+            }
+            var risk = results.risk(grade.attemptId());
+            risk.ifPresent(evidence ->
+                    require(scopeId.equals(evidence.scopeId()) && evidence.cancellationId() == null, CORRUPT));
+            var disclosure = UUID.randomUUID();
+            results.recordEarlyScore(resultId, disclosure);
+            results.insertFirst(scopeId, new Version(disclosure, resultId, 1, Disposition.RELEASED, grade.basisPoints()), grade);
+            if (risk.isPresent()) results.settleRisk(grade.attemptId());
+            committed("early_score", "applied");
             return new Location(scopeId, scope, resultId);
         });
     }
@@ -142,20 +168,32 @@ public class ResultSelectionServiceImpl implements ResultSelectionService {
     @Override public void cancelRiskWithoutResult(UUID attemptId, UUID cancellationId) {
         require(attemptId != null && cancellationId != null, INVALID_INPUT);
         execute("cancel", true, () -> {
-            require("CANCELLED".equals(results.lockAttemptState(attemptId)), CONFLICT);
             var risk = results.risk(attemptId).orElseThrow(() -> new Failure(NOT_READY));
-            require(results.scope(risk.scopeId(), true).isPresent(), CORRUPT);
-            risk = results.risk(attemptId).orElseThrow(() -> new Failure(CORRUPT));
-            if (risk.cancellationId() != null) {
-                require(cancellationId.equals(risk.cancellationId()), CONFLICT);
-                committed("cancel", "replayed");
-            } else {
-                require(!results.hasGrade(attemptId), CONFLICT);
-                results.cancelRisk(attemptId, cancellationId);
-                committed("cancel", "applied");
-            }
+            cancel(attemptId, cancellationId, risk);
             return null;
         });
+    }
+
+    @Override public void cancelBoundRiskIfPresent(UUID attemptId, UUID cancellationId) {
+        require(attemptId != null && cancellationId != null, INVALID_INPUT);
+        execute("cancel", true, () -> {
+            results.risk(attemptId).ifPresent(risk -> cancel(attemptId, cancellationId, risk));
+            return null;
+        });
+    }
+
+    private void cancel(UUID attemptId, UUID cancellationId, ResultSelectionRepository.Risk evidence) {
+        require("CANCELLED".equals(results.lockAttemptState(attemptId)), CONFLICT);
+        require(results.scope(evidence.scopeId(), true).isPresent(), CORRUPT);
+        var risk = results.risk(attemptId).orElseThrow(() -> new Failure(CORRUPT));
+        if (risk.cancellationId() != null) {
+            require(cancellationId.equals(risk.cancellationId()), CONFLICT);
+            committed("cancel", "replayed");
+        } else {
+            require(!results.hasGrade(attemptId), CONFLICT);
+            results.cancelRisk(attemptId, cancellationId);
+            committed("cancel", "applied");
+        }
     }
 
     @Override public Optional<View> read(Location location) {

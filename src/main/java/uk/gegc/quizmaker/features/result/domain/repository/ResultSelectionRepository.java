@@ -18,8 +18,11 @@ public interface ResultSelectionRepository {
     UUID lockScope(ScopeKey key);
     Optional<ScopeKey> scope(UUID scopeId, boolean write);
     Optional<Location> location(UUID resultId);
+    Optional<Location> officialProjection(UUID resultId);
     Optional<Version> version(UUID resultId, long number);
     Optional<Version> event(UUID eventId);
+    boolean earlyScoreEnabled(UUID attemptId);
+    void recordEarlyScore(UUID resultId, UUID disclosureId);
     void insertFirst(UUID scopeId, Version version, GradedSource source);
     boolean insertVersion(Version version);
     Optional<Risk> risk(UUID attemptId);

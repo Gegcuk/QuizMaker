@@ -54,11 +54,13 @@ public class AssignmentStopServiceImpl implements AssignmentStopService {
     private final Clock clock;
     private final MeterRegistry metrics;
     private final TransactionTemplate transaction;
+    private final org.springframework.beans.factory.ObjectProvider<uk.gegc.quizmaker.features.result.application.ResultSelectionService> selection;
 
     public AssignmentStopServiceImpl(AssignmentPublicationRepository publications, AssignmentStopRepository stops,
             AuthenticatedUserLookup users, List<AssignmentAdministrationAuthority> authorities,
             AttemptLifecycleService lifecycle, ExecutionTraceService trace, ExecutionAuditService audit,
-            ObjectMapper mapper, Clock clock, MeterRegistry metrics, PlatformTransactionManager transactions) {
+            ObjectMapper mapper, Clock clock, MeterRegistry metrics, PlatformTransactionManager transactions,
+            org.springframework.beans.factory.ObjectProvider<uk.gegc.quizmaker.features.result.application.ResultSelectionService> selection) {
         this.publications = publications;
         this.stops = stops;
         this.users = users;
@@ -70,6 +72,7 @@ public class AssignmentStopServiceImpl implements AssignmentStopService {
         this.clock = clock;
         this.metrics = metrics;
         this.transaction = AttemptTransactions.readCommitted(transactions);
+        this.selection = selection;
     }
 
     @Override public Outcome execute(Command command) {
@@ -182,6 +185,8 @@ public class AssignmentStopServiceImpl implements AssignmentStopService {
         stops.recordAttempt(stopId, access.head().assignmentId(), attempt, next.rowVersion(), auditId);
         audit(auditId, executionId, access, policy, ExecutionAudit.Resource.ATTEMPT, attempt.attemptId(),
                 ExecutionAudit.Operation.CANCEL_ATTEMPT);
+        var support = selection.getIfUnique();
+        if (support != null) support.cancelBoundRiskIfPresent(attempt.attemptId(), auditId);
         return true;
     }
 

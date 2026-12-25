@@ -20,14 +20,18 @@ import static uk.gegc.quizmaker.features.result.domain.model.ResultReleaseExcept
 @Repository
 @Transactional(propagation = Propagation.MANDATORY)
 public class JdbcScheduledReleaseRepository implements ScheduledReleaseRepository {
-    private static final String D38 = """
+    private static final String FORMAL = """
             JOIN attempt_assignment_start_binding b ON b.attempt_id=i.attempt_id AND b.formal_participant_id IS NOT NULL
             JOIN assignment_versions v ON v.assignment_id=b.assignment_id AND v.id=b.assignment_version_id
                 AND BINARY v.preset_id='FORMAL_EXAM' AND v.preset_version=1 AND v.policy_schema_version=1
-                AND v.formal_exam->'$.attemptLimit'=1 AND v.formal_exam->'$.cooldownSeconds'=0
-                AND v.formal_exam->'$.release.rule.triggers'=JSON_ARRAY('SCHEDULED')
-                AND JSON_LENGTH(v.formal_exam->'$.release.rule.categories')=2
-                AND JSON_CONTAINS(v.formal_exam->'$.release.rule.categories',JSON_ARRAY('TOTAL_SCORE','PASS_FAIL'))
+                AND (
+                    (v.formal_exam->'$.attemptLimit'=1 AND v.formal_exam->'$.cooldownSeconds'=0
+                        AND v.formal_exam->'$.release.rule.triggers'=JSON_ARRAY('SCHEDULED')
+                        AND JSON_LENGTH(v.formal_exam->'$.release.rule.categories')=2
+                        AND JSON_CONTAINS(v.formal_exam->'$.release.rule.categories',JSON_ARRAY('TOTAL_SCORE','PASS_FAIL')))
+                    OR ((v.formal_exam->'$.certificate' IS NOT NULL OR v.formal_exam->'$.earlyScore'=CAST('true' AS JSON))
+                        AND v.formal_exam->'$.release.rule.triggers' IN (JSON_ARRAY('SCHEDULED'),JSON_ARRAY('MANUAL')))
+                )
             """;
     private final NamedParameterJdbcTemplate sql;
     public JdbcScheduledReleaseRepository(NamedParameterJdbcTemplate sql) { this.sql = sql; }
@@ -77,7 +81,7 @@ public class JdbcScheduledReleaseRepository implements ScheduledReleaseRepositor
         return due(now, limit, after, true);
     }
     private List<Cursor> due(Instant now, int limit, Cursor after, boolean formalOnly) {
-        String scope = formalOnly ? " JOIN attempt_finalization_intent i ON i.submission_id=j.submission_id " + D38 : "";
+        String scope = formalOnly ? " JOIN attempt_finalization_intent i ON i.submission_id=j.submission_id " + FORMAL : "";
         return safe(() -> sql.query("""
                 SELECT j.next_at,BIN_TO_UUID(j.submission_id) submission FROM attempt_scheduled_release j FORCE INDEX (ix_scheduled_due)
                 """ + scope + " WHERE j.work_state IN ('PENDING','RETRY') AND j.next_at<=:now"
@@ -89,17 +93,19 @@ public class JdbcScheduledReleaseRepository implements ScheduledReleaseRepositor
     @Override public List<FormalExamResultWork.Cursor> pendingFormalExams(int limit, FormalExamResultWork.Cursor after) {
         String seek = after == null ? "" : " AND (i.created_at>:after OR (i.created_at=:after AND i.submission_id>UUID_TO_BIN(:id)))";
         return safe(() -> sql.query("""
-                SELECT i.created_at,BIN_TO_UUID(i.submission_id) submission
+                SELECT i.created_at,BIN_TO_UUID(i.submission_id) submission,
+                    v.formal_exam->'$.release.rule.triggers'=JSON_ARRAY('SCHEDULED') scheduled
                 FROM attempt_finalization_intent i
-                """ + D38 + """
+                """ + FORMAL + """
                 LEFT JOIN attempt_scheduled_release j ON j.submission_id=i.submission_id
                 LEFT JOIN attempt_automatic_result r ON r.submission_id=i.submission_id
                 LEFT JOIN attempt_result_release published ON published.result_id=r.id
                 WHERE j.submission_id IS NULL AND published.id IS NULL
+                    AND (r.id IS NULL OR v.formal_exam->'$.release.rule.triggers'=JSON_ARRAY('SCHEDULED'))
                 """ + seek + " ORDER BY i.created_at,i.submission_id LIMIT :limit", new MapSqlParameterSource("limit", limit)
                 .addValue("after", after == null ? null : utc(after.createdAt()))
                 .addValue("id", after == null ? null : after.submissionId().toString()),
-                (row, index) -> new FormalExamResultWork.Cursor(time(row, "created_at"), uuid(row, "submission"))));
+                (row, index) -> new FormalExamResultWork.Cursor(time(row, "created_at"), uuid(row, "submission"), row.getBoolean("scheduled"))));
     }
     @Override public Backlog backlog(Instant now) {
         return safe(() -> sql.queryForObject("""

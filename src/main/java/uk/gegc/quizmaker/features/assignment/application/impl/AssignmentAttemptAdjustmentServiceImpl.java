@@ -52,11 +52,13 @@ public class AssignmentAttemptAdjustmentServiceImpl implements AssignmentAttempt
     private final Clock clock;
     private final MeterRegistry metrics;
     private final TransactionTemplate transaction;
+    private final org.springframework.beans.factory.ObjectProvider<uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService> opportunities;
 
     public AssignmentAttemptAdjustmentServiceImpl(AssignmentPublicationRepository publications,
             AssignmentAttemptAdjustmentRepository adjustments, AttemptAllowanceRepository allowances,
             AuthenticatedUserLookup users, List<AssignmentAdministrationAuthority> authorities,
-            ExecutionAuditService audit, Clock clock, MeterRegistry metrics, PlatformTransactionManager manager) {
+            ExecutionAuditService audit, Clock clock, MeterRegistry metrics, PlatformTransactionManager manager,
+            org.springframework.beans.factory.ObjectProvider<uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService> opportunities) {
         this.publications = publications;
         this.adjustments = adjustments;
         this.allowances = allowances;
@@ -66,6 +68,7 @@ public class AssignmentAttemptAdjustmentServiceImpl implements AssignmentAttempt
         this.clock = clock;
         this.metrics = metrics;
         this.transaction = AttemptTransactions.readCommitted(manager);
+        this.opportunities = opportunities;
     }
 
     @Override public Result adjust(Command command) {
@@ -143,6 +146,11 @@ public class AssignmentAttemptAdjustmentServiceImpl implements AssignmentAttempt
         var close = publications.formalClose(assignment, publication.id(), definition.availability().closesAt());
         var now = CommandReceipt.time(clock.instant());
         require(now.isBefore(close), INVALID_REFERENCE);
+        if (formal.certificate() != null) {
+            var opportunity = opportunities.getIfUnique();
+            require(opportunity != null, PERSISTENCE_UNAVAILABLE);
+            require(opportunity.permitsAdjustment(publication, close, scope), CONFLICT);
+        }
 
         var auditPolicy = authority.auditPolicy(head);
         require(auditPolicy != null && auditPolicy.installationId() != null && auditPolicy.version() > 0

@@ -46,17 +46,23 @@ public class AttemptLifecycleServiceImpl implements AttemptLifecycleService {
 
     @Override
     public LifecycleState initialize(UUID attemptId) {
-        return initialize(attemptId, write, repository::insert);
+        return initialize(attemptId, write, repository::insert, clock::instant);
+    }
+
+    @Override
+    public LifecycleState initializeAt(UUID attemptId, java.time.Instant startedAt) {
+        return initialize(attemptId, mandatory, repository::insert, () -> startedAt);
     }
 
     @Override
     public LifecycleState initializeUngraded(UUID attemptId) {
-        return initialize(attemptId, mandatory, repository::insertUngraded);
+        return initialize(attemptId, mandatory, repository::insertUngraded, clock::instant);
     }
 
-    private LifecycleState initialize(UUID attemptId, TransactionTemplate transaction, Consumer<LifecycleState> insert) {
+    private LifecycleState initialize(UUID attemptId, TransactionTemplate transaction, Consumer<LifecycleState> insert,
+            Supplier<java.time.Instant> timestamp) {
         return execute("initialize", transaction, () -> {
-            var value = LifecycleState.initial(attemptId, clock.instant());
+            var value = LifecycleState.initial(attemptId, timestamp.get());
             insert.accept(value);
             return value;
         });
@@ -87,6 +93,15 @@ public class AttemptLifecycleServiceImpl implements AttemptLifecycleService {
     @Override
     public LifecycleState save(UUID attemptId, long expectedVersion, AttemptLifecycle.State next) {
         return execute("save", write, () -> advance(attemptId, expectedVersion, next, clock::instant));
+    }
+
+    @Override
+    public LifecycleState startAt(UUID attemptId, AttemptLifecycle.State next, java.time.Instant startedAt) {
+        return execute("save", mandatory, () -> {
+            if (next == null || next.execution() != AttemptLifecycle.Execution.IN_PROGRESS || startedAt == null)
+                throw new LifecycleStateException(INVALID_INPUT);
+            return advance(attemptId, 0, next, () -> startedAt);
+        });
     }
 
     @Override

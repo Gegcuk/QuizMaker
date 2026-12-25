@@ -1,10 +1,12 @@
 package uk.gegc.quizmaker.features.assignment.api;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import io.swagger.v3.oas.annotations.media.ArraySchema;
 import io.swagger.v3.oas.annotations.media.Schema;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.PositiveOrZero;
 import jakarta.validation.constraints.Positive;
@@ -156,7 +158,8 @@ public final class AssignmentDraftDto {
     @Schema(name = "FormalExamDraftSettings", additionalProperties = Schema.AdditionalPropertiesValue.FALSE,
             description = "Authenticated rostered exam. A supported exact release configuration is required before publication.")
     public record FormalExam(
-            @NotNull @Positive @Schema(description = "Base maximum per learner. Fixed across publications after the first committed start or adjustment.")
+            @Positive @Schema(description = "Base maximum per learner. Required for ordinary exams; defaults to one with certificate settings. "
+                    + "Fixed after the first committed start or adjustment.")
             Long attemptLimit,
             @NotNull @PositiveOrZero @Schema(description = "Whole seconds from the prior attempt's terminal instant. Fixed together with attemptLimit.")
             Long cooldownSeconds,
@@ -165,19 +168,58 @@ public final class AssignmentDraftDto {
             @Schema(description = "Exact published configuration selected by the policy. Sufficient on its own.")
             UUID policyReleaseConfigurationId,
             @Schema(description = "Exact published configuration selected for this assignment. A different policy configuration conflicts.")
-            UUID assignmentReleaseConfigurationId
+            UUID assignmentReleaseConfigurationId,
+            @JsonInclude(JsonInclude.Include.NON_NULL)
+            @Schema(description = "Allow each learner to see their own current total before official publication.", defaultValue = "false")
+            Boolean earlyScore,
+            @Valid @JsonInclude(JsonInclude.Include.NON_NULL) CertificateSettings certificate
     ) {
+        public FormalExam(Long attemptLimit, Long cooldownSeconds, String examTimeZone,
+                UUID policyReleaseConfigurationId, UUID assignmentReleaseConfigurationId) {
+            this(attemptLimit, cooldownSeconds, examTimeZone, policyReleaseConfigurationId,
+                    assignmentReleaseConfigurationId, null, null);
+        }
+
+        @JsonIgnore
+        @AssertTrue(message = "Specify an attempt limit for an ordinary exam and a completion mode for a multi-attempt certificate exam")
+        public boolean isAttemptConfigurationValid() {
+            return certificate == null ? attemptLimit != null
+                    : certificate.completionMode() != null || attemptLimit == null || attemptLimit == 1;
+        }
+
         FormalExamPolicy toPolicy() {
-            return FormalExamPolicy.draft(attemptLimit, cooldownSeconds, examTimeZone,
-                    policyReleaseConfigurationId, assignmentReleaseConfigurationId);
+            return FormalExamPolicy.draft(attemptLimit == null ? 1 : attemptLimit, cooldownSeconds, examTimeZone,
+                    policyReleaseConfigurationId, assignmentReleaseConfigurationId, earlyScore,
+                    certificate == null ? null : certificate.toTerms());
         }
 
         static FormalExam from(FormalExamPolicy policy) {
             return policy == null ? null : new FormalExam(policy.attemptLimit(), policy.cooldownSeconds(),
-                    policy.examTimeZone(), policy.policyReleaseConfigurationId(), policy.assignmentReleaseConfigurationId());
+                    policy.examTimeZone(), policy.policyReleaseConfigurationId(), policy.assignmentReleaseConfigurationId(),
+                    policy.earlyScore(), CertificateSettings.from(policy.certificate()));
         }
 
         @Override public String toString() { return "FormalExamDraftSettings[redacted]"; }
+    }
+
+    @Schema(name = "FormalExamCertificateSettings", additionalProperties = Schema.AdditionalPropertiesValue.FALSE)
+    public record CertificateSettings(
+            @Schema(description = "Required for multiple attempts. Defaults to automatic success for one attempt.")
+            FormalExamPolicy.CompletionMode completionMode,
+            @NotNull @Positive @Schema(description = "Seconds from the first committed start, capped by the exam close.")
+            Long windowSeconds,
+            @Schema(description = "Allow explicit risk consent. Requires earlyScore.") boolean riskRetake,
+            @JsonInclude(JsonInclude.Include.NON_NULL) java.time.Instant notBefore,
+            boolean approvalRequired) {
+        FormalExamPolicy.CertificateTerms toTerms() {
+            var mode = completionMode == null ? FormalExamPolicy.CompletionMode.AUTOMATIC_SUCCESS : completionMode;
+            return new FormalExamPolicy.CertificateTerms(mode, windowSeconds, riskRetake, notBefore, approvalRequired);
+        }
+
+        static CertificateSettings from(FormalExamPolicy.CertificateTerms terms) {
+            return terms == null ? null : new CertificateSettings(terms.completionMode(), terms.windowSeconds(),
+                    terms.riskRetake(), terms.notBefore(), terms.approvalRequired());
+        }
     }
 
     @Schema(name = "AssignmentDraftAudience", additionalProperties = Schema.AdditionalPropertiesValue.FALSE)

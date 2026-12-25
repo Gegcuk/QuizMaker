@@ -1,5 +1,35 @@
 # QuizMaker Testing Guide
 
+## Formal exam opportunity and early score (#836)
+
+An omitted or false `formalExam.earlyScore` leaves the current total private until the official
+release is available. An explicit true applies to the authenticated learner's own total in
+`GET /api/v2/attempts/assignments/{assignmentId}/formal/opportunity`, including ordinary formal
+exams without certificates. The official release still follows its saved rule and the exam close.
+Early score access provides no item review, class visibility, pass/fail field or release notification.
+
+Optional `formalExam.certificate` settings capture the completion mode, positive first-start window
+in seconds, risk-retake availability and any certificate date and approval requirement. The author
+publishes these settings before the first start or adjustment. Each learner's opportunity captures
+the exact assignment publication and starts its window at the first committed start. Certificate
+retakes reuse the learner's saved question occurrence selection to keep scores comparable across
+retries and seed-key changes. An assignment extension cannot move an active attempt past the
+certificate window or accepted risk deadline. Existing formal exams keep their previous start contract.
+
+`POST .../formal/opportunity/risk-offers` requires the early score opt-in and a certificate policy
+that permits risk retakes. Display the returned current total, deadline and the consequence that a
+valid lower score replaces it. After explicit consent, send `riskOfferId` to the formal start with
+an idempotency key. `POST .../formal/opportunity/finalize` uses a UUID idempotency key and closes
+remaining starts once the learner chooses to finish. The proof consumed by the future issuer checks
+the selected result version, official release, completion and all configured certificate gates in
+the consuming transaction.
+
+Run the focused MySQL and HTTP tests before the canonical verification gate.
+
+```shell
+./mvnw -o test '-Dtest=AttemptStartMySqlIntegrationTest#formalEarlyScoreIsAnExplicitOptInEvenWithoutCertificates+realCertificateRetakesKeepTheComparableFormAndRestoreOnlyTheCurrentRiskPredecessor+certificateFinalizeAndStartSerializeOnTheRealAllowanceGuard+certificateProofRequiresCurrentApprovalAndOfficialReleaseEvenWithAnEarlyScore,ResponseAcceptanceOpenApiTest,AssignmentDraftOpenApiTest'
+```
+
 ## Author publication to first Learning review (#1082, stage 1)
 
 Use JDK 17, the offline test environment and disposable MySQL. Run the scoped
