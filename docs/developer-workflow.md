@@ -1,5 +1,94 @@
 # QuizMaker Developer Workflow
 
+For a specific issue, start at [Orient and validate](#orient-and-validate).
+
+## Select the next backend issue
+
+### Establish the base
+
+- Identify the primary checkout, remote, integration branch, current branch and HEAD, worktrees, and
+  staged, unstaged, and relevant untracked changes. Fetch refs safely and record the exact integration
+  SHA. Use that explicit ref for read-only planning when the checkout differs. Preserve the index,
+  local working files, and private Postman workspace. Apply the [checkout rules](../AGENTS.md#branch-and-deliver).
+- Read applicable `AGENTS.md` files, the [issue selection references](../AGENTS.md#choose-what-to-read),
+  relevant feature architecture, and [test evidence](testing-guide.md#choose-the-smallest-correct-test).
+  Check current issue bodies, owner comments and discussions, native and written dependencies, PRs, and
+  linked implementations. Trace references to [#472](https://github.com/Gegcuk/QuizMaker/issues/472)
+  or a documentation branch to the exact reviewed revision or available snapshot.
+  Identify conflicting or unverifiable sources. Consult frontend work for a concrete backend contract,
+  compatibility, or dependency question. Keep private payloads, credentials, and production data out of evidence.
+
+Evaluate code dependencies, deployment dependencies, and local resource ownership separately.
+
+| Prior work | How to proceed |
+| --- | --- |
+| Independent PR or CI still running | Plan against the integration ref. After approval, refresh it and start when the primary checkout is available. |
+| Merged prerequisite awaiting deployment | Proceed if the next issue is independent of an applied migration, deployed contract, rollout state, or release ordering. |
+| Required code exists only on an unmerged branch | Prefer another ready issue and identify the missing prerequisite. Stack work only with explicit approval. |
+| Another task owns the checkout, index, build output, database, or Postman stack | Plan read-only against explicit refs. Coordinate use of the occupied resource before implementation or verification. |
+| Prior CI or deployment failed | Determine the impact on the base, contract, and verification. Continue independent work where safe. |
+
+Check deployment when requested or when it affects readiness. Trace the merged PR and SHA through target
+ancestry, the triggering CI revision, the artifact, and the rollout evidence. For `workflow_run`, use the
+triggering run's `head_sha`. Report CI success, deployment, and feature activation as separate facts.
+
+### Evaluate candidates
+
+- Apply the [Definition of Ready](github-issue-guide.md#definition-of-ready). Verify that each outcome has
+  testable acceptance criteria, explicit scope and exclusions, an accountable data owner, authorization and
+  privacy rules, failure and applicable offline behavior, API and data changes, compatibility, sequencing,
+  and settled decisions. Distinguish each issue's acceptance criteria from later integrations and gates.
+- Trace direct and transitive prerequisites through the actual writers, readers, and consumers for each
+  mandatory operation and supported mode on the target ref. A closed issue needs backing implementation
+  evidence. A future consumer can be a later integration when the internal outcome is independently useful
+  and testable. Identify its current consumer and whether the feature is active.
+- Exclude trackers, duplicates, delivered or deferred work, incomplete issues, and work owned by an active
+  PR, branch, or chat. Resolve material ownership uncertainty. Compare up to three serious backend candidates
+  by impact, urgency, readiness, downstream value, roadmap order, and reviewability. Recommend one and
+  explain why it is timely. If none is ready, report specific blockers and the needed refinements. Keep
+  selection read-only. Change backlog entries only when requested.
+
+### Propose the outcome
+
+Give the owner a concise proposal in Russian. Use English for repository artifacts, GitHub updates,
+commit messages, and Postman content. Preserve exact identifiers, paths, commands, and error codes.
+Keep the proposal and in-scope review corrections in the same issue conversation.
+
+1. Link the issue and explain who needs the outcome. Identify a defect, a missing capability, or preventive hardening.
+2. Show what happens today through a realistic example tied to code, tests, or runtime evidence.
+3. Follow the same person through the proposed outcome and reuse that example in the handoff.
+4. Give the exact base SHA, verified prerequisites, controlling decisions, and any dependency on prior work.
+5. Give ordered pseudocode for foundation, wiring, behavior, tests, and documentation. Name likely files,
+   scope boundaries, and the closest examples to read first, with what to reuse and which failure each step prevents.
+6. Identify affected contracts, compatibility, activation limits, and owned follow-ups.
+7. Map each acceptance criterion and material risk to evidence. Name reusable tests and applicable Postman checks.
+
+Ask the owner to confirm the problem and solution before editing files or switching branches. Apply the
+[task and policy approval rules](../AGENTS.md#agree-on-the-work). Surface public contract, data, dependency,
+security, infrastructure, and cross-feature changes that need a decision. Where options matter, present two
+or three mutually exclusive choices, their consequences, a recommendation, and a realistic example. Batch
+independent decisions. After approval, refresh the base and mutable prerequisites, recheck checkout ownership,
+and continue within the approved scope. If a new decision is required, pause the work that depends on it.
+
+### Plan evidence for material risks
+
+For each applicable risk, state the user or operator scenario, the invariant, and the assertion that would
+expose a violation. Reuse existing evidence where it covers the actual boundary. A pure calculation may
+only need golden cases and boundary cases.
+
+| Risk | Evidence to plan |
+| --- | --- |
+| First command, replay, and conflict | Distinguish new, exact retry, and changed input under one command ID. Check identity, scope, captured version, authorization, closure and quota precedence, and durable receipts and effects. |
+| Authorization and visibility | Trace commands, reads, lists, resume, replay, and workers as applicable. Pair a denial with a successful control through the same path. Test concurrent grant or revocation when authority must hold through commit. |
+| Transactions and contention | Identify isolation, lock order, and authoritative rows. Use real MySQL connections, committed fixtures, and reached barriers to prove conflicting work serializes and independent work commits before a held transaction releases. Distinguish row waits, timeouts, and deadlocks. |
+| Rollback and uncertain commit | Inject a fault at a reached write checkpoint and check durable state from a fresh transaction. Where supported, exercise caller rollback and retries after both committed and rolled-back outcomes when acknowledgement is lost. |
+| Privacy | Check authorized responses and redaction on success, failure, and replay, including exception chains, logs, metrics, and events where applicable. Prove the relevant path was reached. |
+| Historical facts and recovery | Distinguish captured versions from current access. Check supported historical formats, drift in both directions, and which fact is authoritative. Exercise replay and serving guards against a committed pre-deletion snapshot where relevant. |
+| Time, background work, migrations, and database cost | Cover clock and precision boundaries, worker progress and restart, representative existing data, and bounded relationship loading or scale evidence on touched database paths. |
+
+Use the [testing guide](testing-guide.md) and [Postman instructions](../postman/AGENTS.md) for the checks
+owned by the approved issue.
+
 ## Orient and validate
 
 1. Choose the relevant references in the [repository instructions](../AGENTS.md#choose-what-to-read).

@@ -9,7 +9,7 @@ with the section relevant to the change.
 
 | Work | Read first |
 | --- | --- |
-| Select the next GitHub issue | [Delivery Roadmap](docs/architecture/policy-driven-quiz-execution.md#delivery-roadmap), [Near-term dependencies and discussion order](docs/architecture/open-questions.md#near-term-dependencies-and-discussion-order), the owning issue, [decision register](docs/architecture/decision-register.md), and [issue alignment review](docs/architecture/issue-alignment-review.md) |
+| Select the next GitHub issue | [Issue selection workflow](docs/developer-workflow.md#select-the-next-backend-issue), [Delivery Roadmap](docs/architecture/policy-driven-quiz-execution.md#delivery-roadmap), [Near-term dependencies and discussion order](docs/architecture/open-questions.md#near-term-dependencies-and-discussion-order), the owning issue, [decision register](docs/architecture/decision-register.md), and [issue alignment review](docs/architecture/issue-alignment-review.md) |
 | Write or refine a GitHub issue | [GitHub issue-writing guide](docs/github-issue-guide.md) and the applicable [approved decisions](docs/architecture/decision-register.md) |
 | Change a public endpoint or error | [HTTP and OpenAPI](docs/agents.md#http-and-openapi) and its controller, ProblemDetail, and contract-test examples |
 | Change authorization, account security, or secret handling | [Authorization and authentication](docs/agents.md#authorization-and-authentication) and the applicable section of the [known risk register](docs/known-risk-register.md) |
