@@ -95,6 +95,7 @@ public class FormalExamOpportunityController {
     @Schema(name = "FormalExamOpportunityPublication", additionalProperties = Schema.AdditionalPropertiesValue.FALSE)
     public record Publication(@NotNull UUID publicationId, @NotNull @Positive Integer publicationNumber) {
         Reference reference(UUID assignmentId) { return new Reference(assignmentId, publicationId, publicationNumber); }
+        @Override public String toString() { return "FormalExamOpportunityPublication[redacted]"; }
     }
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
@@ -102,10 +103,14 @@ public class FormalExamOpportunityController {
     public record OpportunityResponse(CompletionMode completionMode, @NotNull Long remainingAttempts,
             @NotNull Instant closesAt, Instant finalizedAt, Closure closure,
             boolean canContinue, boolean canFinalize,
-            @Schema(minimum = "0", maximum = "10000") Integer currentScoreBasisPoints, RiskOfferResponse riskOffer) { }
+            @Schema(minimum = "0", maximum = "10000") Integer currentScoreBasisPoints, RiskOfferResponse riskOffer) {
+        @Override public String toString() { return "FormalExamOpportunity[redacted]"; }
+    }
 
     public enum RiskEffect { REPLACES_EVEN_IF_LOWER }
 
     @Schema(name = "FormalExamRiskOffer")
-    public record RiskOfferResponse(@NotNull UUID id, @NotNull Instant deadline, @NotNull RiskEffect effect) { }
+    public record RiskOfferResponse(@NotNull UUID id, @NotNull Instant deadline, @NotNull RiskEffect effect) {
+        @Override public String toString() { return "FormalExamRiskOffer[redacted]"; }
+    }
 }

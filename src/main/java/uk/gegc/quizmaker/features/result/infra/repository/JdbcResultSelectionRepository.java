@@ -1,5 +1,6 @@
 package uk.gegc.quizmaker.features.result.infra.repository;
 
+import java.nio.ByteBuffer;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.sql.ResultSet;
@@ -7,10 +8,14 @@ import java.sql.SQLException;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Function;
 import org.springframework.jdbc.core.PreparedStatementSetter;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
@@ -37,8 +42,13 @@ public class JdbcResultSelectionRepository implements ResultSelectionRepository 
     public JdbcResultSelectionRepository(NamedParameterJdbcTemplate jdbc) { this.jdbc = jdbc; }
 
     @Override public Start start(UUID attemptId) {
-        return one("""
-                SELECT BIN_TO_UUID(u.user_id) subject_id,BIN_TO_UUID(f.quiz_revision_id) revision_id,
+        var start = starts(List.of(attemptId)).get(attemptId);
+        return Optional.ofNullable(start).orElseThrow(() -> new Failure(UNSUPPORTED));
+    }
+
+    @Override public Map<UUID, Start> starts(List<UUID> attemptIds) {
+        var evidence = query("""
+                SELECT BIN_TO_UUID(l.attempt_id) attempt_id,BIN_TO_UUID(u.user_id) subject_id,BIN_TO_UUID(f.quiz_revision_id) revision_id,
                     IF(a.attempt_id IS NULL,'PUBLICATION','ASSIGNMENT') context_kind,
                     BIN_TO_UUID(COALESCE(a.assignment_version_id,q.revision_id)) context_id,
                     IF(a.attempt_id IS NULL,b.publication_version,av.version) context_version,
@@ -63,43 +73,52 @@ public class JdbcResultSelectionRepository implements ResultSelectionRepository 
                     AND comparison.quiz_revision_id=f.quiz_revision_id
                 LEFT JOIN attempt_timing t ON t.attempt_id=l.attempt_id AND t.policy_snapshot_id=p.id
                     AND t.started_at=l.started_at AND t.schema_version=1
-                WHERE l.attempt_id=UUID_TO_BIN(:attempt) AND l.lifecycle_version=1 AND l.started_at IS NOT NULL
+                WHERE l.attempt_id IN (:ids) AND l.lifecycle_version=1 AND l.started_at IS NOT NULL
                     AND ((a.attempt_id IS NULL AND q.revision_id=f.quiz_revision_id
                          AND b.user_id=u.user_id AND b.schema_version=1)
                      OR (a.attempt_id IS NOT NULL AND av.quiz_revision_id=f.quiz_revision_id
                          AND av.schema_version=1 AND BINARY av.status='PUBLISHED'))
-                """, id("attempt", attemptId), (row, n) -> new StartEvidence(uuid(row, "subject_id"),
-                uuid(row, "revision_id"), ContextKind.valueOf(row.getString("context_kind")),
-                uuid(row, "context_id"), row.getLong("context_version"), row.getString("policy_hash"), uuid(row, "form_id"),
-                row.getInt("item_count"), uuid(row, "policy_id"), instant(row, "started_at"),
-                instant(row, "effective_deadline"))).map(this::scopeFromStart)
-                .orElseThrow(() -> new Failure(UNSUPPORTED));
+                """, ids(attemptIds), (row, n) ->
+                new StartEvidence(uuid(row, "attempt_id"), uuid(row, "subject_id"),
+                        uuid(row, "revision_id"), ContextKind.valueOf(row.getString("context_kind")),
+                        uuid(row, "context_id"), row.getLong("context_version"), row.getString("policy_hash"),
+                        uuid(row, "form_id"), row.getInt("item_count"), uuid(row, "policy_id"),
+                        instant(row, "started_at"), instant(row, "effective_deadline")));
+        var forms = evidence.stream().map(StartEvidence::form).distinct().toList();
+        if (forms.isEmpty()) return Map.of();
+        var occurrenceIds = new HashMap<UUID, List<byte[]>>();
+        var args = ids(forms);
+        var parsed = NamedParameterUtils.parseSqlStatement("""
+                SELECT BIN_TO_UUID(form_id) form_id,source_item_id FROM attempt_form_item
+                WHERE form_id IN (:ids) ORDER BY form_id,source_item_id
+                """);
+        jdbc.getJdbcTemplate().query(NamedParameterUtils.substituteNamedParameters(parsed, args), bind(parsed, args), row -> {
+            occurrenceIds.computeIfAbsent(uuid(row, "form_id"), ignored -> new ArrayList<>()).add(row.getBytes(2));
+        });
+        return indexed(evidence, StartEvidence::attempt, value -> scopeFromStart(value, occurrenceIds.get(value.form())));
     }
 
-    private record StartEvidence(UUID subject, UUID revision, ContextKind kind, UUID context, long contextVersion, String policyHash,
-                                 UUID form, int itemCount, UUID policy, Instant startedAt, Instant deadline) { }
+    private record StartEvidence(UUID attempt, UUID subject, UUID revision, ContextKind kind, UUID context,
+                                 long contextVersion, String policyHash, UUID form, int itemCount,
+                                 UUID policy, Instant startedAt, Instant deadline) { }
 
-    private Start scopeFromStart(StartEvidence evidence) {
-        // One scan of the saved form's occurrence IDs, never item content, answers, or the current quiz bank.
+    private static Start scopeFromStart(StartEvidence evidence, List<byte[]> occurrences) {
+        require(occurrences != null && !occurrences.isEmpty() && occurrences.size() == evidence.itemCount(), CORRUPT);
         var digest = sha256();
-        int[] count = {0};
-        String query = """
-                SELECT source_item_id FROM attempt_form_item
-                WHERE form_id=UUID_TO_BIN(?) ORDER BY source_item_id
-                """;
-        jdbc.getJdbcTemplate().query(query, statement -> statement.setString(1, evidence.form().toString()), row -> {
-            digest.update(row.getBytes(1));
-            count[0]++;
-        });
-        require(count[0] > 0 && count[0] == evidence.itemCount(), CORRUPT);
+        occurrences.forEach(digest::update);
         var scope = new ScopeKey(evidence.subject(), evidence.revision(), evidence.kind(), evidence.context(),
                 evidence.contextVersion(), evidence.policyHash(), HexFormat.of().formatHex(digest.digest()));
         return new Start(scope, evidence.policy(), evidence.startedAt(), evidence.deadline());
     }
 
     @Override public GradedSource grade(UUID resultId) {
-        return one("""
-                SELECT BIN_TO_UUID(a.attempt_id) attempt_id,a.basis_points,a.created_at,
+        var grade = grades(List.of(resultId)).get(resultId);
+        return Optional.ofNullable(grade).orElseThrow(() -> new Failure(NOT_READY));
+    }
+
+    @Override public Map<UUID, GradedSource> grades(List<UUID> resultIds) {
+        var rows = query("""
+                SELECT BIN_TO_UUID(a.id) result_id,BIN_TO_UUID(a.attempt_id) attempt_id,a.basis_points,a.created_at,
                     s.submitted_at,TIMESTAMPDIFF(MICROSECOND,l.started_at,s.submitted_at) duration_micros
                 FROM attempt_automatic_result a
                 JOIN attempt_submission s ON s.id=a.submission_id AND s.attempt_id=a.attempt_id
@@ -112,11 +131,12 @@ public class JdbcResultSelectionRepository implements ResultSelectionRepository 
                     AND t2.form_id=a.form_id AND t2.policy_snapshot_id=a.policy_snapshot_id
                 JOIN attempt_policy_snapshot p ON p.id=a.policy_snapshot_id AND p.policy_hash=a.policy_hash
                 JOIN attempt_result_created c ON c.result_id=a.id AND c.schema_version=1 AND c.created_at=a.created_at
-                WHERE a.id=UUID_TO_BIN(:result) AND a.schema_version=1 AND a.scoring_contract='binary-result/v1'
+                WHERE a.id IN (:ids) AND a.schema_version=1 AND a.scoring_contract='binary-result/v1'
                     AND a.created_at>=s.submitted_at
-                """, id("result", resultId), (row, n) -> new GradedSource(uuid(row, "attempt_id"),
-                row.getInt("basis_points"), instant(row, "submitted_at"), row.getLong("duration_micros"),
-                instant(row, "created_at"))).orElseThrow(() -> new Failure(NOT_READY));
+                """, ids(resultIds), (row, n) -> Map.entry(uuid(row, "result_id"),
+                new GradedSource(uuid(row, "attempt_id"), row.getInt("basis_points"), instant(row, "submitted_at"),
+                        row.getLong("duration_micros"), instant(row, "created_at"))));
+        return indexed(rows, Map.Entry::getKey, Map.Entry::getValue);
     }
 
     @Override public boolean hasGrade(UUID attemptId) {
@@ -155,6 +175,29 @@ public class JdbcResultSelectionRepository implements ResultSelectionRepository 
                 + (write ? " FOR UPDATE" : " FOR SHARE"), id("scope", scopeId), (row, n) -> scopeKey(row));
     }
 
+    @Override public Map<ScopeKey, UUID> lockScopes(List<ScopeKey> orderedKeys) {
+        var keys = orderedKeys.stream().map(key -> new Object[]{bytes(key.subjectId()), bytes(key.revisionId()),
+                key.contextKind().name(), bytes(key.contextId()), key.contextVersion(), key.policyHash(),
+                HexFormat.of().parseHex(key.formKey())}).toList();
+        var rows = keys.stream().map(key -> {
+            var values = new Object[key.length + 1];
+            values[0] = bytes(UUID.randomUUID());
+            System.arraycopy(key, 0, values, 1, key.length);
+            return values;
+        }).toList();
+        update("""
+                INSERT INTO result_selection_scope(id,subject_id,revision_id,context_kind,context_id,context_version,policy_hash,form_key)
+                VALUES :rows ON DUPLICATE KEY UPDATE id=id
+                """, new MapSqlParameterSource("rows", rows));
+        var scopes = query("SELECT BIN_TO_UUID(id) scope_id," + SCOPE + """
+                FROM result_selection_scope
+                WHERE (subject_id,revision_id,context_kind,context_id,context_version,policy_hash,form_key) IN (:keys)
+                FOR UPDATE
+                """, new MapSqlParameterSource("keys", keys),
+                (row, n) -> Map.entry(scopeKey(row), uuid(row, "scope_id")));
+        return indexed(scopes, Map.Entry::getKey, Map.Entry::getValue);
+    }
+
     @Override public Optional<Location> location(UUID resultId) {
         return location(resultId, "");
     }
@@ -172,6 +215,14 @@ public class JdbcResultSelectionRepository implements ResultSelectionRepository 
                 """ + predicate, id("result", resultId), (row, n) -> new Location(uuid(row, "scope_id"), scopeKey(row), resultId));
     }
 
+    @Override public Map<UUID, Location> locations(List<UUID> resultIds) {
+        var locations = query("SELECT BIN_TO_UUID(s.id) scope_id,BIN_TO_UUID(e.result_id) result_id," + SCOPE + """
+                FROM result_selection_entry e JOIN result_selection_scope s ON s.id=e.scope_id
+                WHERE e.result_id IN (:ids)
+                """, ids(resultIds), (row, n) -> new Location(uuid(row, "scope_id"), scopeKey(row), uuid(row, "result_id")));
+        return indexed(locations, Location::resultId, Function.identity());
+    }
+
     @Override public Optional<Version> version(UUID resultId, long number) {
         return one("SELECT " + VERSION + " FROM result_selection_version WHERE result_id=UUID_TO_BIN(:result) AND version=:version",
                 id("result", resultId).addValue("version", number), JdbcResultSelectionRepository::storedVersion);
@@ -183,13 +234,18 @@ public class JdbcResultSelectionRepository implements ResultSelectionRepository 
     }
 
     @Override public boolean earlyScoreEnabled(UUID attemptId) {
-        return one("""
-                SELECT av.formal_exam->'$.earlyScore'=CAST('true' AS JSON) enabled
+        return !earlyScoreAttempts(List.of(attemptId)).isEmpty();
+    }
+
+    @Override public List<UUID> earlyScoreAttempts(List<UUID> attemptIds) {
+        return query("""
+                SELECT BIN_TO_UUID(b.attempt_id) attempt_id
                 FROM attempt_assignment_start_binding b
                 JOIN assignment_versions av ON av.id=b.assignment_version_id AND av.assignment_id=b.assignment_id
-                WHERE b.attempt_id=UUID_TO_BIN(:attempt) AND b.formal_participant_id IS NOT NULL
+                WHERE b.attempt_id IN (:ids) AND b.formal_participant_id IS NOT NULL
                     AND av.preset_id='FORMAL_EXAM' AND av.preset_version=1 AND av.status='PUBLISHED'
-                """, id("attempt", attemptId), (r, n) -> r.getBoolean("enabled")).orElse(false);
+                    AND av.formal_exam->'$.earlyScore'=CAST('true' AS JSON)
+                """, ids(attemptIds), (r, n) -> uuid(r, "attempt_id"));
     }
 
     @Override public void recordEarlyScore(UUID resultId, UUID disclosureId) {
@@ -226,16 +282,21 @@ public class JdbcResultSelectionRepository implements ResultSelectionRepository 
     }
 
     @Override public Optional<Risk> risk(UUID attemptId) {
-        return one("""
-                SELECT BIN_TO_UUID(scope_id) scope_id,BIN_TO_UUID(consent_id) consent_id,
+        return Optional.ofNullable(risks(List.of(attemptId)).get(attemptId));
+    }
+
+    @Override public Map<UUID, Risk> risks(List<UUID> attemptIds) {
+        var risks = query("""
+                SELECT BIN_TO_UUID(attempt_id) attempt_id,BIN_TO_UUID(scope_id) scope_id,BIN_TO_UUID(consent_id) consent_id,
                     BIN_TO_UUID(policy_snapshot_id) policy_id,accepted_at,deadline,
                     BIN_TO_UUID(predecessor_id) predecessor_id,predecessor_version,
                     BIN_TO_UUID(cancellation_id) cancellation_id
-                FROM result_selection_risk WHERE attempt_id=UUID_TO_BIN(:attempt)
-                """, id("attempt", attemptId), (row, n) -> new Risk(new RiskConsent(uuid(row, "consent_id"), attemptId,
+                FROM result_selection_risk WHERE attempt_id IN (:ids)
+                """, ids(attemptIds), (row, n) -> new Risk(new RiskConsent(uuid(row, "consent_id"), uuid(row, "attempt_id"),
                 uuid(row, "policy_id"), instant(row, "accepted_at"), instant(row, "deadline"),
                 uuid(row, "predecessor_id"), row.getLong("predecessor_version")), uuid(row, "scope_id"),
                 uuid(row, "cancellation_id")));
+        return indexed(risks, risk -> risk.consent().attemptId(), Function.identity());
     }
 
     @Override public void insertRisk(UUID scopeId, RiskConsent consent, Instant startedAt) {
@@ -376,8 +437,35 @@ public class JdbcResultSelectionRepository implements ResultSelectionRepository 
         var values = NamedParameterUtils.buildValueArray(parsed, args, null);
         // Direct binding keeps scores and scope identifiers out of Spring's parameter trace.
         return statement -> {
-            for (int index = 0; index < values.length; index++) statement.setObject(index + 1, values[index]);
+            int index = 1;
+            for (var value : values) {
+                if (value instanceof Iterable<?> list) {
+                    for (var item : list) {
+                        if (item instanceof Object[] tuple) {
+                            for (var element : tuple) statement.setObject(index++, element);
+                        } else {
+                            statement.setObject(index++, item);
+                        }
+                    }
+                } else {
+                    statement.setObject(index++, value);
+                }
+            }
         };
+    }
+
+    private static MapSqlParameterSource ids(List<UUID> ids) {
+        return new MapSqlParameterSource("ids", ids.stream().map(JdbcResultSelectionRepository::bytes).toList());
+    }
+
+    private static byte[] bytes(UUID id) {
+        return ByteBuffer.allocate(16).putLong(id.getMostSignificantBits()).putLong(id.getLeastSignificantBits()).array();
+    }
+
+    private static <T, K, V> Map<K, V> indexed(List<T> values, Function<T, K> key, Function<T, V> value) {
+        var result = new HashMap<K, V>();
+        for (var row : values) require(result.putIfAbsent(key.apply(row), value.apply(row)) == null, CORRUPT);
+        return result;
     }
 
     private static MapSqlParameterSource id(String name, UUID value) {

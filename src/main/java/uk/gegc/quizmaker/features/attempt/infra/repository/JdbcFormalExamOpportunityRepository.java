@@ -58,6 +58,41 @@ public class JdbcFormalExamOpportunityRepository implements FormalExamOpportunit
                 (r, n) -> new GradedAttempt(uuid(r, "result_id"), uuid(r, "projected_scope"), r.getBoolean("officially_released")));
     }
 
+    @Override public Outcomes outcomes(Scope scope, UUID publicationId, int passingScore) {
+        // Read after locking the result-selection scope. An unprojected result has no correction writer yet.
+        return sql.queryForObject("""
+                SELECT COUNT(CASE WHEN g.id IS NOT NULL AND
+                           (CASE WHEN e.result_id IS NULL THEN g.basis_points
+                                 WHEN e.disposition='RELEASED' THEN e.basis_points END)>=:passing THEN 1 END)>0 passing,
+                       COUNT(CASE WHEN l.execution_state='SUBMITTED' AND g.id IS NULL THEN 1 END)>0 awaiting_grade,
+                       COUNT(CASE WHEN l.attempt_id IS NULL
+                               OR (l.execution_state='SUBMITTED' AND (g.id IS NULL OR e.result_id IS NULL
+                                   OR (r.result_id IS NULL AND e.disposition='RELEASED'))) THEN 1 END)>0 unresolved,
+                       COUNT(CASE WHEN risk.attempt_id IS NOT NULL AND (risk.settled=FALSE
+                                   OR (risk.cancellation_id IS NULL AND e.result_id IS NULL)
+                                   OR (risk.cancellation_id IS NOT NULL AND l.execution_state<>'CANCELLED'))
+                               THEN 1 END)>0 unresolved_risk
+                FROM attempt_assignment_start_binding b FORCE INDEX (ix_formal_assignment_participant)
+                LEFT JOIN attempt_lifecycle_state l ON l.attempt_id=b.attempt_id AND l.lifecycle_version=1
+                LEFT JOIN attempt_submission s ON s.attempt_id=l.attempt_id AND s.schema_version=1
+                    AND l.execution_state='SUBMITTED' AND l.answer_collection_state='COMPLETE'
+                    AND l.started_at IS NOT NULL AND s.submitted_at=l.submitted_at
+                LEFT JOIN attempt_automatic_result g ON g.submission_id=s.id AND g.attempt_id=s.attempt_id
+                    AND g.schema_version=1 AND g.scoring_contract='binary-result/v1'
+                    AND g.form_id=s.form_id AND g.quiz_revision_id=s.quiz_revision_id
+                    AND g.policy_snapshot_id=s.policy_snapshot_id AND g.created_at>=s.submitted_at
+                    AND EXISTS (SELECT 1 FROM attempt_result_created c WHERE c.result_id=g.id
+                                AND c.schema_version=1 AND c.created_at=g.created_at)
+                LEFT JOIN result_selection_entry e ON e.result_id=g.id AND e.attempt_id=b.attempt_id
+                LEFT JOIN attempt_result_release r ON r.result_id=g.id AND r.schema_version=1
+                LEFT JOIN result_selection_risk risk ON risk.attempt_id=b.attempt_id
+                WHERE b.assignment_id=UUID_TO_BIN(:assignment) AND b.formal_participant_id=UUID_TO_BIN(:participant)
+                    AND b.assignment_version_id=UUID_TO_BIN(:publication)
+                """, parameters(scope).addValue("publication", publicationId.toString()).addValue("passing", passingScore),
+                (row, n) -> new Outcomes(row.getBoolean("passing"), row.getBoolean("awaiting_grade"),
+                        row.getBoolean("unresolved"), row.getBoolean("unresolved_risk")));
+    }
+
     @Override public void open(Scope scope, UUID publication, UUID attempt, Instant startedAt) {
         sql.update("""
                 INSERT INTO formal_exam_opportunities

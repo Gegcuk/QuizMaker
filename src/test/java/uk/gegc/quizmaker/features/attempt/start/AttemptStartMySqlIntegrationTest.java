@@ -1640,6 +1640,205 @@ class AttemptStartMySqlIntegrationTest {
     @Autowired uk.gegc.quizmaker.features.result.application.ResultSelectionService examSelection;
 
     @ParameterizedTest @ValueSource(booleans = {false, true})
+    void automaticExamSuccessClosesAllStartsRegardlessOfEarlyScoreVisibility(boolean early) {
+        var participant = formalParticipant();
+        var publication = certificateExam(participant, new FormalExamPolicy.CertificateTerms(
+                FormalExamPolicy.CompletionMode.AUTOMATIC_SUCCESS, 7200, false, null, false), early, 3);
+        var command = assignmentCommand(publication, "automatic-success");
+        authenticate(participant.name());
+        var grade = gradeFormal(randomStarts().startFormalExam(command, true), 16);
+        // Check the start before any opportunity read can persist the derived closure.
+        denied(() -> starts.startFormalExam(assignmentCommand(publication, "after-success"), true), ENTRY_CLOSED);
+        var progress = examOpportunities.read(command.publication());
+        assertThat(progress.closure()).isEqualTo(uk.gegc.quizmaker.features.attempt.domain.repository.FormalExamOpportunityRepository.Closure.SUCCESS);
+        assertThat(progress.finalizedAt()).isNotNull();
+        assertThat(progress.currentScoreBasisPoints()).isEqualTo(early ? 8000 : null);
+        assertThat(progress.canContinue()).isFalse();
+        assertThat(proof(command.publication(), null)).isEmpty();
+        assertThat(count("attempt_assignment_start_binding")).isOne();
+        releaseFormalGrade(publication, grade);
+        assertThat(proof(command.publication(), null)).isPresent();
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void certificateProofWaitsForACompletedOrdinaryOrRiskRetakeToBeGradedAndPublished(boolean riskMode) {
+        var participant = formalParticipant();
+        var publication = certificateExam(participant, new FormalExamPolicy.CertificateTerms(
+                FormalExamPolicy.CompletionMode.LEARNER_CHOICE, 7200, riskMode, null, false), riskMode, 3);
+        var command = assignmentCommand(publication, "pending-predecessor");
+        authenticate(participant.name());
+        var predecessor = gradeFormal(randomStarts().startFormalExam(command, true), 16);
+        var retake = assignmentCommand(publication, "pending-retake");
+        if (riskMode) {
+            var offer = examOpportunities.offerRisk(command.publication()).riskOffer();
+            retake = new AttemptStartService.AssignmentCommand(retake.version(), retake.publication(), retake.key(), offer.id());
+        }
+        var submission = submitFormal(randomStarts().startFormalExam(retake, true), 0);
+        releaseFormalGrade(publication, predecessor);
+        assertThat(proof(command.publication(), null)).isEmpty();
+        assertThat(proof(command.publication(), null)).isEmpty();
+        var next = grades.finalizeSubmission(submission);
+        assertThat(proof(command.publication(), null)).isEmpty();
+        releaseFormalGrade(publication, next);
+        var resultingProof = proof(command.publication(), null);
+        if (riskMode) assertThat(resultingProof).isEmpty();
+        else assertThat(resultingProof).get().extracting(it -> it.resultId()).isEqualTo(predecessor.id());
+    }
+
+    @Test
+    void certificateProofRestoresThePredecessorAfterCommittedAndReplayedTechnicalCancellation() {
+        var participant = formalParticipant();
+        var publication = certificateExam(participant, new FormalExamPolicy.CertificateTerms(
+                FormalExamPolicy.CompletionMode.LEARNER_CHOICE, 7200, true, null, false), true, 3);
+        grant(ownerId, "ATTEMPT_EMERGENCY_CANCEL");
+        var command = assignmentCommand(publication, "cancel-predecessor");
+        authenticate(participant.name());
+        var predecessor = gradeFormal(randomStarts().startFormalExam(command, true), 16);
+        var offer = examOpportunities.offerRisk(command.publication()).riskOffer();
+        var risk = new AttemptStartService.AssignmentCommand(1, command.publication(), CommandReceipt.Key.from("cancel-risk"), offer.id());
+        var attempt = randomStarts().startFormalExam(risk, true);
+        releaseFormalGrade(publication, predecessor);
+        assertThat(proof(command.publication(), null)).isEmpty();
+        var cancel = stopCommand(publication, AssignmentStop.Operation.CANCEL_ONE, attempt.attemptId());
+        var cancelled = asAssignmentOperator(cancel);
+        assertThat(asAssignmentOperator(cancel)).isEqualTo(cancelled);
+        authenticate(participant.name());
+        var restored = proof(command.publication(), null).orElseThrow();
+        assertThat(restored.resultId()).isEqualTo(predecessor.id());
+        assertThat(proof(command.publication(), null)).contains(restored);
+    }
+
+    @Test
+    void firstFormalReadBatchesSqlAcrossMultipleReleasedResults(TestReporter reporter) {
+        var single = formalParticipant();
+        var multiple = formalParticipant();
+        var roster = List.of(single.id(), multiple.id());
+        var publication = publishFormalDraft(formalDraft(formalBooleanBank(), roster, 4, 0, null, personal(),
+                new Capacity(null, null), null, new FormalExamPolicy.CertificateTerms(
+                        FormalExamPolicy.CompletionMode.LEARNER_CHOICE, 7200, false, null, false)), roster);
+        var results = new ArrayList<uk.gegc.quizmaker.features.result.domain.model.AutomaticResult>();
+        var reference = assignmentCommand(publication, "count-one").publication();
+        authenticate(single.name());
+        results.add(gradeFormal(randomStarts().startFormalExam(assignmentCommand(publication, "count-one"), true), 12));
+        authenticate(multiple.name());
+        for (int attempt = 0; attempt < 4; attempt++) {
+            results.add(gradeFormal(randomStarts().startFormalExam(assignmentCommand(publication, "count-" + attempt), true), 12));
+        }
+        results.forEach(grade -> releaseFormalGrade(publication, grade));
+        assertThat(count("result_selection_entry")).isZero();
+        authenticate(single.name());
+        long one = opportunitySelectCount(reference);
+        long oneReplay = opportunitySelectCount(reference);
+        authenticate(multiple.name());
+        long four = opportunitySelectCount(reference);
+        long fourReplay = opportunitySelectCount(reference);
+        reporter.publishEntry(Map.of("oneCold", Long.toString(one), "fourCold", Long.toString(four),
+                "oneWarm", Long.toString(oneReplay), "fourWarm", Long.toString(fourReplay)));
+        assertThat(four).isEqualTo(one);
+        assertThat(fourReplay).isEqualTo(oneReplay);
+        assertThat(count("result_selection_entry")).isEqualTo(5);
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {true, false})
+    void certificateProofSerializesWithConcurrentCorrectionAndTechnicalInvalidation(boolean proofFirst) throws Exception {
+        var participant = formalParticipant();
+        var publication = certificateExam(participant, new FormalExamPolicy.CertificateTerms(
+                FormalExamPolicy.CompletionMode.LEARNER_CHOICE, 7200, true, null, true), true, 3);
+        var command = assignmentCommand(publication, "concurrent-proof-first");
+        var reference = command.publication();
+        authenticate(participant.name());
+        var predecessor = gradeFormal(randomStarts().startFormalExam(command, true), 16);
+        var offer = examOpportunities.offerRisk(reference).riskOffer();
+        var retake = new AttemptStartService.AssignmentCommand(1, reference, CommandReceipt.Key.from("concurrent-proof-risk"), offer.id());
+        var risk = gradeFormal(randomStarts().startFormalExam(retake, true), 15);
+        releaseFormalGrade(publication, predecessor);
+        releaseFormalGrade(publication, risk);
+        var initial = new uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService.Approval(risk.id(), 1);
+        assertThat(proof(reference, initial)).isPresent();
+        var correction = new uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Version(UUID.randomUUID(), predecessor.id(), 2,
+                uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Disposition.RELEASED, 8500);
+        var invalidation = new uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Version(UUID.randomUUID(), risk.id(), 2,
+                uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Disposition.TECHNICALLY_INVALID, null);
+        var reached = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var pool = Executors.newFixedThreadPool(3);
+        try {
+            Future<Optional<uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService.Proof>> issuer;
+            Future<?> invalidator;
+            if (proofFirst) {
+                issuer = pool.submit(() -> {
+                    authenticate(participant.name());
+                    try {
+                        return tx.execute(status -> {
+                            var candidate = proof(reference, initial);
+                            reached.countDown();
+                            awaitProofGate(release);
+                            return candidate;
+                        });
+                    } finally { SecurityContextHolder.clearContext(); }
+                });
+                assertThat(reached.await(15, TimeUnit.SECONDS)).isTrue();
+                invalidator = pool.submit(() -> examSelection.projectVersion(invalidation));
+                awaitAssignmentLock("result_selection_scope", invalidator);
+            } else {
+                invalidator = pool.submit(() -> tx.execute(status -> {
+                    examSelection.projectVersion(invalidation);
+                    reached.countDown();
+                    awaitProofGate(release);
+                    return null;
+                }));
+                assertThat(reached.await(15, TimeUnit.SECONDS)).isTrue();
+                issuer = pool.submit(() -> {
+                    authenticate(participant.name());
+                    try { return proof(reference, initial); }
+                    finally { SecurityContextHolder.clearContext(); }
+                });
+                awaitAssignmentLock("result_selection_scope", issuer);
+            }
+            var correcting = pool.submit(() -> examSelection.projectVersion(correction));
+            awaitAssignmentLock("result_selection_scope", correcting);
+            release.countDown();
+            var observed = issuer.get(20, TimeUnit.SECONDS);
+            if (proofFirst) assertThat(observed.orElseThrow().resultId()).isEqualTo(risk.id());
+            else assertThat(observed).isEmpty();
+            invalidator.get(20, TimeUnit.SECONDS);
+            correcting.get(20, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+        }
+        assertThat(proof(reference, initial)).isEmpty();
+        var approval = new uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService.Approval(predecessor.id(), 2);
+        var restored = proof(reference, approval).orElseThrow();
+        assertThat(restored.resultId()).isEqualTo(predecessor.id());
+        assertThat(restored.resultVersion()).isEqualTo(2);
+        examSelection.projectVersion(invalidation);
+        examSelection.projectVersion(correction);
+        assertThat(proof(reference, approval)).contains(restored);
+    }
+
+    private static void awaitProofGate(CountDownLatch gate) {
+        try {
+            awaitAssignmentGate(gate);
+        } catch (SQLException failure) {
+            throw new AssertionError("Could not release the proof transaction", failure);
+        }
+    }
+
+    private long opportunitySelectCount(Reference reference) {
+        return tx.execute(status -> {
+            long before = mysqlSelects();
+            assertThat(examOpportunities.read(reference).currentScoreBasisPoints()).isEqualTo(6000);
+            return mysqlSelects() - before;
+        });
+    }
+
+    private long mysqlSelects() {
+        return sql.queryForObject("SHOW SESSION STATUS LIKE 'Com_select'", (row, n) -> row.getLong(2));
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
     void formalEarlyScoreIsAnExplicitOptInEvenWithoutCertificates(boolean early) {
         var participant = formalParticipant();
         var publication = publishFormalDraft(formalDraft(formalBooleanBank(), List.of(participant.id()), 1, 0,
@@ -1830,6 +2029,10 @@ class AttemptStartMySqlIntegrationTest {
     }
 
     private uk.gegc.quizmaker.features.result.domain.model.AutomaticResult gradeFormal(AttemptStartService.Result start, int correct) {
+        return grades.finalizeSubmission(submitFormal(start, correct));
+    }
+
+    private UUID submitFormal(AttemptStartService.Result start, int correct) {
         long version = start.stateVersion();
         for (int item = 0; item < 20; item++) {
             var view = delivery.read(start.attemptId());
@@ -1843,7 +2046,7 @@ class AttemptStartMySqlIntegrationTest {
         }
         var submission = submissions.submit(new AttemptSubmissionService.Command(start.attemptId(), version, true,
                 CommandReceipt.Key.from(UUID.randomUUID().toString())));
-        return grades.finalizeSubmission(submission.submissionId());
+        return submission.submissionId();
     }
 
     private void releaseFormalGrade(AssignmentPublication.Result publication,

@@ -1,12 +1,21 @@
 package uk.gegc.quizmaker.features.attempt.api;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.List;
 import java.util.UUID;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
 import org.springdoc.core.configuration.SpringDocConfiguration;
 import org.springdoc.core.properties.SpringDocConfigProperties;
 import org.springdoc.webmvc.core.configuration.MultipleOpenApiSupportConfiguration;
@@ -20,6 +29,7 @@ import org.springframework.security.test.context.support.WithMockUser;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.web.servlet.mvc.method.annotation.HttpEntityMethodProcessor;
 import uk.gegc.quizmaker.features.attempt.api.dto.AttemptFormResponse;
 import uk.gegc.quizmaker.features.attempt.application.AttemptDeliveryService;
 import uk.gegc.quizmaker.features.attempt.application.AttemptStartService;
@@ -108,6 +118,65 @@ class ResponseAcceptanceOpenApiTest {
                 .andExpect(jsonPath("$.currentScoreBasisPoints").doesNotExist());
     }
 
+    @ParameterizedTest
+    @MethodSource("malformedOpportunityCommands")
+    @WithMockUser
+    void malformedOpportunityCommandsAreRejectedBeforeCallingTheService(String endpoint, String body) throws Exception {
+        mvc.perform(post(EXAM_OPPORTUNITY + endpoint, UUID.randomUUID())
+                        .header("Idempotency-Key", UUID.randomUUID()).contentType("application/json").content(body))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("START_INVALID_INPUT"));
+        verifyNoInteractions(opportunities);
+    }
+
+    private static Stream<Arguments> malformedOpportunityCommands() {
+        String prefix = "{\"publicationId\":\"00000000-0000-0000-0000-000000000001\",\"publicationNumber\":";
+        return Stream.of("/finalize", "/risk-offers").flatMap(endpoint -> Stream.of(
+                prefix + "1} {", prefix + "1} {}", prefix + "1.9}", prefix + "1,\"finalize\":false}",
+                prefix + "1,\"publicationNumber\":2}")
+                .map(body -> Arguments.of(endpoint, body)));
+    }
+
+    @ParameterizedTest @ValueSource(strings = {"DEBUG", "TRACE"})
+    @WithMockUser
+    void formalOpportunityResponsesKeepScoreAndOfferOutOfMvcLogs(String level) throws Exception {
+        var assignment = UUID.randomUUID();
+        var publication = UUID.randomUUID();
+        var offer = UUID.randomUUID();
+        var reference = new uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Reference(assignment, publication, 1);
+        var close = java.time.Instant.parse("2026-12-31T18:00:00Z");
+        var view = new uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService.Progress(
+                null, 1L, close, null, null, true, false, 7341,
+                new uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService.RiskOffer(offer, close));
+        when(opportunities.read(reference)).thenReturn(view);
+        when(opportunities.offerRisk(reference)).thenReturn(view);
+        when(opportunities.finalizeOpportunity(eq(reference), any(UUID.class))).thenReturn(view);
+        var logger = (Logger) LoggerFactory.getLogger(HttpEntityMethodProcessor.class);
+        var originalLevel = logger.getLevel();
+        var events = new ListAppender<ILoggingEvent>();
+        events.start();
+        logger.addAppender(events);
+        logger.setLevel(Level.valueOf(level));
+        try {
+            mvc.perform(get(EXAM_OPPORTUNITY, assignment).param("publicationId", publication.toString()).param("publicationNumber", "1"))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.currentScoreBasisPoints").value(7341))
+                    .andExpect(jsonPath("$.riskOffer.id").value(offer.toString()));
+            String body = json.writeValueAsString(new FormalExamOpportunityController.Publication(publication, 1));
+            for (var endpoint : List.of("/risk-offers", "/finalize")) {
+                mvc.perform(post(EXAM_OPPORTUNITY + endpoint, assignment).contentType("application/json").content(body)
+                                .header("Idempotency-Key", UUID.randomUUID()))
+                        .andExpect(status().isOk()).andExpect(jsonPath("$.currentScoreBasisPoints").value(7341))
+                        .andExpect(jsonPath("$.riskOffer.id").value(offer.toString()));
+            }
+            var messages = events.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
+            assertThat(messages).noneMatch(l -> l.contains("7341") || l.contains(offer.toString()));
+            if ("TRACE".equals(level)) assertThat(messages.stream().filter(l -> l.contains("FormalExamOpportunity[redacted]"))).hasSize(3);
+        } finally {
+            logger.setLevel(originalLevel);
+            logger.detachAppender(events);
+            events.stop();
+        }
+    }
     private static final String BODY = """
             {"formItemId":"00000000-0000-0000-0000-000000000002","expectedStateVersion":1,"response":{"type":"TRUE_FALSE","answer":true}}
             """;

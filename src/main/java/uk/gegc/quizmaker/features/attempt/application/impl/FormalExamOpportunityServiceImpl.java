@@ -38,6 +38,7 @@ import uk.gegc.quizmaker.features.attempt.domain.repository.FormalExamOpportunit
 import uk.gegc.quizmaker.features.attempt.domain.repository.FormalExamOpportunityRepository.Offer;
 import uk.gegc.quizmaker.features.attempt.domain.repository.FormalExamOpportunityRepository.State;
 import uk.gegc.quizmaker.features.result.application.ResultSelectionService;
+import uk.gegc.quizmaker.features.result.application.ResultSelectionService.FormalScore;
 import uk.gegc.quizmaker.features.result.domain.model.ResultSelection;
 import uk.gegc.quizmaker.features.result.domain.model.ResultSelection.RiskConsent;
 import uk.gegc.quizmaker.features.result.domain.model.disclosure.ResultDisclosure;
@@ -179,7 +180,8 @@ public class FormalExamOpportunityServiceImpl implements FormalExamOpportunitySe
         var current = reconcile(context, scope);
         var terms = current.exam().certificate();
         var selected = current.selected();
-        if (terms == null || current.state() == null || current.closure() == null || current.active()) return Optional.empty();
+        if (terms == null || current.state() == null || current.closure() == null || current.active()
+                || current.unresolvedResult()) return Optional.empty();
         if (selected == null || selected.basisPoints() < FormalExamPolicy.RULES.passBasisPoints()
                 || terms.notBefore() != null && current.now().isBefore(terms.notBefore())
                 || terms.approvalRequired() && (approval == null || !selected.resultId().equals(approval.resultId())
@@ -238,25 +240,30 @@ public class FormalExamOpportunityServiceImpl implements FormalExamOpportunitySe
         var selected = select(grades, exam);
         boolean active = facts.starts().stream().anyMatch(a -> a.execution() == RetakeEligibility.Execution.ACTIVE);
         boolean automatic = exam.certificate() != null && exam.certificate().completionMode() == CompletionMode.AUTOMATIC_SUCCESS;
-        boolean awaitingGrade = automatic && facts.starts().stream().filter(a -> a.execution() == RetakeEligibility.Execution.COMPLETED)
-                .count() > grades.size();
-        var closure = closure(state, now, close, active, automatic, selected, assessment.remainingAttempts());
-        return new Snapshot(exam, state, now, close, facts, assessment, active, awaitingGrade, grades, selected, closure);
+        var outcomes = state == null ? null : opportunities.outcomes(scope, assignment.id(), FormalExamPolicy.RULES.passBasisPoints());
+        boolean awaitingGrade = automatic && outcomes != null && outcomes.awaitingGrade();
+        boolean passingGrade = outcomes != null && outcomes.passingGrade();
+        if (passingGrade && exam.certificate().riskRetake()) {
+            // Risk retakes require earlyScore, so the selected version is visible to this learner.
+            // A superseded passing grade cannot automatically close the opportunity.
+            passingGrade = !outcomes.unresolvedRisk() && selected != null
+                    && selected.basisPoints() >= FormalExamPolicy.RULES.passBasisPoints();
+        }
+        var closure = closure(state, now, close, active, automatic, passingGrade, assessment.remainingAttempts());
+        return new Snapshot(exam, state, now, close, facts, assessment, active, awaitingGrade,
+                outcomes != null && (outcomes.unresolvedResult() || outcomes.unresolvedRisk()), grades, selected, closure);
     }
 
     private ResultSelection.Reference select(List<GradedAttempt> grades, FormalExamPolicy exam) {
+        var visible = grades.stream().filter(grade -> grade.officiallyReleased() || exam.earlyScore() != null).toList();
+        var projected = selection.projectFormalScores(visible.stream().filter(grade -> grade.projectedScope() == null)
+                .map(grade -> new FormalScore(grade.resultId(), grade.officiallyReleased())).toList());
         UUID scope = null;
         UUID result = null;
-        for (var grade : grades) {
-            if (!grade.officiallyReleased() && exam.earlyScore() == null) continue;
-            var projected = grade.projectedScope();
-            if (projected == null) {
-                var candidate = grade.officiallyReleased() ? selection.projectReleased(grade.resultId())
-                        : selection.projectEarlyScore(grade.resultId());
-                projected = candidate.scopeId();
-            }
-            if (scope != null && exam.certificate() != null) require(scope.equals(projected), CONFLICT);
-            scope = projected;
+        for (var grade : visible) {
+            var scopeId = grade.projectedScope() == null ? projected.get(grade.resultId()).scopeId() : grade.projectedScope();
+            if (scope != null && exam.certificate() != null) require(scope.equals(scopeId), CONFLICT);
+            scope = scopeId;
             result = grade.resultId();
         }
         return result == null ? null : selectedResults.location(result).flatMap(selection::read)
@@ -264,11 +271,11 @@ public class FormalExamOpportunityServiceImpl implements FormalExamOpportunitySe
     }
 
     private static Closure closure(State state, Instant now, Instant close, boolean active, boolean automatic,
-            ResultSelection.Reference result, long remaining) {
+            boolean passingGrade, long remaining) {
         if (state == null || active) return null;
         if (state.closure() != null) return state.closure();
         if (!now.isBefore(close)) return Closure.WINDOW_CLOSED;
-        if (result == null || result.basisPoints() < FormalExamPolicy.RULES.passBasisPoints()) return null;
+        if (!passingGrade) return null;
         if (automatic) return Closure.SUCCESS;
         return remaining == 0 ? Closure.EXHAUSTED : null;
     }
@@ -337,5 +344,5 @@ public class FormalExamOpportunityServiceImpl implements FormalExamOpportunitySe
 
     private record Snapshot(FormalExamPolicy exam, State state, Instant now, Instant close, RetakeEligibility.Facts facts,
                             RetakeEligibility.Assessment assessment, boolean active, boolean waitingForAutomaticGrade,
-                            List<GradedAttempt> grades, ResultSelection.Reference selected, Closure closure) { }
+                            boolean unresolvedResult, List<GradedAttempt> grades, ResultSelection.Reference selected, Closure closure) { }
 }

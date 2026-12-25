@@ -14,10 +14,12 @@ public interface FormalExamOpportunityRepository {
                  Instant finalizedAt, Closure closure, UUID finalizeKey) { }
 
     record GradedAttempt(UUID resultId, UUID projectedScope, boolean officiallyReleased) { }
+    record Outcomes(boolean passingGrade, boolean awaitingGrade, boolean unresolvedResult, boolean unresolvedRisk) { }
     record Offer(UUID id, UUID resultId, long resultVersion, Instant deadline) { }
 
     Optional<State> find(Scope scope);
     List<GradedAttempt> grades(Scope scope, UUID publicationId);
+    Outcomes outcomes(Scope scope, UUID publicationId, int passingScore);
     Optional<Offer> offer(Scope scope);
     void saveOffer(Scope scope, Offer offer);
     void clearOffer(Scope scope);

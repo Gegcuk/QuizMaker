@@ -22,12 +22,20 @@ valid lower score replaces it. After explicit consent, send `riskOfferId` to the
 an idempotency key. `POST .../formal/opportunity/finalize` uses a UUID idempotency key and closes
 remaining starts once the learner chooses to finish. The proof consumed by the future issuer checks
 the selected result version, official release, completion and all configured certificate gates in
-the consuming transaction.
+the consuming transaction. A submitted attempt still blocks proof while its result can change
+selection. A risk commitment must settle through its result or a recorded authorized cancellation.
+Automatic completion uses the authoritative passing grade even when the participant cannot see
+the score. Score visibility and certificate proof retain their independent checks.
+
+Cold opportunity reads prepare missing projections in bounded SQL batches. The query-count
+regression measures server-side SELECTs for one and four released results, then repeats the same
+reads after projection. The concurrency regression holds actual MySQL locks while proof,
+correction and invalidation contend for the same result scope.
 
 Run the focused MySQL and HTTP tests before the canonical verification gate.
 
 ```shell
-./mvnw -o test '-Dtest=AttemptStartMySqlIntegrationTest#formalEarlyScoreIsAnExplicitOptInEvenWithoutCertificates+realCertificateRetakesKeepTheComparableFormAndRestoreOnlyTheCurrentRiskPredecessor+certificateFinalizeAndStartSerializeOnTheRealAllowanceGuard+certificateProofRequiresCurrentApprovalAndOfficialReleaseEvenWithAnEarlyScore,ResponseAcceptanceOpenApiTest,AssignmentDraftOpenApiTest'
+./mvnw -o test '-Dtest=AttemptStartMySqlIntegrationTest#formalEarlyScoreIsAnExplicitOptInEvenWithoutCertificates+realCertificateRetakesKeepTheComparableFormAndRestoreOnlyTheCurrentRiskPredecessor+certificateFinalizeAndStartSerializeOnTheRealAllowanceGuard+certificateProofRequiresCurrentApprovalAndOfficialReleaseEvenWithAnEarlyScore+automaticExamSuccessClosesAllStartsRegardlessOfEarlyScoreVisibility+certificateProofWaitsForACompletedOrdinaryOrRiskRetakeToBeGradedAndPublished+certificateProofRestoresThePredecessorAfterCommittedAndReplayedTechnicalCancellation+firstFormalReadBatchesSqlAcrossMultipleReleasedResults+certificateProofSerializesWithConcurrentCorrectionAndTechnicalInvalidation,ResponseAcceptanceOpenApiTest,AssignmentDraftOpenApiTest'
 ```
 
 ## Author publication to first Learning review (#1082, stage 1)
