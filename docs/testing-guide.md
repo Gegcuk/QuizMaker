@@ -4620,6 +4620,61 @@ The release-quality command is `./mvnw verify`. It runs the bounded parallel lan
 - Test profiles disable automatic Stripe pack synchronization. A test that needs pack synchronization must provide a fake `StripePackSyncService` or explicitly opt into the live-provider lane; a real-looking key must never activate background network access.
 - When CI fails, download the `surefire-reports` artifact. It includes Surefire/Failsafe reports, fork dumps, and JaCoCo output, subject to the workflow retention policy.
 
+#### Local verification evidence
+
+Run `tools/agent/verify.py` from a backend checkout on macOS or Linux with Python 3,
+Git, JDK 17, and the pinned Maven distribution and dependencies already cached.
+MySQL-backed checks use the repository's disposable local MySQL test configuration.
+The launcher runs Maven offline with the standard lanes and JaCoCo gate. It selects
+the `local-verification-evidence` resource profile, uses test credentials and confines
+Spring Boot's default configuration search to the classpath root and its `config/`
+directory. It directs the optional `.env` import to an absent file and excludes local
+secret resources from Maven output. The local MySQL port and credentials can be
+supplied through the existing test environment variables.
+
+1. Run a focused check for the feature. Use exact Java class names, including quoted
+   binary names such as `'QuizPublishValidatorTest$DifferentQuestionTypes'` for nested
+   classes, or select a named `--concern` from the CLI help.
+
+   ```bash
+   python3 -B tools/agent/verify.py test AttemptStartValidationTest
+   python3 -B tools/agent/verify.py test --concern verification-contracts
+   ```
+
+2. Stage the candidate files and run the complete gate when required.
+
+   ```bash
+   python3 -B tools/agent/verify.py verify
+   ```
+
+3. Copy the report path from the summary. Compare it with the Git index before
+   committing and with the resulting commit before publishing.
+
+   ```bash
+   python3 -B tools/agent/verify.py check /path/to/report.json --against index
+   python3 -B tools/agent/verify.py check /path/to/report.json --against head
+   ```
+
+The JSON report records the starting commit, candidate tree, command, tool versions,
+Maven exit code, fresh Surefire counts when available, and the location of the complete
+log. The report and log are stored in a private directory under the system temporary
+directory. Inspect the complete log locally when the summary reports a failure or
+missing evidence. The reported test scope stays attached to the result when it is rechecked.
+Rerun checks that produced version 1 reports before relying on them for publication.
+
+The candidate tree records the checked-out contents of tracked files using a temporary
+Git index and object directory. Stage intended new build inputs or identify each with
+`--include <project-relative-file>`. Review the index separately before publication.
+The launcher excludes local secrets, uploads and private Postman files. Other untracked
+or ignored files in build-input directories require resolution before evidence can be
+recorded. File and directory metadata detect edits, including files or packages created
+and removed during Maven execution. Those changes mark the report stale even if Maven
+passes. `check` also compares the current working tree to the tested tree.
+
+The wrapper uses the checkout's normal `target/` directory and starts with `clean` so
+reports are from the current run. Allow other builds using that checkout to finish before
+starting. Run launcher regression tests with `python3 -B -m unittest discover -s tools/agent`.
+
 ### CI runner interruption diagnostics
 
 Every CI run that reaches the offline verification step collects runner metrics. For

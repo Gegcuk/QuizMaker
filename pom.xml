@@ -570,6 +570,20 @@
     </build>
 
     <profiles>
+        <profile>
+            <id>local-verification-evidence</id>
+            <build>
+                <resources>
+                    <resource>
+                        <directory>src/main/resources</directory>
+                        <excludes>
+                            <exclude>secret.properties</exclude>
+                            <exclude>local-secret.properties</exclude>
+                        </excludes>
+                    </resource>
+                </resources>
+            </build>
+        </profile>
         <!-- Opt-in only: provision one independent MySQL server per fork before use. -->
         <profile>
             <id>context-forks</id>
