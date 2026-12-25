@@ -34,6 +34,8 @@ class RolloutTest(unittest.TestCase):
         self.observation_failed = False
         self.elapsed = 0
         self.fallback_probes = 0
+        self.database_unavailable = None
+        self.readiness_checks = []
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -54,7 +56,7 @@ class RolloutTest(unittest.TestCase):
         self.addCleanup(clock.stop)
         clock.start()
 
-    def command(self, arguments, _operation, **_options):
+    def command(self, arguments, operation, **_options):
         if arguments[0] == "bash":
             return f"QUIZMAKER_ACTIVE_RELEASE={PREVIOUS}"
         if arguments[:3] == ["docker", "image", "inspect"]:
@@ -79,16 +81,21 @@ class RolloutTest(unittest.TestCase):
             self.assertIn(container, (OLD_ID, NEW_ID))
             self.assertEqual("curl", command)
             self.assertEqual("http://127.0.0.1:8081/actuator/health/readiness", arguments[-1])
+            self.readiness_checks.append((container, self.events[-1]))
+            if container == self.database_unavailable:
+                raise rollout.RolloutError(operation)
             if container == NEW_ID and self.drain_polled and self.failure == "private-readiness":
-                raise rollout.RolloutError(_operation)
+                raise rollout.RolloutError(operation)
             if container == OLD_ID and self.port == 18080 and self.failure == "rollback-private-readiness":
-                raise rollout.RolloutError(_operation)
+                raise rollout.RolloutError(operation)
             if container == OLD_ID and self.port == 8080 and self.failure == "workers-after-switch-private-readiness":
-                raise rollout.RolloutError(_operation)
+                raise rollout.RolloutError(operation)
             return "200"
         if arguments[:2] == ["docker", "tag"]:
             self.assertEqual(OLD_IMAGE, arguments[2])
             self.previous_tagged = True
+            if self.failure == "pre-switch-database":
+                self.database_unavailable = NEW_ID
             return ""
         self.fail("Unexpected rollout operation")
 
@@ -121,7 +128,8 @@ class RolloutTest(unittest.TestCase):
             raise rollout.RolloutError("new external route refused")
         if api and port == 18080 and self.failure == "split-route":
             raise rollout.RolloutError("API still reaches the old upstream")
-        if api and port == 18080 and self.drain_polled and self.failure in {"late-https", "rollback-settings"}:
+        if api and port == 18080 and self.drain_polled and self.failure in {
+                "late-https", "rollback-settings", "restored-final-database"}:
             self.assert_restart_settings("candidate")
             raise rollout.RolloutError("candidate final HTTPS failed")
         if api and port == 18080 and self.observation_failed and self.failure in {
@@ -129,6 +137,11 @@ class RolloutTest(unittest.TestCase):
             raise rollout.RolloutError("candidate final HTTPS failed")
         if api and port == 8080 and self.drain_polled and self.failure == "rollback-final":
             raise rollout.RolloutError("restored route final HTTPS failed")
+        if api and self.drain_polled:
+            if port == 18080 and self.failure == "candidate-final-database":
+                self.database_unavailable = NEW_ID
+            if port == 8080 and self.failure == "restored-final-database":
+                self.database_unavailable = OLD_ID
         if not api and port == 8080 and self.generation == 3 and self.failure in {
                 "persistent-workers", "persistent-workers-bad-route"}:
             self.fallback_probes += 1
@@ -195,6 +208,8 @@ class RolloutTest(unittest.TestCase):
                           "installed", ("drain", 18080), ("external", 18080), ("api", 18080), ("removed", OLD_ID)], self.events)
         self.assert_restart_settings("candidate")
         self.remove.assert_called_once_with(OLD_ID)
+        self.assertEqual((NEW_ID, ("api", 8080)), self.readiness_checks[0])
+        self.assertEqual((NEW_ID, ("api", 18080)), self.readiness_checks[-1])
 
     def test_refused_configuration_never_starts_candidate_or_changes_route(self):
         self.failure = "config"
@@ -243,6 +258,17 @@ class RolloutTest(unittest.TestCase):
         self.install.assert_not_called()
         self.remove.assert_called_once_with(NEW_ID)
 
+    def test_fresh_private_readiness_refuses_switch_after_docker_reports_healthy(self):
+        self.failure = "pre-switch-database"
+        with self.assertRaisesRegex(rollout.RolloutError, "candidate did not pass private readiness before switching"):
+            self.deploy()
+        self.assertEqual(8080, self.port)
+        self.assertTrue(self.ready(NEW_ID))
+        self.assertNotIn(("switch", 18080), self.events)
+        self.assert_restart_settings("previous")
+        self.install.assert_not_called()
+        self.remove.assert_called_once_with(NEW_ID)
+
     def assert_final_candidate_failure_rolls_back(self, failure, message):
         self.failure = failure
         output = StringIO()
@@ -270,6 +296,13 @@ class RolloutTest(unittest.TestCase):
     def test_candidate_https_failure_after_drain_rolls_back_route_and_saved_settings(self):
         self.assert_final_candidate_failure_rolls_back("late-https", "candidate final HTTPS failed")
         self.assertIn(("drain", 18080), self.events)
+
+    def test_candidate_loses_database_during_final_https_probe_and_rolls_back(self):
+        self.assert_final_candidate_failure_rolls_back("candidate-final-database",
+                                                       "candidate did not pass final private readiness")
+        self.assertTrue(self.ready(NEW_ID))
+        self.assertIn((NEW_ID, ("api", 18080)), self.readiness_checks)
+        self.assertEqual((OLD_ID, ("api", 8080)), self.readiness_checks[-1])
 
     def test_candidate_verification_is_mandatory_even_when_worker_observation_fails(self):
         self.assert_final_candidate_failure_rolls_back("workers-and-https", "candidate final HTTPS failed")
@@ -345,6 +378,20 @@ class RolloutTest(unittest.TestCase):
             self.deploy()
         self.assertEqual(8080, self.port)
         self.assertIn(("drain", 8080), self.events)
+        self.assert_restart_settings("previous")
+        self.assertNotIn("Rollback verified", output.getvalue())
+        self.remove.assert_not_called()
+
+    def test_restored_backend_loses_database_during_final_https_probe_with_confirmed_worker_generation(self):
+        self.failure = "restored-final-database"
+        output = StringIO()
+        with redirect_stdout(output), self.assertRaisesRegex(rollout.RolloutError,
+                "Rollback could not be verified: The restored backend did not pass final private readiness"):
+            self.deploy()
+        self.assertEqual(8080, self.port)
+        self.assertTrue(self.ready(OLD_ID))
+        self.assertIn(("drain", 8080), self.events)
+        self.assertEqual((OLD_ID, ("api", 8080)), self.readiness_checks[-1])
         self.assert_restart_settings("previous")
         self.assertNotIn("Rollback verified", output.getvalue())
         self.remove.assert_not_called()

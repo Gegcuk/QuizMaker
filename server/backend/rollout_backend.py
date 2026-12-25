@@ -316,15 +316,17 @@ def rollout(release, expected_active, deployment_id, compose, publish_configurat
         old_workers = current_workers()
         run(["docker", "tag", previous_image, f"quizmaker-backend:rollback-{release[:12]}"],
             "Could not record the previous backend image for rollback")
-        print(f"Candidate verified. Switching from {expected_active} to {release}.", flush=True)
         if port_container(next_port) != candidate or not ready(candidate):
             raise RolloutError("Candidate identity or readiness changed before switching")
+        verify_private_readiness(candidate, "The candidate did not pass private readiness before switching")
+        print(f"Candidate verified. Switching from {expected_active} to {release}.", flush=True)
         switching = True
         switch(next_port, old_workers)
         verify_route(next_port, candidate)
         restore_configuration = publish_configuration()
         drained_workers = wait_for_drain(old_workers, next_port, candidate)
         verify_route(next_port, candidate)
+        verify_private_readiness(candidate, "The candidate did not pass final private readiness")
     except RolloutError as failure:
         if not switching:
             try:
@@ -361,8 +363,7 @@ def rollout(release, expected_active, deployment_id, compose, publish_configurat
             drained_workers = (wait_for_drain(candidate_workers, previous_port, previous)
                                if generation_confirmed else None)
             verify_route(previous_port, previous)
-            if not generation_confirmed:
-                verify_private_readiness(previous, "The restored backend did not pass final private readiness")
+            verify_private_readiness(previous, "The restored backend did not pass final private readiness")
         except RolloutError as rollback_failure:
             raise RolloutError(f"Rollback could not be verified: {rollback_failure}. "
                                "Both backends retained for operator recovery.") from None
