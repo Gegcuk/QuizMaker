@@ -13,13 +13,13 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.ApplicationContext;
 import org.springframework.mail.SimpleMailMessage;
 import org.springframework.mail.javamail.JavaMailSender;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.context.junit.jupiter.SpringJUnitConfig;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import uk.gegc.quizmaker.shared.email.impl.EmailServiceImpl;
 
@@ -55,16 +55,14 @@ class SmtpEmailServiceTest {
      */
     @Nested
     @Tag("db-serial")
-    @SpringBootTest
+    @SpringJUnitConfig(EmailTestConfiguration.class)
     @ActiveProfiles("test")
     @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
     @TestPropertySource(properties = {
         "app.email.provider=smtp",
         "spring.mail.username=",  // Empty - not configured
         "spring.mail.host=localhost",
-        "spring.mail.port=3025",
-        "spring.jpa.hibernate.ddl-auto=create-drop",
-        "spring.flyway.enabled=false"
+        "spring.mail.port=3025"
     })
     @DisplayName("Skip When Unconfigured Tests")
     class SkipWhenUnconfiguredTest {
@@ -178,7 +176,7 @@ class SmtpEmailServiceTest {
      */
     @Nested
     @Tag("db-serial")
-    @SpringBootTest
+    @SpringJUnitConfig(EmailTestConfiguration.class)
     @ActiveProfiles("test")
     @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
     @TestPropertySource(properties = {
@@ -191,14 +189,12 @@ class SmtpEmailServiceTest {
         "app.email.verification.subject=Email Verification - QuizMaker",
         "app.frontend.base-url=http://localhost:3000",
         "app.auth.reset-token-ttl-minutes=60",
-        "app.auth.verification-token-ttl-minutes=1440",
-        "spring.jpa.hibernate.ddl-auto=create-drop",
-        "spring.flyway.enabled=false"
+        "app.auth.verification-token-ttl-minutes=1440"
     })
     @DisplayName("Happy Path with Configured SMTP Tests")
     class HappyPathWithConfiguredSmtpTest {
 
-        @MockitoBean
+        @MockitoBean(enforceOverride = true)
         private JavaMailSender mailSender;
 
         @Autowired

@@ -4,6 +4,7 @@ import org.springframework.boot.autoconfigure.ImportAutoConfiguration;
 import org.springframework.boot.autoconfigure.mail.MailSenderAutoConfiguration;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.ComponentScan;
 import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.PropertySource;
 import org.springframework.context.support.PropertySourcesPlaceholderConfigurer;
@@ -19,7 +20,8 @@ import uk.gegc.quizmaker.shared.email.impl.EmailServiceImpl;
  */
 @TestConfiguration(proxyBeanMethods = false)
 @PropertySource("classpath:application.properties")
-@Import({AwsSesConfig.class, EmailProviderConfig.class, EmailServiceImpl.class})
+@Import({AwsSesConfig.class, EmailProviderConfig.class})
+@ComponentScan(basePackageClasses = EmailServiceImpl.class)
 @ImportAutoConfiguration(MailSenderAutoConfiguration.class)
 public class EmailTestConfiguration {
 

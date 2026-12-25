@@ -63,6 +63,7 @@ import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
+import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 import javax.sql.DataSource;
@@ -363,9 +364,12 @@ class ImmediateResultReleaseMySqlIntegrationTest {
                 .read(call.getArgument(0), call.getArgument(1), call.getArgument(2))).when(mediaReader).read(any(), any(), any());
         authoredExplanation = "protected-explanation";
         username = "acceptance-" + UUID.randomUUID().toString().substring(0, 12);
-        ownerId = user(username, true);
-        grant(ownerId, "ATTEMPT_READ", "ATTEMPT_CREATE");
-        quizId = newQuiz();
+        // Commit the owner, both roles and the initial quiz before the scenario starts.
+        tx.executeWithoutResult(status -> {
+            ownerId = user(username, true);
+            grant(ownerId, "ATTEMPT_READ", "ATTEMPT_CREATE");
+            quizId = saveQuiz().getId();
+        });
         authenticate(username);
     }
 
@@ -492,8 +496,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
 
     record Fixture(UUID attempt,UUID submission,List<ParticipantForm.Item> items) { }
     private Fixture fixture(List<QuestionType> families,int answered,int correct) {
-        quizId=newQuiz();
-        var revision=publish(0,families.stream().map(this::draft).toList());
+        var revision = publishNewQuiz(families);
         binding.bind(quizId,revision);
         var start=starts.start(command(revision,AnswerOrder.AUTHORED,"start-"+UUID.randomUUID()));
         var items=delivery.read(start.attemptId()).form().items();
@@ -795,7 +798,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
 
     @ParameterizedTest @ValueSource(booleans = {false, true})
     void resultSelectionRestoresOnlyTheCapturedStillEligibleRiskPredecessor(boolean cancelled) {
-        var revision = publish(0, IntStream.range(0, 5).mapToObj(i -> draft(QuestionType.TRUE_FALSE)).toList());
+        var revision = publish(0, drafts(Collections.nCopies(5, QuestionType.TRUE_FALSE)));
         binding.bind(quizId, revision);
         var initial = submitSelectionAttempt(startSelectionAttempt(revision, true), 4);
         var saved = bindManualFixture(initial, manualRule(), true);
@@ -932,7 +935,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
     private record SelectionRiskFixture(ManualFixture saved, ResultSelection.Location scope, String operator) { }
 
     private SelectionRiskFixture selectionRiskFixture() {
-        var revision = publish(0, IntStream.range(0, 5).mapToObj(i -> draft(QuestionType.TRUE_FALSE)).toList());
+        var revision = publish(0, drafts(Collections.nCopies(5, QuestionType.TRUE_FALSE)));
         binding.bind(quizId, revision);
         var initial = submitSelectionAttempt(startSelectionAttempt(revision, true), 4);
         var saved = bindManualFixture(initial, manualRule(), true);
@@ -1260,7 +1263,8 @@ class ImmediateResultReleaseMySqlIntegrationTest {
 
     private record MatchingAttempt(UUID id, ParticipantForm.Item item) { }
     private MatchingAttempt matchingAttempt(AnswerOrder order) {
-        quizId = newQuiz(); var revision = publish(0, List.of(draft(QuestionType.MATCHING))); binding.bind(quizId, revision);
+        var revision = publishNewQuiz(List.of(QuestionType.MATCHING));
+        binding.bind(quizId, revision);
         var start = starts.start(command(revision, order, "matching-start-" + UUID.randomUUID()));
         return new MatchingAttempt(start.attemptId(), delivery.read(start.attemptId()).form().items().get(0));
     }
@@ -1351,7 +1355,8 @@ class ImmediateResultReleaseMySqlIntegrationTest {
     }
 
     @Test void mixedMatchingBatchRejectsForeignReferencesAtomicallyThenReplaysAndGradesRealWrites() {
-        quizId = newQuiz(); var revision = publish(0, List.of(draft(QuestionType.TRUE_FALSE), draft(QuestionType.MATCHING))); binding.bind(quizId, revision);
+        var revision = publishNewQuiz(List.of(QuestionType.TRUE_FALSE, QuestionType.MATCHING));
+        binding.bind(quizId, revision);
         var start = starts.start(command(revision, AnswerOrder.AUTHORED, "matching-batch-start"));
         var items = delivery.read(start.attemptId()).form().items(); var payload = input(items.get(1), true);
         var truth = new ResponseBatchAcceptanceService.BatchItem(items.get(0).id(), QuestionType.TRUE_FALSE, json.createObjectNode().put("answer", true));
@@ -1428,7 +1433,8 @@ class ImmediateResultReleaseMySqlIntegrationTest {
 
     private record ComplianceAttempt(UUID id, ParticipantForm.Item item) { }
     private ComplianceAttempt complianceAttempt(AnswerOrder order) {
-        quizId = newQuiz(); var revision = publish(0, List.of(draft(QuestionType.COMPLIANCE))); binding.bind(quizId, revision);
+        var revision = publishNewQuiz(List.of(QuestionType.COMPLIANCE));
+        binding.bind(quizId, revision);
         var start = starts.start(command(revision, order, "compliance-start-" + UUID.randomUUID()));
         return new ComplianceAttempt(start.attemptId(), delivery.read(start.attemptId()).form().items().get(0));
     }
@@ -1519,7 +1525,8 @@ class ImmediateResultReleaseMySqlIntegrationTest {
     }
 
     @Test void mixedComplianceBatchRejectsForeignReferencesAtomicallyThenReplaysAndGradesRealWrites() {
-        quizId = newQuiz(); var revision = publish(0, List.of(draft(QuestionType.TRUE_FALSE), draft(QuestionType.COMPLIANCE))); binding.bind(quizId, revision);
+        var revision = publishNewQuiz(List.of(QuestionType.TRUE_FALSE, QuestionType.COMPLIANCE));
+        binding.bind(quizId, revision);
         var start = starts.start(command(revision, AnswerOrder.AUTHORED, "compliance-batch-start"));
         var items = delivery.read(start.attemptId()).form().items(); var payload = input(items.get(1), true);
         var truth = new ResponseBatchAcceptanceService.BatchItem(items.get(0).id(), QuestionType.TRUE_FALSE, json.createObjectNode().put("answer", true));
@@ -1619,15 +1626,20 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         }).toList());
         imageStorage.preparing = true;
         try { retainedImages.prepare(Set.copyOf(assets), username); } finally { imageStorage.preparing = false; }
-        var ids = new ArrayList<UUID>();
-        for (int i = 0; i < size; i++) {
-            var id = draft(QuestionType.HOTSPOT); ids.add(id);
-            var asset = assets.get(i % imageCount);
-            tx.executeWithoutResult(s -> {
-                var q = questions.findById(id).orElseThrow(); q.setAttachmentAssetId(asset); questions.saveAndFlush(q);
-                retainedImages.bind(id, Set.of(asset), Set.of(), username);
-            });
-        }
+        var ids = drafts(Collections.nCopies(size, QuestionType.HOTSPOT));
+        tx.executeWithoutResult(status -> {
+            var byId = questions.findBatchQuestions(quizId, ids).stream()
+                    .collect(Collectors.toMap(Question::getId, Function.identity()));
+            assertThat(byId.keySet()).containsExactlyInAnyOrderElementsOf(ids);
+            // Query order is unspecified. Assign images in authored order, including shared assets.
+            for (int i = 0; i < ids.size(); i++) {
+                byId.get(ids.get(i)).setAttachmentAssetId(assets.get(i % imageCount));
+            }
+            questions.flush();
+            for (var id : ids) {
+                retainedImages.bind(id, Set.of(byId.get(id).getAttachmentAssetId()), Set.of(), username);
+            }
+        });
         var revision = publish(0, ids);
         assertThat(publications.read(quizId, revision).images()).hasSize(size);
         return new HotspotPublication(revision, assets.get(0), List.copyOf(ids));
@@ -2480,8 +2492,8 @@ class ImmediateResultReleaseMySqlIntegrationTest {
 
     private record OpenAttempt(UUID id, ParticipantForm.Item item) { }
     private OpenAttempt openAttempt() {
-        quizId = newQuiz();
-        var revision = publish(0, List.of(draft(QuestionType.OPEN))); binding.bind(quizId, revision);
+        var revision = publishNewQuiz(List.of(QuestionType.OPEN));
+        binding.bind(quizId, revision);
         var start = starts.start(command(revision, AnswerOrder.AUTHORED, "open-start-" + UUID.randomUUID()));
         return new OpenAttempt(start.attemptId(), delivery.read(start.attemptId()).form().items().get(0));
     }
@@ -2562,8 +2574,8 @@ class ImmediateResultReleaseMySqlIntegrationTest {
     }
 
     @Test void mixedOpenBatchRejectsAllItemsThenAcceptsReplaysAndGradesTheRealWritesOnce() {
-        quizId = newQuiz();
-        var revision = publish(0, List.of(draft(QuestionType.TRUE_FALSE), draft(QuestionType.OPEN))); binding.bind(quizId, revision);
+        var revision = publishNewQuiz(List.of(QuestionType.TRUE_FALSE, QuestionType.OPEN));
+        binding.bind(quizId, revision);
         var start = starts.start(command(revision, AnswerOrder.AUTHORED, "open-batch-start"));
         var items = delivery.read(start.attemptId()).form().items();
         var key = CommandReceipt.Key.from("open-batch");
@@ -7147,17 +7159,45 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         try { if(!latch.await(10,TimeUnit.SECONDS)) throw new AssertionError("Test barrier timeout"); }
         catch(InterruptedException failure) { Thread.currentThread().interrupt(); throw new AssertionError(failure); }
     }
-    private UUID draft(QuestionType type) {
-        return tx.execute(s -> {
-            var q = new Question(); q.setType(type); q.setDifficulty(Difficulty.EASY); q.setQuestionText("Frozen " + type);
-            var content = authored(type);
-            if (type == QuestionType.FILL_GAP)
-                content.putArray("options").add("Paris").add("Rome").add("London").add("Berlin").add("Madrid").add("Lisbon").add("Vienna");
-            q.setContent(content.toString()); q.setExplanation(authoredExplanation);
-            q.establishSourceOwner(ownerId); q.setQuizId(new ArrayList<>(List.of(quizzes.findById(quizId).orElseThrow())));
-            return questions.saveAndFlush(q).getId();
+    private UUID publishNewQuiz(List<QuestionType> types) {
+        var ids = tx.execute(status -> {
+            var quiz = saveQuiz();
+            quizId = quiz.getId();
+            return saveDrafts(quiz, types);
         });
+        return publish(0, ids);
     }
+
+    private UUID draft(QuestionType type) {
+        return drafts(List.of(type)).get(0);
+    }
+
+    private List<UUID> drafts(List<QuestionType> types) {
+        return tx.execute(status -> saveDrafts(quizzes.findById(quizId).orElseThrow(), types));
+    }
+
+    private List<UUID> saveDrafts(Quiz quiz, List<QuestionType> types) {
+        var pending = types.stream().map(type -> newDraft(quiz, type)).toList();
+        questions.saveAllAndFlush(pending);
+        return pending.stream().map(Question::getId).toList();
+    }
+
+    private Question newDraft(Quiz quiz, QuestionType type) {
+        var question = new Question();
+        question.setType(type);
+        question.setDifficulty(Difficulty.EASY);
+        question.setQuestionText("Frozen " + type);
+        var content = authored(type);
+        if (type == QuestionType.FILL_GAP) {
+            content.putArray("options").add("Paris").add("Rome").add("London").add("Berlin").add("Madrid").add("Lisbon").add("Vienna");
+        }
+        question.setContent(content.toString());
+        question.setExplanation(authoredExplanation);
+        question.establishSourceOwner(ownerId);
+        question.setQuizId(new ArrayList<>(List.of(quiz)));
+        return question;
+    }
+
     private UUID publish(long version, List<UUID> order) { return publications.publish(new Command(1, quizId, UUID.randomUUID(), version, order)).publication().revision().id(); }
     private UUID user(String name, boolean permission) {
         UUID id = tx.execute(s -> {
@@ -7174,15 +7214,27 @@ class ImmediateResultReleaseMySqlIntegrationTest {
     }
 
     private UUID newQuiz() {
-        return tx.execute(s -> {
-            var category = new Category(); category.setName("acceptance-" + UUID.randomUUID()); categories.saveAndFlush(category);
-            var quiz = new Quiz(); quiz.setCreator(users.findById(ownerId).orElseThrow()); quiz.setCategory(category);
-            quiz.setTitle("Start fixture " + UUID.randomUUID()); quiz.setDescription("Synthetic source"); quiz.setDifficulty(Difficulty.EASY);
-            quiz.setStatus(QuizStatus.DRAFT); quiz.setVisibility(Visibility.PRIVATE); quiz.setEstimatedTime(5);
-            quiz.setIsTimerEnabled(false); quiz.setIsRepetitionEnabled(false);
-            return quizzes.saveAndFlush(quiz).getId();
-        });
+        return tx.execute(status -> saveQuiz().getId());
     }
+
+    private Quiz saveQuiz() {
+        var category = new Category();
+        category.setName("acceptance-" + UUID.randomUUID());
+        categories.save(category);
+        var quiz = new Quiz();
+        quiz.setCreator(users.findById(ownerId).orElseThrow());
+        quiz.setCategory(category);
+        quiz.setTitle("Start fixture " + UUID.randomUUID());
+        quiz.setDescription("Synthetic source");
+        quiz.setDifficulty(Difficulty.EASY);
+        quiz.setStatus(QuizStatus.DRAFT);
+        quiz.setVisibility(Visibility.PRIVATE);
+        quiz.setEstimatedTime(5);
+        quiz.setIsTimerEnabled(false);
+        quiz.setIsRepetitionEnabled(false);
+        return quizzes.save(quiz);
+    }
+
     private static ContentPolicy content(UUID revision) {
         return new ContentPolicy(revision, 1, FormMode.PRECOMPUTED, SectionMode.IMPLICIT_FLAT, CaseMode.NOT_CONFIGURED);
     }

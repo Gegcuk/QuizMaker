@@ -5,10 +5,12 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabase;
 import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
-import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
 import uk.gegc.quizmaker.features.documentProcess.domain.model.NormalizedDocument;
 
 import java.util.Optional;
@@ -17,7 +19,10 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 
 @Tag("db-serial")
-@SpringBootTest
+@DataJpaTest(showSql = false)
+@AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
+// Keep repository calls in separate transactions so reads hit MySQL after the write commits.
+@Transactional(propagation = Propagation.NOT_SUPPORTED)
 @ActiveProfiles("test-mysql")
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @DisplayName("NormalizedDocumentRepository Tests")
@@ -60,6 +65,7 @@ class NormalizedDocumentRepositoryTest {
         // Then
         assertThat(found).isPresent();
         NormalizedDocument retrieved = found.get();
+        assertThat(retrieved).isNotSameAs(saved);
         
         // Verify all core fields persist correctly
         assertThat(retrieved.getId()).isEqualTo(documentId);

@@ -5,10 +5,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabase;
 import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
-import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import uk.gegc.quizmaker.features.documentProcess.domain.model.DocumentNode;
 import uk.gegc.quizmaker.features.documentProcess.domain.model.NormalizedDocument;
@@ -20,7 +21,10 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 
 @Tag("db-serial")
-@SpringBootTest
+@DataJpaTest(showSql = false)
+@AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
+// Keep repository calls in separate transactions so reads hit MySQL after the write commits.
+@Transactional(propagation = Propagation.NOT_SUPPORTED)
 @ActiveProfiles("test-mysql")
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @DisplayName("DocumentNodeRepository Tests")
@@ -71,6 +75,7 @@ class DocumentNodeRepositoryTest {
 
         // Then
         assertThat(roots).hasSize(2);
+        assertThat(roots.get(0)).isNotSameAs(root1);
         assertThat(roots.get(0).getIdx()).isEqualTo(1);
         assertThat(roots.get(0).getTitle()).isEqualTo("Chapter 1");
         assertThat(roots.get(1).getIdx()).isEqualTo(2);

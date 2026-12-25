@@ -103,6 +103,19 @@ class LearningScheduleMySqlIntegrationTest {
     }
     @AfterEach void clean() {
         source.reset(); SecurityContextHolder.clearContext();
+        try {
+            assertThat(TransactionSynchronizationManager.hasResource(source))
+                    .as("The scenario must release its JDBC connection before cleanup").isFalse();
+            var transaction = tx(TransactionDefinition.ISOLATION_READ_COMMITTED);
+            transaction.executeWithoutResult(status -> clearLearningData());
+            // Observe committed state on a fresh connection after the cleanup transaction ends.
+            transaction.executeWithoutResult(status -> assertRetainedDataUnchanged());
+        } finally {
+            metrics.close();
+        }
+    }
+
+    private static void clearLearningData() {
         sql.update("DELETE FROM learning_cycle_session"); sql.update("DELETE FROM learning_review_event");
         sql.update("DELETE FROM learning_fsrs_state");
         sql.update("UPDATE learning_schedule_slot SET active_cycle_id=NULL,cycle_version=0");
@@ -111,10 +124,12 @@ class LearningScheduleMySqlIntegrationTest {
         sql.update("DELETE FROM learning_form_option"); sql.update("DELETE FROM learning_form_item"); sql.update("DELETE FROM learning_form");
         sql.update("DELETE FROM learning_session_create_receipt"); sql.update("DELETE FROM learning_session");
         sql.update("UPDATE users SET is_active=TRUE,is_deleted=FALSE WHERE username IN ('anna','bob')");
+    }
+
+    private static void assertRetainedDataUnchanged() {
         assertThat(retained()).isEqualTo(retained);
         assertThat(count("spaced_repetition_entry")).isZero(); assertThat(count("repetition_review_log")).isZero();
         assertThat(count("attempt_automatic_result")).isZero();
-        metrics.close();
     }
 
     @Test void additiveMigrationStartsEmptyAndReadNeverImplicitlyEnrolls() {

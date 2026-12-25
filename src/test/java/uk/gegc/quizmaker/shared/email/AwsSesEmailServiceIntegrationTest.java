@@ -13,14 +13,13 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Primary;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.junit.jupiter.SpringJUnitConfig;
 import software.amazon.awssdk.services.sesv2.SesV2Client;
 import software.amazon.awssdk.services.sesv2.model.*;
 import uk.gegc.quizmaker.shared.email.impl.AwsSesEmailService;
@@ -49,7 +48,7 @@ import static org.mockito.Mockito.*;
  * but replaces the SesV2Client bean with a Mockito mock.
  */
 @Tag("db-serial")
-@SpringBootTest
+@SpringJUnitConfig({EmailTestConfiguration.class, AwsSesEmailServiceIntegrationTest.MetricsConfiguration.class})
 @ActiveProfiles("test")
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @TestPropertySource(properties = {
@@ -62,23 +61,14 @@ import static org.mockito.Mockito.*;
     "app.email.verification.subject=Verify Your Email",
     "app.frontend.base-url=http://localhost:3000",
     "app.auth.reset-token-ttl-minutes=60",
-    "app.auth.verification-token-ttl-minutes=1440",
-    "spring.jpa.hibernate.ddl-auto=create-drop",
-    "spring.flyway.enabled=false"
+    "app.auth.verification-token-ttl-minutes=1440"
 })
 @DisplayName("AWS SES Email Service Integration Tests")
 class AwsSesEmailServiceIntegrationTest {
 
-    @TestConfiguration
-    static class MockSesClientConfiguration {
+    @TestConfiguration(proxyBeanMethods = false)
+    static class MetricsConfiguration {
         @Bean
-        @Primary
-        public SesV2Client mockedSesV2Client() {
-            return mock(SesV2Client.class);
-        }
-
-        @Bean
-        @Primary
         public MeterRegistry testMeterRegistry() {
             return new SimpleMeterRegistry();
         }
@@ -87,7 +77,7 @@ class AwsSesEmailServiceIntegrationTest {
     @Autowired
     private EmailService emailService;
 
-    @MockitoBean
+    @MockitoBean(enforceOverride = true)
     private SesV2Client sesV2Client;
 
     @Autowired
