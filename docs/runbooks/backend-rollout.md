@@ -1,6 +1,8 @@
 # Backend rollout and rollback
 
-The deployment job is serialized on `production-backend`. It orders releases against the image serving the managed Nginx route and uses the artifact from the exact successful CI attempt on `master`. The same container that passes private readiness and a loopback HTTPS probe receives ordinary traffic. A failed switch restores traffic to the previous running container and records the release as failed. MySQL stays on the existing healthy service throughout.
+The deployment job is serialized on `production-backend`. It orders releases against the image serving the managed Nginx route and uses the artifact from the exact successful CI attempt on `master`. The same container that passes private readiness and a loopback HTTPS probe receives ordinary traffic after Docker confirms `unless-stopped` and the deployer rechecks its bound port and readiness. A failed switch restores traffic to the previous running container and records the release as failed. MySQL stays on the existing healthy service throughout.
+
+The SSH action runs with debug disabled. It transports settings separately from the logged commands. The remote writer creates the candidate dotenv in a private temporary file, and the workflow clears the transported settings from the shell environment before invoking Compose.
 
 ## Prepare the target host before enabling the workflow
 
@@ -49,7 +51,7 @@ The deployment job is serialized on `production-backend`. It orders releases aga
 ## Observe a switch or recover an interrupted job
 
 1. Confirm the triggering CI run, exact artifact and old/new release identities in the job output. Before the switch, a candidate must be healthy, have the expected immutable image revision, and return `UP` through the loopback TLS listener for its slot. After switching, the job waits for a new accepting Nginx generation and verifies the public probe against the matching upstream and the original candidate's container ID.
-2. The old worker generation keeps serving its in-flight requests after the switch. The deployer retires the old container only after those workers exit. If the wait runs out or retirement cannot be confirmed, leave the container available and investigate the inactive slot before the next rollout. The restore path likewise drains any requests sent to the brief candidate route before retiring it.
+2. The old worker generation keeps serving its in-flight requests after the switch. The deployer waits for the captured workers and all draining workers, including ones started by an intervening reload. It checks the live route again against a stable worker census before retiring a backend. If the wait runs out or retirement cannot be confirmed, leave the container available and investigate the inactive slot before the next rollout. The restore path uses the same checks before retiring the candidate.
 3. If the job reports **Rollback verified**, ordinary traffic is back on the old instance. The release remains failed. If the outcome is unverified or the job was interrupted, retain both containers. Pause other rollout activity. As the operator, read the managed port and run a fresh marked public probe. Compare the exact upstream with `docker ps` published ports and the running image revision. An on-disk route or image tag alone does not establish which instance is serving traffic.
 4. To restore the previous route after confirming its container is still healthy, run `sudo -n /usr/local/sbin/quizmaker-nginx-rollout switch <previous-port>`. Verify the new Nginx worker generation and repeat the marked public probe with the previous port. If restoration is still uncertain, keep both containers and escalate with the release SHAs, probe stage and bounded outcome. If the report mentions retained restart settings, reconcile the private files with the identified serving release before resuming deployments. Keep these files out of reports.
 5. For deferred retirement, confirm the current route and healthy backend from another marked probe. Confirm there are no draining workers left and identify the exact inactive container by loopback binding and image. Then stop and remove only that inactive container by ID. Leave MySQL, shared volumes, images and unrelated containers in place.
@@ -57,3 +59,22 @@ The deployment job is serialized on `production-backend`. It orders releases aga
 ## Isolated drill
 
 Run against disposable services, with dedicated container names, ports, storage and synthetic data. Record the tested source tree and image identities. Hold one representative request across the switch with a reached barrier, continue sending new requests, and verify the held request committed once. Check pre-switch refusal, a failure after candidate traffic was observed, and restored traffic on the same prior instance. Verify a failed rollback check leaves both instances available. Check that MySQL keeps the same instance and that probe diagnostics expose only operation, identity and outcome. Preserve the resulting local report with the release evidence.
+
+See the [25 December 2026 drill record](#25-december-2026-drill-record) for the review regressions and their observed results.
+
+### 25 December 2026 drill record
+
+This drill verified the review corrections to [#427](https://github.com/Gegcuk/QuizMaker/issues/427) on an isolated local Docker host. Docker Compose was `5.7.0`, the MySQL image was the pinned `8.4.13`, and the SSH probe used `drone-ssh` `1.7.3`.
+
+| Scenario | Evidence |
+|---|---|
+| Real `docker compose run` and restart | The one-off candidate passed HTTP readiness and published the expected loopback port. Its original restart policy was `no`. The rollout's update and inspect verified `unless-stopped` on that same container. After PID 1 terminated, Docker incremented the restart count. The same ID recovered readiness and HTTP 200 on the same port. |
+| Extra reload during the forward switch | The original captured workers exited before a POST entered a worker from an intervening reload. After traffic switched, that worker was observed draining and the old container stayed up. The held POST returned HTTP 200 and inserted one row in MySQL. The client also received 79 successful requests across the switch. |
+| Extra reload during rollback | The candidate served traffic before the forced external failure. An extra reload put the held POST on another worker. After the route returned to the same previous container, the candidate stayed up until the POST returned HTTP 200 and inserted one row. A separate unverified-rollback case retained both containers. |
+| Candidate lost before switch | The regression test reaches the final switch decision after the rollback image has been tagged. A missing port binding and an unhealthy candidate each stop before Nginx changes routes. |
+| Private settings in SSH logs | The pinned SSH binary ran the actual workflow script against a disposable SSH host with synthetic settings. Both success and an injected MySQL preflight refusal reached the file check. All 90 values arrived, the staged dotenv was mode `0600`, and the commands were logged without values or shell tracing. Temporary dotenv files were removed in both cases. |
+| Verified backend JAR | Two QuizMaker instances returned 111 successful API discovery responses during the switch. A later attempt reached the candidate API, then a controlled failure restored the same previous container. MySQL retained its container identity and start time. |
+
+The Nginx race drill used the installed rollout control and synthetic HTTP handlers writing to a real MySQL instance. The Compose restart drill separately exercised the actual port-discovery and restart-policy operations. The SSH drill used local stubs for production Docker and MySQL preflight. Containers and networks created for these drills were removed after verification.
+
+The four-worker `clean verify` completed 13,425 tests with zero failures, errors or skips. Merged JaCoCo coverage was 91.14% line and 72.17% branch, meeting both gates. The verified source fingerprint was `93ccea973e1b93d41a6bd11bde2540cdf0a39be3e2ed4e85bc997fc8f93f6465`. The JAR used in the container rehearsal had SHA-256 `3a2b7901c70e1920469dffde06a0bdeed4156a0999c749f4ca82da79ff282977`.

@@ -31,8 +31,8 @@ class DeploymentOAuthExchangeConfigurationContractTest {
                 "app.oauth2.exchange.clients.quizzence-web.redirect-uri=${OAUTH2_REDIRECT_URI:"
         );
         assertThat(workflow).contains(
-                "OAUTH2_EXCHANGE_CODE_TTL=\"${{ vars.OAUTH2_EXCHANGE_CODE_TTL || 'PT2M' }}\"",
-                "OAUTH2_LEGACY_TOKEN_REDIRECT_UNTIL=\"${{ vars.OAUTH2_LEGACY_TOKEN_REDIRECT_UNTIL || '' }}\""
+                "QM_DEPLOY_OAUTH2_EXCHANGE_CODE_TTL: ${{ vars.OAUTH2_EXCHANGE_CODE_TTL || 'PT2M' }}",
+                "QM_DEPLOY_OAUTH2_LEGACY_TOKEN_REDIRECT_UNTIL: ${{ vars.OAUTH2_LEGACY_TOKEN_REDIRECT_UNTIL || '' }}"
         );
         assertThat(compose).contains(
                 "OAUTH2_EXCHANGE_CODE_TTL=${OAUTH2_EXCHANGE_CODE_TTL:-PT2M}",

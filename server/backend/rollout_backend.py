@@ -81,6 +81,16 @@ def ready(container):
     return container_state(container)[2:] == ["true", "healthy"]
 
 
+def enable_restart(container):
+    # Compose starts a one-off service without the service's restart policy.
+    run(["docker", "update", "--restart", "unless-stopped", container],
+        "Could not enable the backend restart policy on the candidate")
+    policy = run(["docker", "container", "inspect", "--format", "{{.HostConfig.RestartPolicy.Name}}", container],
+                 "Could not verify the candidate restart policy")
+    if policy != "unless-stopped":
+        raise RolloutError("Candidate does not have the backend restart policy")
+
+
 def wait_for_ready(container):
     for _ in range(HEALTH_ATTEMPTS):
         _, _, running, health = container_state(container)
@@ -147,12 +157,24 @@ def remove(container):
     run(["docker", "rm", container], "Could not remove the stopped backend")
 
 
-def retire_after_drain(container, old_workers):
+def retire_after_drain(container, old_workers, live_port, live_container):
+    stable_workers = None
     try:
         for _ in range(HEALTH_ATTEMPTS):
-            if set(old_workers).isdisjoint(current_workers()):
-                remove(container)
-                return
+            workers = current_workers()
+            # An independent reload may have created workers after the pre-switch census.
+            # Treat any draining worker as potentially still using the retired backend.
+            if not set(old_workers).isdisjoint(workers) or "draining" in workers.values():
+                stable_workers = None
+            elif workers != stable_workers:
+                stable_workers = workers
+            else:
+                verify_route(live_port, live_container)
+                # Recheck the worker generation after the live probes before removing anything.
+                if current_workers() == workers:
+                    remove(container)
+                    return
+                stable_workers = None
             time.sleep(POLL_SECONDS)
     except RolloutError:
         print("Backend retirement could not be confirmed. Inspect the retired slot before reuse.", flush=True)
@@ -218,11 +240,14 @@ def rollout(release, expected_active, deployment_id, compose, publish_configurat
         if image_ref != f"quizmaker-backend:{release}" or revision != release or port_container(next_port) != candidate:
             raise RolloutError("Candidate does not match the verified CI release and port")
         probe(next_port, private=True)
+        enable_restart(candidate)
         verify_route(previous_port, previous)
         old_workers = current_workers()
         run(["docker", "tag", previous_image, f"quizmaker-backend:rollback-{release[:12]}"],
             "Could not record the previous backend image for rollback")
         print(f"Candidate verified. Switching from {expected_active} to {release}.", flush=True)
+        if port_container(next_port) != candidate or not ready(candidate):
+            raise RolloutError("Candidate identity or readiness changed before switching")
         switching = True
         switch(next_port, old_workers)
         verify_route(next_port, candidate)
@@ -236,19 +261,19 @@ def rollout(release, expected_active, deployment_id, compose, publish_configurat
                 print("Candidate cleanup could not be confirmed. Inspect the inactive slot before retry.", flush=True)
             raise
         try:
+            candidate_workers = current_workers()
             if port_container(previous_port) != previous or not ready(previous):
                 raise RolloutError("The previous backend cannot be verified for rollback")
-            candidate_workers = current_workers()
             switch(previous_port, candidate_workers)
             verify_route(previous_port, previous)
         except RolloutError:
             raise RolloutError("Rollback could not be verified. Both backends retained for operator recovery.") from None
         print(f"Rollback verified. Public HTTPS is serving {expected_active}.", flush=True)
-        retire_after_drain(candidate, candidate_workers)
+        retire_after_drain(candidate, candidate_workers, previous_port, previous)
         raise
 
     print(f"Public HTTPS verified for CI release {release} on the original candidate.", flush=True)
-    retire_after_drain(previous, old_workers)
+    retire_after_drain(previous, old_workers, next_port, candidate)
 
 
 def interrupted(_signum, _frame):

@@ -61,7 +61,7 @@ class ProductionFlywayConfigurationTest {
         int candidateHealth = rollout.indexOf("wait_for_ready(candidate)");
         int routeSwitch = rollout.indexOf("switch(next_port, old_workers)");
         int routeVerification = rollout.indexOf("verify_route(next_port, candidate)");
-        int healthyBackendRetirement = rollout.indexOf("retire_after_drain(previous, old_workers)");
+        int healthyBackendRetirement = rollout.indexOf("retire_after_drain(previous, old_workers,");
 
         assertThat(candidateStart).isNotNegative().isLessThan(candidateHealth);
         assertThat(candidateHealth).isLessThan(routeSwitch);

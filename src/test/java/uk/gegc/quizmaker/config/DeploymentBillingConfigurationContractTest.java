@@ -39,7 +39,7 @@ class DeploymentBillingConfigurationContractTest {
         String compose = Files.readString(DEPLOYMENT_COMPOSE_FILE);
         String rollout = Files.readString(Path.of("server/backend/rollout_backend.py"));
 
-        String canonicalFallback = "BILLING_TOKEN_TO_LLM_RATIO=\"${{ secrets.BILLING_TOKEN_TO_LLM_RATIO || '1000' }}\"";
+        String canonicalFallback = "QM_DEPLOY_BILLING_TOKEN_TO_LLM_RATIO: ${{ secrets.BILLING_TOKEN_TO_LLM_RATIO || '1000' }}";
         String preflight = "run([*compose, \"run\", \"--rm\", \"--no-deps\", \"quizmaker-backend\", \"--config-preflight\"]";
         String startup = "candidate = run([*compose, \"run\", \"-d\", \"--no-deps\"";
 
