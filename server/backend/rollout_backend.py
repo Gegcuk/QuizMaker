@@ -30,6 +30,14 @@ class RolloutError(Exception):
     """A bounded, safe diagnostic for an unsuccessful deployment operation."""
 
 
+class ConfigurationRestoreError(RolloutError):
+    """The previous restart settings may be incomplete."""
+
+
+class RolloutInterrupted(RolloutError):
+    """An interruption must not be reported as a cleanup warning."""
+
+
 def run(args, operation, *, timeout=30):
     try:
         result = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=timeout)
@@ -157,29 +165,41 @@ def remove(container):
     run(["docker", "rm", container], "Could not remove the stopped backend")
 
 
-def retire_after_drain(container, old_workers, live_port, live_container):
+def wait_for_drain(old_workers):
     stable_workers = None
-    try:
-        for _ in range(HEALTH_ATTEMPTS):
+    for _ in range(HEALTH_ATTEMPTS):
+        try:
             workers = current_workers()
-            # An independent reload may have created workers after the pre-switch census.
-            # Treat any draining worker as potentially still using the retired backend.
-            if not set(old_workers).isdisjoint(workers) or "draining" in workers.values():
-                stable_workers = None
-            elif workers != stable_workers:
-                stable_workers = workers
-            else:
-                verify_route(live_port, live_container)
-                # Recheck the worker generation after the live probes before removing anything.
-                if current_workers() == workers:
-                    remove(container)
-                    return
-                stable_workers = None
-            time.sleep(POLL_SECONDS)
-    except RolloutError:
-        print("Backend retirement could not be confirmed. Inspect the retired slot before reuse.", flush=True)
-        return
+        except RolloutInterrupted:
+            raise
+        except RolloutError:
+            print("Nginx worker drain could not be confirmed. Backend retained for operator follow-up.", flush=True)
+            return None
+        # An independent reload may have created workers after the pre-switch census.
+        if not old_workers.keys().isdisjoint(workers) or "draining" in workers.values():
+            stable_workers = None
+        elif workers == stable_workers:
+            return workers
+        else:
+            stable_workers = workers
+        time.sleep(POLL_SECONDS)
     print("Previous Nginx workers are still draining. Backend retained for operator follow-up.", flush=True)
+    return None
+
+
+def remove_if_drained(container, drained_workers):
+    if drained_workers is None:
+        return
+    try:
+        # Recheck the worker generation after the final live probes before removing anything.
+        if current_workers() == drained_workers:
+            remove(container)
+            return
+    except RolloutInterrupted:
+        raise
+    except RolloutError:
+        pass
+    print("Backend retirement could not be confirmed. Inspect the retired slot before reuse.", flush=True)
 
 
 def verify_route(port, container):
@@ -231,6 +251,7 @@ def rollout(release, expected_active, deployment_id, compose, publish_configurat
         raise RolloutError("Could not confirm the candidate container ID. Inspect the inactive slot before retry.")
 
     switching = False
+    restore_configuration = None
     try:
         wait_for_ready(candidate)
         image, image_ref, *_ = container_state(candidate)
@@ -251,8 +272,10 @@ def rollout(release, expected_active, deployment_id, compose, publish_configurat
         switching = True
         switch(next_port, old_workers)
         verify_route(next_port, candidate)
-        publish_configuration()
-    except RolloutError:
+        restore_configuration = publish_configuration()
+        drained_workers = wait_for_drain(old_workers)
+        verify_route(next_port, candidate)
+    except RolloutError as failure:
         if not switching:
             try:
                 if routed_port() == previous_port:
@@ -260,24 +283,35 @@ def rollout(release, expected_active, deployment_id, compose, publish_configurat
             except RolloutError:
                 print("Candidate cleanup could not be confirmed. Inspect the inactive slot before retry.", flush=True)
             raise
+        configuration_recovered = not isinstance(failure, ConfigurationRestoreError)
+        if restore_configuration is not None:
+            try:
+                restore_configuration()
+            except ConfigurationRestoreError:
+                configuration_recovered = False
         try:
             candidate_workers = current_workers()
             if port_container(previous_port) != previous or not ready(previous):
                 raise RolloutError("The previous backend cannot be verified for rollback")
             switch(previous_port, candidate_workers)
             verify_route(previous_port, previous)
-        except RolloutError:
-            raise RolloutError("Rollback could not be verified. Both backends retained for operator recovery.") from None
+            if not configuration_recovered:
+                raise RolloutError("Previous restart settings could not be restored")
+            drained_workers = wait_for_drain(candidate_workers)
+            verify_route(previous_port, previous)
+        except RolloutError as rollback_failure:
+            raise RolloutError(f"Rollback could not be verified: {rollback_failure}. "
+                               "Both backends retained for operator recovery.") from None
         print(f"Rollback verified. Public HTTPS is serving {expected_active}.", flush=True)
-        retire_after_drain(candidate, candidate_workers, previous_port, previous)
+        remove_if_drained(candidate, drained_workers)
         raise
 
     print(f"Public HTTPS verified for CI release {release} on the original candidate.", flush=True)
-    retire_after_drain(previous, old_workers, next_port, candidate)
+    remove_if_drained(previous, drained_workers)
 
 
 def interrupted(_signum, _frame):
-    raise RolloutError("Backend rollout interrupted")
+    raise RolloutInterrupted("Backend rollout interrupted")
 
 
 def install(staged_compose, staged_env):
@@ -291,16 +325,21 @@ def install(staged_compose, staged_env):
             backup.chmod(0o600)
     except OSError:
         raise RolloutError("Could not preserve the previous Compose settings") from None
-    try:
-        staged_compose.replace(live[0])
-        staged_env.replace(live[1])
-    except (OSError, RolloutError):
+
+    def restore():
         try:
             for backup, original in zip(backups, live):
                 backup.replace(original)
         except OSError:
-            raise RolloutError("Could not restore the previous Compose settings. Inspect the deployment files.") from None
+            raise ConfigurationRestoreError("Could not restore the previous Compose settings") from None
+
+    try:
+        staged_compose.replace(live[0])
+        staged_env.replace(live[1])
+    except (OSError, RolloutError):
+        restore()
         raise RolloutError("Could not install the verified Compose settings") from None
+    return restore
 
 
 def main():

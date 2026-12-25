@@ -51,8 +51,8 @@ The SSH action runs with debug disabled. It transports settings separately from 
 ## Observe a switch or recover an interrupted job
 
 1. Confirm the triggering CI run, exact artifact and old/new release identities in the job output. Before the switch, a candidate must be healthy, have the expected immutable image revision, and return `UP` through the loopback TLS listener for its slot. After switching, the job waits for a new accepting Nginx generation and verifies the public probe against the matching upstream and the original candidate's container ID.
-2. The old worker generation keeps serving its in-flight requests after the switch. The deployer waits for the captured workers and all draining workers, including ones started by an intervening reload. It checks the live route again against a stable worker census before retiring a backend. If the wait runs out or retirement cannot be confirmed, leave the container available and investigate the inactive slot before the next rollout. The restore path uses the same checks before retiring the candidate.
-3. If the job reports **Rollback verified**, ordinary traffic is back on the old instance. The release remains failed. If the outcome is unverified or the job was interrupted, retain both containers. Pause other rollout activity. As the operator, read the managed port and run a fresh marked public probe. Compare the exact upstream with `docker ps` published ports and the running image revision. An on-disk route or image tag alone does not establish which instance is serving traffic.
+2. The old worker generation keeps serving its in-flight requests after the switch. The deployer waits for the captured workers and all draining workers, including ones started by an intervening reload. It checks the live route again after the wait, even when worker observation fails or retirement must be deferred. A worker or cleanup warning leaves the inactive container for review. A failed live-route check fails the release and starts rollback, including restoration of the previous Compose and environment files.
+3. If the job reports **Rollback verified**, the previous restart settings are intact and the previous instance passed both the initial and final restored-route checks. The release remains failed. If the outcome is unverified or the job was interrupted, retain both containers. Pause other rollout activity. As the operator, read the managed port and run a fresh marked public probe. Compare the exact upstream with `docker ps` published ports and the running image revision. An on-disk route or image tag alone does not establish which instance is serving traffic.
 4. To restore the previous route after confirming its container is still healthy, run `sudo -n /usr/local/sbin/quizmaker-nginx-rollout switch <previous-port>`. Verify the new Nginx worker generation and repeat the marked public probe with the previous port. If restoration is still uncertain, keep both containers and escalate with the release SHAs, probe stage and bounded outcome. If the report mentions retained restart settings, reconcile the private files with the identified serving release before resuming deployments. Keep these files out of reports.
 5. For deferred retirement, confirm the current route and healthy backend from another marked probe. Confirm there are no draining workers left and identify the exact inactive container by loopback binding and image. Then stop and remove only that inactive container by ID. Leave MySQL, shared volumes, images and unrelated containers in place.
 
@@ -60,11 +60,18 @@ The SSH action runs with debug disabled. It transports settings separately from 
 
 Run against disposable services, with dedicated container names, ports, storage and synthetic data. Record the tested source tree and image identities. Hold one representative request across the switch with a reached barrier, continue sending new requests, and verify the held request committed once. Check pre-switch refusal, a failure after candidate traffic was observed, and restored traffic on the same prior instance. Verify a failed rollback check leaves both instances available. Check that MySQL keeps the same instance and that probe diagnostics expose only operation, identity and outcome. Preserve the resulting local report with the release evidence.
 
-See the [25 December 2026 drill record](#25-december-2026-drill-record) for the review regressions and their observed results.
+See the [25 December 2026 drill record](#25-december-2026-drill-record) and [final route validation drill](#final-route-validation-drill) for the review regressions and their observed results.
 
 ### 25 December 2026 drill record
 
 This drill verified the review corrections to [#427](https://github.com/Gegcuk/QuizMaker/issues/427) on an isolated local Docker host. Docker Compose was `5.7.0`, the MySQL image was the pinned `8.4.13`, and the SSH probe used `drone-ssh` `1.7.3`.
+
+Workflow revision [`.github/workflows/deploy-backend.yml` at `7074e299`](https://github.com/Gegcuk/QuizMaker/blob/7074e29912fc2bd37131e523b3c7983d181781c3/.github/workflows/deploy-backend.yml), Git blob `a4e50389eab4794a549fadad32aa76a0434715f1`. The release labels below were assigned locally for the drills.
+
+| Drill | Previous A | Candidate B | Later candidate C |
+|---|---|---|---|
+| Nginx reload race | `f381765849454baa83dec36b5566456600000000` | `1626682d2e17433a8d4591a816748c5a00000000` | `65211e147ba248af84daa1ea6acef09d00000000` |
+| Verified JAR | `d2f24f5678324572bd443be92fab17ec00000000` | `3a8168a1985e4264ae85b0935b13258f00000000` | `7e976c3ed43b4fd4a0332f594126282500000000` |
 
 | Scenario | Evidence |
 |---|---|
@@ -78,3 +85,18 @@ This drill verified the review corrections to [#427](https://github.com/Gegcuk/Q
 The Nginx race drill used the installed rollout control and synthetic HTTP handlers writing to a real MySQL instance. The Compose restart drill separately exercised the actual port-discovery and restart-policy operations. The SSH drill used local stubs for production Docker and MySQL preflight. Containers and networks created for these drills were removed after verification.
 
 The four-worker `clean verify` completed 13,425 tests with zero failures, errors or skips. Merged JaCoCo coverage was 91.14% line and 72.17% branch, meeting both gates. The verified source fingerprint was `93ccea973e1b93d41a6bd11bde2540cdf0a39be3e2ed4e85bc997fc8f93f6465`. The JAR used in the container rehearsal had SHA-256 `3a2b7901c70e1920469dffde06a0bdeed4156a0999c749f4ca82da79ff282977`.
+
+### Final route validation drill
+
+The 25 December 2026 follow-up used the same workflow revision and real Nginx routing with synthetic HTTP handlers and MySQL `8.4.13`. Fixture release A was `61d7ea473bf846fb8aa48ef7aa74f66200000000` and B was `9074ed6c02f444c9bf0972b3e003a74100000000`.
+
+| Scenario | Evidence |
+|---|---|
+| Final candidate liveness fails | B served HTTPS and its Compose and environment files were installed. A held POST on A completed with HTTP 200 and committed exactly one row. After the workers drained, B returned HTTP 503. The rollout failed, restored both previous files and reverified the same A container. |
+| Final restored-route liveness fails | A passed the first checks after rollback. The final HTTPS request then returned HTTP 503. The rollout reported an unverified rollback, retained both containers and left the previous restart settings installed. |
+| Worker or cleanup failure | The regression tests reach the real rollout and final route verification. A worker census failure or an inactive-container removal failure produces a warning when the live candidate remains healthy. A failed final candidate check still rolls back when worker observation is unavailable. |
+| Verified JAR continuity and rollback | The switch returned 109 successful API-discovery responses. An injected failure immediately after the later candidate served its final API probe triggered a verified rollback to the same previous container. MySQL kept the same container ID and startup timestamp. |
+
+The verified JAR drill used fixture release A `317f08a0efe944c1a1b13ae3b36e952a00000000`, candidate B `a4de94bc196a43939a9c3f3287142be800000000` and later candidate C `36b29b67a27f4767832de521bda15da000000000`. Release labels identify the isolated containers. Their JAR was the same verified artifact. The isolated containers and networks were removed after the drills.
+
+The follow-up four-worker `clean verify` completed 13,425 tests with zero failures, errors or skips. Merged JaCoCo coverage was 91.14% line and 72.17% branch, meeting both gates. The verified source fingerprint was `7854297cadf5e8d1dca5b41b83dbdc39351259a3fc3a60a7778633c5c27b26ec`. The packaged JAR had SHA-256 `4c43aaee3e18c860bdc0cb1d31b72dae900d944901156862f3d598a17fe14f06`. The tested rollout script had SHA-256 `7f711e9bb1bde6e165be47f35553930e42b764eac222c904ec724c0bc274de51`.
