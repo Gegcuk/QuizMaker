@@ -57,7 +57,7 @@ public class JdbcAssignmentDeadlineRepository implements AssignmentDeadlineRepos
     private static final String VALID_TIMING = """
             t.attempt_id IS NOT NULL AND t.schema_version=1 AND t.grace_seconds=0
                 AND t.started_at=l.started_at AND l.activity_kind='GRADED'
-                AND s.policy_snapshot_id=t.policy_snapshot_id AND p.schema_version=1 AND p.canonical_version=1
+                AND s.policy_snapshot_id=t.policy_snapshot_id AND p.schema_version=1 AND p.canonical_version IN (1,2)
                 AND JSON_VALUE(p.canonical_json,'$.policy.timing.mode')='TOTAL_ATTEMPT'
                 AND JSON_VALUE(p.canonical_json,'$.policy.timing.durationSeconds' RETURNING SIGNED)=t.duration_seconds
                 AND JSON_VALUE(p.canonical_json,'$.policy.timing.durationNanos' RETURNING SIGNED)=t.duration_nanos

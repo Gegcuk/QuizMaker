@@ -19,7 +19,7 @@ public record PolicyResolution(
         int resolverVersion, int canonicalVersion, String hashAlgorithm, PresetReference preset,
         ResolvedAttemptPolicy policy, Map<String, ValueSource> provenance, String canonicalJson, String hash
 ) {
-    public enum Source { PLATFORM_SAFETY, PRESET, REVISION, AUTHOR, PARTICIPANT }
+    public enum Source { PLATFORM_SAFETY, PRESET, REVISION, AUTHOR, PARTICIPANT, ACCOMMODATION }
     public record ValueSource(Source source, int version) {
         public ValueSource { require(source != null && version == 1, INVALID_INPUT); }
     }

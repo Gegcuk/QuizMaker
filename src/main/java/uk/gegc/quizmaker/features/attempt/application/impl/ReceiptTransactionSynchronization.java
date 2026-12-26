@@ -5,6 +5,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.ReceiptException;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 
 import static uk.gegc.quizmaker.features.attempt.domain.model.receipt.ReceiptException.Reason.UNKNOWN_OUTCOME;
 
@@ -38,6 +39,18 @@ final class ReceiptTransactionSynchronization implements TransactionSynchronizat
         } catch (RuntimeException failure) {
             throw new ReceiptException(UNKNOWN_OUTCOME);
         }
+    }
+
+    static void discardNew(List<TransactionSynchronization> original) {
+        protectRegistered();
+        var discarded = TransactionSynchronizationManager.getSynchronizations().stream()
+                .filter(callback -> !original.contains(callback)).toList();
+        if (discarded.isEmpty()) return;
+        // The outer transaction can continue. Release scopes created by the discarded JDBC work.
+        TransactionSynchronizationManager.clearSynchronization();
+        TransactionSynchronizationManager.initSynchronization();
+        original.forEach(TransactionSynchronizationManager::registerSynchronization);
+        discarded.forEach(callback -> callback.afterCompletion(STATUS_ROLLED_BACK));
     }
 
     private void invoke(Runnable callback) {

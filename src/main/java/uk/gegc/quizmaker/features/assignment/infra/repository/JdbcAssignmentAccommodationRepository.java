@@ -2,12 +2,17 @@ package uk.gegc.quizmaker.features.assignment.infra.repository;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.PreparedStatement;
+import java.sql.Statement;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Arrays;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.BatchPreparedStatementSetter;
 import org.springframework.stereotype.Repository;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentAccommodation.Operation;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentAccommodation.ReasonCode;
@@ -56,6 +61,65 @@ public class JdbcAssignmentAccommodationRepository implements AssignmentAccommod
                 .stream().findFirst();
     }
 
+    @Override public List<StartGrant> forStart(UUID assignmentId, Scope scope) {
+        return sql.query("""
+                SELECT BIN_TO_UUID(g.grant_id) grant_id, g.grant_version, BIN_TO_UUID(g.publication_id) publication_id,
+                    BIN_TO_UUID(g.quiz_revision_id) quiz_revision_id, BIN_TO_UUID(g.organization_id) organization_id,
+                    BIN_TO_UUID(g.learner_id) learner_id, g.overlay_version, g.overlay_code, g.operation,
+                    g.effective_from, g.expires_at,
+                    NOT EXISTS (
+                        SELECT 1 FROM assignment_accommodation_grant_versions step
+                        LEFT JOIN assignment_accommodation_grant_versions predecessor
+                            ON predecessor.assignment_id=step.assignment_id AND predecessor.grant_id=step.grant_id
+                            AND predecessor.grant_version=step.grant_version-1
+                        WHERE step.assignment_id=g.assignment_id AND step.grant_id=g.grant_id
+                          AND (
+                              step.publication_id=g.publication_id AND step.quiz_revision_id=g.quiz_revision_id
+                              AND (step.organization_id <=> g.organization_id) AND step.learner_id=g.learner_id
+                              AND step.overlay_version=g.overlay_version
+                              AND CAST(step.overlay_code AS BINARY) IN ('EXTRA_TIME_25','EXTRA_TIME_50','EXTRA_TIME_100') AND (
+                                  (step.grant_version=1 AND CAST(step.operation AS BINARY)='GRANT')
+                                  OR (step.grant_version>1 AND predecessor.operation IN ('GRANT','SUPERSEDE')
+                                      AND CAST(step.operation AS BINARY) IN ('SUPERSEDE','REVOKE')
+                                      AND ((step.operation='REVOKE') = (
+                                          CAST(step.overlay_code AS BINARY)=CAST(predecessor.overlay_code AS BINARY)
+                                          AND step.effective_from=predecessor.effective_from
+                                          AND step.expires_at=predecessor.expires_at)))
+                              )
+                          ) IS NOT TRUE
+                    ) AS valid_history,
+                    (
+                        SELECT MIN(LEAST(prior.expires_at, successor.recorded_at))
+                        FROM assignment_accommodation_grant_versions prior
+                        JOIN assignment_accommodation_grant_versions successor ON successor.assignment_id=prior.assignment_id
+                            AND successor.grant_id=prior.grant_id AND successor.grant_version=prior.grant_version+1
+                        WHERE prior.assignment_id=g.assignment_id AND prior.grant_id=g.grant_id
+                          AND prior.operation<>'REVOKE'
+                          AND GREATEST(prior.effective_from, prior.recorded_at)<=successor.recorded_at
+                    ) AS previous_increase_ended_at
+                FROM (
+                    SELECT DISTINCT assignment_id, grant_id FROM assignment_accommodation_grant_versions
+                    WHERE assignment_id=UUID_TO_BIN(?) AND publication_id=UUID_TO_BIN(?) AND learner_id=UUID_TO_BIN(?)
+                ) scoped
+                JOIN assignment_accommodation_grant_versions g USING (assignment_id, grant_id)
+                WHERE NOT EXISTS (
+                      SELECT 1 FROM assignment_accommodation_grant_versions newer
+                      WHERE newer.assignment_id=g.assignment_id AND newer.grant_id=g.grant_id
+                        AND newer.grant_version>g.grant_version
+                  )
+                ORDER BY g.grant_id
+                """, statement -> {
+            statement.setString(1, assignmentId.toString());
+            statement.setString(2, scope.assignmentVersionId().toString());
+            statement.setString(3, scope.participantId().toString());
+        }, (row, index) -> {
+            var current = version(assignmentId, row);
+            require(row.getBoolean("valid_history") && scope.equals(current.scope()), CORRUPT);
+            var ended = row.getObject("previous_increase_ended_at", LocalDateTime.class);
+            return new StartGrant(current, ended == null ? null : ended.toInstant(ZoneOffset.UTC));
+        });
+    }
+
     @Override public boolean containsEquivalentGrant(UUID assignmentId, Scope scope, UUID exceptGrant, Terms terms) {
         return Boolean.TRUE.equals(sql.query("""
                 SELECT EXISTS(
@@ -79,6 +143,29 @@ public class JdbcAssignmentAccommodationRepository implements AssignmentAccommod
             statement.setObject(6, utc(terms.effectiveFrom()));
             statement.setObject(7, utc(terms.expiresAt()));
         }, row -> row.next() && row.getBoolean(1)));
+    }
+
+    @Override public void capture(UUID assignmentId, UUID attemptId, AccommodationOverlay.Applied applied) {
+        int[] written = sql.batchUpdate("""
+                INSERT INTO attempt_accommodation_grant
+                    (attempt_id, assignment_id, grant_id, grant_version, overlay_version, overlay_hash)
+                VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), ?, ?, ?)
+                """, new BatchPreparedStatementSetter() {
+            @Override public void setValues(PreparedStatement statement, int index) throws SQLException {
+                var grant = applied.grants().get(index);
+                statement.setString(1, attemptId.toString());
+                statement.setString(2, assignmentId.toString());
+                statement.setString(3, grant.grantId().toString());
+                statement.setLong(4, grant.grantVersion());
+                statement.setInt(5, applied.version());
+                statement.setString(6, applied.hash());
+            }
+
+            @Override public int getBatchSize() { return applied.grants().size(); }
+        });
+        require(written.length == applied.grants().size()
+                && Arrays.stream(written).allMatch(count -> count == 1 || count == Statement.SUCCESS_NO_INFO),
+                CORRUPT);
     }
 
     @Override public void append(Version version, UUID actorId, UUID commandId, String fingerprint, ReasonCode reason,

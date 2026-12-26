@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.attempt.domain.model.preset;
 import uk.gegc.quizmaker.features.assignment.domain.model.FormalExamPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.*;
+import uk.gegc.quizmaker.features.attempt.domain.model.resolution.AccommodationOverlay.Code;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelection;
 
 import java.time.Duration;
@@ -15,6 +16,21 @@ public final class FormalAssignmentPreset {
     private FormalAssignmentPreset() { }
 
     public static ResolvedAttemptPolicy bind(ContentPolicy content, AttemptLimitPolicy attempts, Instant closesAt) {
+        return bind(content, attempts, closesAt, Duration.ofSeconds(FormalExamPolicy.RULES.durationSeconds()));
+    }
+
+    public static ResolvedAttemptPolicy bindAccommodation(ContentPolicy content, AttemptLimitPolicy attempts,
+            Instant closesAt, Duration duration) {
+        long base = FormalExamPolicy.RULES.durationSeconds();
+        if (Arrays.stream(Code.values()).noneMatch(code ->
+                Duration.ofSeconds((base * (100 + code.percentage()) + 99) / 100).equals(duration))) {
+            throw new IllegalArgumentException("Invalid formal accommodation duration");
+        }
+        return bind(content, attempts, closesAt, duration);
+    }
+
+    private static ResolvedAttemptPolicy bind(ContentPolicy content, AttemptLimitPolicy attempts,
+            Instant closesAt, Duration duration) {
         if (content == null || attempts == null || closesAt == null
                 || content.sections() != SectionMode.IMPLICIT_FLAT || content.formMode() != FormMode.PRECOMPUTED
                 || attempts.mode() != AttemptLimitMode.FIXED_COUNT || attempts.maximumAttempts() < 1
@@ -34,7 +50,7 @@ public final class FormalAssignmentPreset {
                 new DisclosurePolicy(Arrays.stream(DisclosureCategory.values())
                         .map(category -> new DisclosureRule(category, ReleaseMoment.NEVER)).toList()),
                 new HintPolicy(HintMode.DISABLED, HintSource.AUTHORED),
-                new TimingPolicy(rules.timing(), Duration.ofSeconds(rules.durationSeconds()), closesAt),
+                new TimingPolicy(rules.timing(), duration, closesAt),
                 new PausePolicy(rules.pause()), attempts,
                 new AccessPolicy(rules.participant(), AccessValidation.SERVER_REVALIDATED_AT_START_AND_READ),
                 new GradingPolicy(rules.grading(), ScoreUnits.EXACT_POINTS_WITH_INTEGER_BASIS_POINTS),

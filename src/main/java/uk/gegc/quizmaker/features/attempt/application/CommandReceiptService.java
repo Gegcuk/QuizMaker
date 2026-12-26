@@ -3,6 +3,8 @@ package uk.gegc.quizmaker.features.attempt.application;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt.*;
 
 import java.util.UUID;
+import java.util.Optional;
+import java.util.function.BooleanSupplier;
 
 /**
  * Dark authenticated commands only; no current route is wired here. Consuming handlers resolve
@@ -35,8 +37,17 @@ public interface CommandReceiptService {
      */
     Result execute(Request request, Authorization authorization, Work work, ReplayCheck replayCheck);
 
+    /** A fresh command may defer during admission or the tentative JDBC work. Either path
+     * rolls back its changes, including any receipt and guards. Authorization must serialize
+     * competing attempts for the same operation and scope before inspecting the key.
+     * Work may use transaction-scoped readers that clean up on rollback. It must not flush
+     * JPA mutations or register effects that can survive a savepoint rollback. */
+    Optional<Result> executeIf(Request request, Authorization authorization, BooleanSupplier ready,
+            ConditionalWork work, ReplayCheck replayCheck);
+
     @FunctionalInterface interface Authorization { void check(); }
     @FunctionalInterface interface Work { Acknowledgement execute(UUID commandId); }
+    @FunctionalInterface interface ConditionalWork { Optional<Acknowledgement> execute(UUID commandId); }
     @FunctionalInterface interface ReplayCheck { void check(Stored receipt); }
 
     /**

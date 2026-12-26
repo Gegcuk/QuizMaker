@@ -7,6 +7,7 @@ import uk.gegc.quizmaker.features.attempt.application.impl.AttemptPolicyResolver
 import uk.gegc.quizmaker.features.attempt.application.impl.AttemptPresetServiceImpl;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.*;
+import uk.gegc.quizmaker.features.attempt.domain.model.preset.FormalAssignmentPreset;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolution;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolution.ValueSource;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolutionRequest;
@@ -16,6 +17,8 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HexFormat;
@@ -42,6 +45,28 @@ class CanonicalPolicyFormatTest {
                 source(OverrideSource.AUTHOR, new HintChoice(HintMode.DISABLED)),
                 source(OverrideSource.PARTICIPANT, new AnswerOrderChoice(AnswerOrder.SHUFFLED_PER_ATTEMPT))));
         assertGolden(result, "composed-practice-v1.json", "54642ff15708559dcb8d889eb0ef48131d072d9ce7b96b98f6ceee013fa5a239");
+    }
+
+    @Test
+    void accommodatedFormalCanonicalBytesChangeOnlyTheDurationAndItsProvenance() throws Exception {
+        var codec = new CanonicalPolicyFormat();
+        var allowance = new AttemptLimitPolicy(AttemptLimitMode.FIXED_COUNT, 1L, Duration.ZERO);
+        var close = Instant.parse("2026-12-26T16:00:00Z");
+        var ordinary = codec.encodeFormalAssignment(FormalAssignmentPreset.bind(content(42), allowance, close));
+        var adjusted = codec.encodeAccommodatedFormalAssignment(FormalAssignmentPreset.bindAccommodation(
+                content(42), allowance, close, Duration.ofMinutes(45)));
+        var expected = ordinary.canonicalJson()
+                .replace("\"canonicalVersion\":1", "\"canonicalVersion\":2")
+                .replace("\"durationSeconds\":1800", "\"durationSeconds\":2700")
+                .replace("\"timing.durationSeconds\":{\"source\":\"PRESET\",\"version\":1}",
+                        "\"timing.durationSeconds\":{\"source\":\"ACCOMMODATION\",\"version\":1}");
+        assertThat(adjusted.canonicalJson()).isEqualTo(expected);
+        assertThat(adjusted.provenance().get("timing.durationSeconds"))
+                .isEqualTo(new ValueSource(PolicyResolution.Source.ACCOMMODATION, 1));
+        var independentHash = HexFormat.of().formatHex(
+                MessageDigest.getInstance("SHA-256").digest(expected.getBytes(StandardCharsets.UTF_8)));
+        assertThat(codec.decode(expected, independentHash)).isEqualTo(adjusted);
+        assertThat(codec.decode(ordinary.canonicalJson(), ordinary.hash())).isEqualTo(ordinary);
     }
 
     @Test

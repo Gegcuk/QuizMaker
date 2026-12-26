@@ -61,7 +61,7 @@ public class JdbcResultSelectionRepository implements ResultSelectionRepository 
                 JOIN attempt_trace_stream ts ON ts.attempt_id=l.attempt_id AND ts.schema_version=1
                 JOIN attempt_form f ON f.id=ts.form_id AND f.schema_version=1
                 JOIN attempt_policy_snapshot p ON p.id=ts.policy_snapshot_id AND p.quiz_revision_id=f.quiz_revision_id
-                    AND p.schema_version=1 AND p.canonical_version=1 AND p.resolver_version=1
+                    AND p.schema_version=1 AND p.canonical_version IN (1,2) AND p.resolver_version=1
                 LEFT JOIN attempt_start_binding b ON b.attempt_id=l.attempt_id
                 LEFT JOIN quiz_publications q ON q.revision_id=b.revision_id AND q.canonical_version=1
                 LEFT JOIN attempt_assignment_start_binding a ON a.attempt_id=l.attempt_id

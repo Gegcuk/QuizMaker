@@ -217,7 +217,7 @@ public class JdbcLearningHistorySources implements MistakeHistorySource, UnseenC
     private static final String SUPPORTED_ATTEMPT = """
             o.subject_version=1 AND CAST(o.subject_type AS BINARY)='AUTHENTICATED_USER' AND o.form_version=1 AND o.trace_version=1
                       AND o.lifecycle_version=1 AND CAST(o.activity_kind AS BINARY)='GRADED'
-                      AND o.policy_version=1 AND o.resolver_version=1 AND o.canonical_version=1
+                      AND o.policy_version=1 AND o.resolver_version=1 AND o.canonical_version IN (1,2)
                       AND CAST(o.hash_algorithm AS BINARY)='SHA-256' AND o.policy_revision=UUID_TO_BIN(:revision)
                       AND o.policy_integrity=TRUE
                       AND (o.result_id IS NULL OR (o.result_version=1 AND CAST(o.scoring_contract AS BINARY)='binary-result/v1'

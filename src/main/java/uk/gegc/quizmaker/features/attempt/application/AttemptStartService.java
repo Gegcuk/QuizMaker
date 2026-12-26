@@ -7,8 +7,6 @@ import uk.gegc.quizmaker.features.attempt.domain.model.preset.PresetReference;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt.Key;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Reference;
 
-import java.util.Set;
-import java.util.UUID;
 import uk.gegc.quizmaker.features.attempt.domain.model.activity.ActivityContract.ResponseRetention;
 import uk.gegc.quizmaker.features.attempt.domain.model.activity.ActivityContract.StartFacts;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.TimingPolicy;
@@ -19,6 +17,11 @@ import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelecti
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.NavigationPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.NavigationMode;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.DeliveryMode;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Set;
+import java.util.UUID;
 
 /** Canonical authenticated fixed-form start.
  * <p>V2 composition requires actual READ_COMMITTED; standalone owners set it explicitly.
@@ -115,6 +118,29 @@ public interface AttemptStartService {
 
     /** Explicit D38 admission. A pause denies fresh starts but permits authorized exact replay. */
     Result startFormalExam(AssignmentCommand command, boolean newStartsEnabled);
+
+    /** Internal scope for #641. Preview makes no reservation. Discard the offer to decline. */
+    ExamTimingOffer previewAccommodatedExam(AssignmentCommand command);
+
+    /** The same key and offer reference recover a committed start after current access checks. */
+    AccommodatedExamOutcome startAccommodatedExam(AccommodatedExamCommand command, boolean newStartsEnabled);
+
+    record AccommodatedExamCommand(AssignmentCommand assignment, String offerReference) {
+        @Override public String toString() { return "AccommodatedExamCommand[redacted]"; }
+    }
+
+    record ExamTiming(Duration nominalDuration, Duration availableAtStart, Instant deadline,
+                      boolean cappedByClose) { }
+
+    record ExamTimingOffer(ExamTiming timing, String reference, boolean previousIncreaseEnded) {
+        @Override public String toString() { return "ExamTimingOffer[redacted]"; }
+    }
+
+    sealed interface AccommodatedExamOutcome permits AccommodatedExamStarted, ExamTimingConfirmationRequired { }
+
+    record AccommodatedExamStarted(Result start, ExamTiming timing) implements AccommodatedExamOutcome { }
+
+    record ExamTimingConfirmationRequired(ExamTimingOffer offer) implements AccommodatedExamOutcome { }
 
     Result startAssignedCompletionActivity(AssignedActivityCommand command);
 
