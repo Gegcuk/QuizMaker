@@ -7475,6 +7475,54 @@ separately so #1050 can retire grant metadata while retaining the independently
 required timing. The internal outcome supplies #641. The existing public start,
 certificate opportunity and risk-retake paths keep their current contracts.
 
+### Restricted accommodation reads (#640)
+
+With both assignment drafts and accommodation grants enabled, an installation
+can supply its scoped `AssignmentAdministrationAuthority` to serve the
+`accommodations` group. The same dedicated `ASSIGNMENT_MANAGE_ACCOMMODATIONS`
+permission as #563 is required for each request, including every continuation.
+A participant or a platform operator has no implicit access. The server holds
+the assignment, authority and current membership checks through the local
+audit transaction. No offline access is granted.
+
+- `GET /api/v1/assignments/{assignmentId}/accommodation-grants/{grantId}`
+  returns the latest recorded version for the current exam publication.
+  Use its `version` as `expectedVersion` for a subsequent change. A racing
+  change can still produce a command conflict. Read again before deciding.
+- `GET /api/v1/assignments/{assignmentId}/accommodation-grants` accepts
+  optional `learnerId`, `limit` (1 to 50, default 20) and `cursor`. Each page
+  has `items` and an optional `nextCursor`. Follow the cursor with the same
+  learner filter. The order is ascending unsigned binary grant UUID. Each
+  page reads current committed data. Supersession and revocation keep their
+  position and appear only once. A new grant behind the cursor appears on
+  a fresh traversal. A changed publication, actor, filter or signing key
+  invalidates the cursor. Restart at the first page after HTTP 400.
+
+Both operations expose only the grant ID, version, learner ID, recorded
+state, code and inclusive start and exclusive end instants. A future or
+expired interval can still be `GRANTED`. A revoked grant is `REVOKED`.
+These views do not establish the time available at start or alter an
+active attempt. Grant reasons, receipt data and internal scope details
+are excluded. The list checks membership for the entire page and lookahead
+in a batch and withholds the page if that scope cannot be confirmed.
+
+The #698 transaction records an accessed assignment for a page or the
+resolved grant for a single read. A scoped denial records `DENIED` against
+the trusted assignment before returning the generic 404. An invalid cursor
+is a rejected continuation (400). The audit records no supplied learner,
+filter or unverified grant ID. Authentication failures (401) and missing
+assignment or authority (404) cannot create a scoped fact without a trusted
+actor and installation policy. Missing audit policy, inconsistent versions
+and local audit failures prevent disclosure (503). The access audit
+retains its own source policy. #1050 owns A31 grant cleanup.
+
+Keep reads disabled until every audit consumer understands
+`READ_ACCOMMODATION`, `LIST_ACCOMMODATIONS` and `DENIED`. The V177 string
+columns already fit these values. Older export workers cannot decode them.
+For rollback, stop new reads and retain a compatible audit reader for
+existing evidence. The grant flag also controls commands. The #641
+participant and support projections remain separate.
+
 ### Overall timing overlay (#564)
 
 `AccommodationOverlayResolver` accepts a resolved policy and trusted facts for the exact

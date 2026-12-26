@@ -45,7 +45,8 @@ public class ExecutionAuditServiceImpl implements ExecutionAuditService {
         return transactions.write(() -> {
             var result = authorizedRead.get();
             Fact fact = result.evidence();
-            if (fact == null || fact.operation() != operation) throw new ExecutionAuditException(DENIED);
+            if (fact == null || fact.operation() != operation || fact.outcome() != Outcome.ACCESSED)
+                throw new ExecutionAuditException(DENIED);
             append(fact);
             return result.projection();
         });

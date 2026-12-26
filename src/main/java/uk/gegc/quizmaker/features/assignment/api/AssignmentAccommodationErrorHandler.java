@@ -14,11 +14,23 @@ import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationE
 import uk.gegc.quizmaker.shared.api.problem.ErrorTypes;
 import uk.gegc.quizmaker.shared.api.problem.ProblemDetailBuilder;
 
-@RestControllerAdvice(assignableTypes = AssignmentAccommodationController.class)
+@RestControllerAdvice(assignableTypes = {AssignmentAccommodationController.class, AssignmentAccommodationQueryController.class})
 @Order(Ordered.HIGHEST_PRECEDENCE)
 public class AssignmentAccommodationErrorHandler {
     @ExceptionHandler(AssignmentPublicationException.class)
     ResponseEntity<ProblemDetail> rejected(AssignmentPublicationException failure, HttpServletRequest request) {
+        if ("GET".equals(request.getMethod()) || "HEAD".equals(request.getMethod())) {
+            return switch (failure.reason()) {
+                case INVALID_INPUT -> problem(HttpStatus.BAD_REQUEST, ErrorTypes.INVALID_ARGUMENT,
+                        "Invalid accommodation query.", request);
+                case UNAUTHENTICATED -> problem(HttpStatus.UNAUTHORIZED, ErrorTypes.UNAUTHORIZED,
+                        "Authentication required.", request);
+                case UNAVAILABLE, FORBIDDEN -> problem(HttpStatus.NOT_FOUND, ErrorTypes.RESOURCE_NOT_FOUND,
+                        "Accommodation unavailable.", request);
+                default -> problem(HttpStatus.SERVICE_UNAVAILABLE, ErrorTypes.PROCESSING_FAILED,
+                        "Accommodation query unavailable.", request);
+            };
+        }
         return switch (failure.reason()) {
             case INVALID_INPUT -> invalid(request);
             case UNAUTHENTICATED -> problem(HttpStatus.UNAUTHORIZED, ErrorTypes.UNAUTHORIZED, "Authentication required.", request);
