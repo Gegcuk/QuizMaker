@@ -5708,6 +5708,11 @@ the remaining lower increase, a second timing change and a closed exam.
 Controlled lock waits prove both start/revocation orders and concurrent
 confirmation. A fresh read checks rollback after timing and grant evidence
 were written, and a failed grant read cannot fall back to ordinary timing.
+Clock changes immediately before lifecycle initialization prove that closing
+or grant expiry during form preparation leaves no start effects. An unchanged
+duration uses the fresh start time and current tied-winner provenance.
+Corruption fixtures cover a version gap, a supersession after revocation, and
+a revocation that changes terms. Both preview and start reject those chains.
 The D38 tests and existing local Postman scenario cover the existing HTTP
 contract. #641 owns the accommodation HTTP mapping and #712 owns public
 conformance.

@@ -13,14 +13,14 @@ import uk.gegc.quizmaker.features.attempt.domain.model.resolution.AccommodationO
 /** Versions also serve as durable command receipts in the caller's transaction. */
 public interface AssignmentAccommodationRepository {
     Optional<Version> current(UUID assignmentId, UUID grantId);
-    /** Caller holds the assignment and learner admission locks. Includes revoked and expired heads. */
-    List<StartGrant> forStart(UUID assignmentId, Scope scope, Instant at);
+    /** Start retains the assignment and learner admission locks across use. Preview is advisory. */
+    List<StartGrant> forStart(UUID assignmentId, Scope scope);
     void capture(UUID assignmentId, UUID attemptId, Applied applied);
     Optional<Receipt> receipt(UUID assignmentId, UUID actorId, UUID commandId);
     boolean containsEquivalentGrant(UUID assignmentId, Scope scope, UUID exceptGrant, Terms terms);
     void append(Version version, UUID actorId, UUID commandId, String fingerprint, ReasonCode reason, Instant recordedAt);
 
-    record StartGrant(Version version, boolean previousIncreaseEnded) {
+    record StartGrant(Version version, Instant previousIncreaseEndedAt) {
         @Override public String toString() { return "StartGrant[redacted]"; }
     }
 

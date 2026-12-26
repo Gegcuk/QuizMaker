@@ -61,29 +61,47 @@ public class JdbcAssignmentAccommodationRepository implements AssignmentAccommod
                 .stream().findFirst();
     }
 
-    @Override public List<StartGrant> forStart(UUID assignmentId, Scope scope, Instant at) {
+    @Override public List<StartGrant> forStart(UUID assignmentId, Scope scope) {
         return sql.query("""
                 SELECT BIN_TO_UUID(g.grant_id) grant_id, g.grant_version, BIN_TO_UUID(g.publication_id) publication_id,
                     BIN_TO_UUID(g.quiz_revision_id) quiz_revision_id, BIN_TO_UUID(g.organization_id) organization_id,
                     BIN_TO_UUID(g.learner_id) learner_id, g.overlay_version, g.overlay_code, g.operation,
                     g.effective_from, g.expires_at,
-                    (original.publication_id=g.publication_id AND original.quiz_revision_id=g.quiz_revision_id
-                        AND original.organization_id <=> g.organization_id AND original.learner_id=g.learner_id) AS same_scope,
-                    EXISTS (
-                        SELECT 1 FROM assignment_accommodation_grant_versions prior
+                    NOT EXISTS (
+                        SELECT 1 FROM assignment_accommodation_grant_versions step
+                        LEFT JOIN assignment_accommodation_grant_versions predecessor
+                            ON predecessor.assignment_id=step.assignment_id AND predecessor.grant_id=step.grant_id
+                            AND predecessor.grant_version=step.grant_version-1
+                        WHERE step.assignment_id=g.assignment_id AND step.grant_id=g.grant_id
+                          AND (
+                              step.publication_id=g.publication_id AND step.quiz_revision_id=g.quiz_revision_id
+                              AND (step.organization_id <=> g.organization_id) AND step.learner_id=g.learner_id
+                              AND step.overlay_version=g.overlay_version
+                              AND CAST(step.overlay_code AS BINARY) IN ('EXTRA_TIME_25','EXTRA_TIME_50','EXTRA_TIME_100') AND (
+                                  (step.grant_version=1 AND CAST(step.operation AS BINARY)='GRANT')
+                                  OR (step.grant_version>1 AND predecessor.operation IN ('GRANT','SUPERSEDE')
+                                      AND CAST(step.operation AS BINARY) IN ('SUPERSEDE','REVOKE')
+                                      AND ((step.operation='REVOKE') = (
+                                          CAST(step.overlay_code AS BINARY)=CAST(predecessor.overlay_code AS BINARY)
+                                          AND step.effective_from=predecessor.effective_from
+                                          AND step.expires_at=predecessor.expires_at)))
+                              )
+                          ) IS NOT TRUE
+                    ) AS valid_history,
+                    (
+                        SELECT MIN(LEAST(prior.expires_at, successor.recorded_at))
+                        FROM assignment_accommodation_grant_versions prior
                         JOIN assignment_accommodation_grant_versions successor ON successor.assignment_id=prior.assignment_id
                             AND successor.grant_id=prior.grant_id AND successor.grant_version=prior.grant_version+1
                         WHERE prior.assignment_id=g.assignment_id AND prior.grant_id=g.grant_id
-                          AND prior.operation<>'REVOKE' AND prior.effective_from<=?
+                          AND prior.operation<>'REVOKE'
                           AND GREATEST(prior.effective_from, prior.recorded_at)<=successor.recorded_at
-                    ) AS previous_increase_ended
+                    ) AS previous_increase_ended_at
                 FROM (
                     SELECT DISTINCT assignment_id, grant_id FROM assignment_accommodation_grant_versions
                     WHERE assignment_id=UUID_TO_BIN(?) AND publication_id=UUID_TO_BIN(?) AND learner_id=UUID_TO_BIN(?)
                 ) scoped
                 JOIN assignment_accommodation_grant_versions g USING (assignment_id, grant_id)
-                LEFT JOIN assignment_accommodation_grant_versions original ON original.assignment_id=g.assignment_id
-                    AND original.grant_id=g.grant_id AND original.grant_version=1
                 WHERE NOT EXISTS (
                       SELECT 1 FROM assignment_accommodation_grant_versions newer
                       WHERE newer.assignment_id=g.assignment_id AND newer.grant_id=g.grant_id
@@ -91,14 +109,14 @@ public class JdbcAssignmentAccommodationRepository implements AssignmentAccommod
                   )
                 ORDER BY g.grant_id
                 """, statement -> {
-            statement.setObject(1, utc(at));
-            statement.setString(2, assignmentId.toString());
-            statement.setString(3, scope.assignmentVersionId().toString());
-            statement.setString(4, scope.participantId().toString());
+            statement.setString(1, assignmentId.toString());
+            statement.setString(2, scope.assignmentVersionId().toString());
+            statement.setString(3, scope.participantId().toString());
         }, (row, index) -> {
             var current = version(assignmentId, row);
-            require(row.getBoolean("same_scope") && scope.equals(current.scope()), CORRUPT);
-            return new StartGrant(current, row.getBoolean("previous_increase_ended"));
+            require(row.getBoolean("valid_history") && scope.equals(current.scope()), CORRUPT);
+            var ended = row.getObject("previous_increase_ended_at", LocalDateTime.class);
+            return new StartGrant(current, ended == null ? null : ended.toInstant(ZoneOffset.UTC));
         });
     }
 

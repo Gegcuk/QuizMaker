@@ -5,6 +5,7 @@ import io.micrometer.core.instrument.Timer;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.*;
+import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.attempt.application.CommandReceiptService;
@@ -22,6 +23,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Savepoint;
 import java.time.Clock;
+import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
@@ -54,25 +56,25 @@ public class CommandReceiptServiceImpl implements CommandReceiptService {
 
     @Override
     public Result execute(Request request, Authorization authorization, Work work, ReplayCheck replayCheck) {
-        return execute(request, authorization, null, work, replayCheck).orElseThrow();
+        require(work != null, INVALID_INPUT);
+        return execute(request, authorization, null, id -> Optional.ofNullable(work.execute(id)), replayCheck)
+                .orElseThrow();
     }
 
     @Override
     public Optional<Result> executeIf(Request request, Authorization authorization, BooleanSupplier ready,
-            Work work, ReplayCheck replayCheck) {
+            ConditionalWork work, ReplayCheck replayCheck) {
         require(ready != null, INVALID_INPUT);
         return execute(request, authorization, ready, work, replayCheck);
     }
 
     private Optional<Result> execute(Request request, Authorization authorization, BooleanSupplier ready,
-            Work work, ReplayCheck replayCheck) {
+            ConditionalWork work, ReplayCheck replayCheck) {
         return run("execute", write, () -> {
             require(request != null && authorization != null && work != null && replayCheck != null, INVALID_INPUT);
             // Some authorization paths materialize a lock row. A deferred command must leave
             // even those rows absent, without marking a participating transaction rollback-only.
-            var connection = ready == null ? null : EnlistedJdbcConnection.find(write.getTransactionManager())
-                    .orElseThrow(() -> new ReceiptException(PERSISTENCE_UNAVAILABLE)).getConnection();
-            var admission = connection == null ? null : savepoint(connection);
+            var admission = ready == null ? null : savepoint();
             // Before any protected existence, replay, conflict, expiry or version inspection.
             try { authorization.check(); }
             catch (AttemptTransactionException failure) { throw new AttemptTransactionException(failure.reason()); }
@@ -81,35 +83,54 @@ public class CommandReceiptServiceImpl implements CommandReceiptService {
             if (ready != null) {
                 var existing = repository.findForUpdate(request).orElse(null);
                 boolean deferred = existing == null && !ready.getAsBoolean();
-                release(connection, admission, deferred);
-                if (deferred) return Optional.empty();
-                if (existing != null) return Optional.of(replay(request, existing, replayCheck));
+                if (deferred || existing != null) {
+                    admission.release(deferred);
+                    return deferred ? Optional.empty() : Optional.of(replay(request, existing, replayCheck));
+                }
             }
             var now = CommandReceipt.time(clock.instant());
             UUID candidateId = UUID.randomUUID();
             var row = repository.reserve(request, candidateId, now);
             require(row.request().equals(request), CONFLICT);
-            if (row.committed()) return Optional.of(replay(request, row, replayCheck));
+            if (row.committed()) {
+                if (admission != null) admission.release(false);
+                return Optional.of(replay(request, row, replayCheck));
+            }
             // A persisted orphan or reentrant call never becomes an unproved execution lease.
             require(row.id().equals(candidateId), IN_PROGRESS);
-            var acknowledgement = work.execute(candidateId);
-            require(acknowledgement != null, COMMAND_DENIED);
+            var result = work.execute(candidateId);
+            require(result != null, COMMAND_DENIED);
+            if (result.isEmpty()) {
+                require(admission != null, COMMAND_DENIED);
+                admission.release(true);
+                return Optional.empty();
+            }
+            var acknowledgement = result.orElseThrow();
             verify(request, acknowledgement);
             repository.complete(candidateId, acknowledgement);
+            if (admission != null) admission.release(false);
             return Optional.of(new Result(new Stored(candidateId, request, acknowledgement, row.recordedAt()), false));
         });
     }
 
-    private static Savepoint savepoint(Connection connection) {
-        try { return connection.setSavepoint(); }
+    private Admission savepoint() {
+        var connection = EnlistedJdbcConnection.find(write.getTransactionManager())
+                .orElseThrow(() -> new ReceiptException(PERSISTENCE_UNAVAILABLE)).getConnection();
+        try {
+            return new Admission(connection, connection.setSavepoint(),
+                    TransactionSynchronizationManager.getSynchronizations());
+        }
         catch (SQLException failure) { throw new ReceiptException(PERSISTENCE_UNAVAILABLE); }
     }
 
-    private static void release(Connection connection, Savepoint savepoint, boolean deferred) {
-        try {
-            if (deferred) connection.rollback(savepoint);
-            connection.releaseSavepoint(savepoint);
-        } catch (SQLException failure) { throw new ReceiptException(PERSISTENCE_UNAVAILABLE); }
+    private record Admission(Connection connection, Savepoint savepoint, List<TransactionSynchronization> original) {
+        void release(boolean deferred) {
+            try {
+                if (deferred) connection.rollback(savepoint);
+                connection.releaseSavepoint(savepoint);
+            } catch (SQLException failure) { throw new ReceiptException(PERSISTENCE_UNAVAILABLE); }
+            if (deferred) ReceiptTransactionSynchronization.discardNew(original);
+        }
     }
 
     private Result replay(Request request, CommandReceiptRepository.Row row, ReplayCheck replayCheck) {

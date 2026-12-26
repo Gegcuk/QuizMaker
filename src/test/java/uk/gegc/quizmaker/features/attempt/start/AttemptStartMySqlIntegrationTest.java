@@ -3040,6 +3040,131 @@ class AttemptStartMySqlIntegrationTest {
         assertThat(count("attempt_accommodation_grant")).isOne();
     }
 
+    @ParameterizedTest
+    @ValueSource(longs = {0, 1})
+    void accommodationStartRollsBackWhenTheWindowClosesDuringPreparation(long secondsAfterClose) {
+        var anna = formalParticipant();
+        var roster = List.of(anna.id());
+        var exam = publishFormalDraft(formalDraft(formalBank(), roster, 1, 0, null, personal(),
+                new Capacity(1, CapacityEnforcement.HARD)), roster);
+        var command = assignmentCommand(exam, "accommodation-close-during-preparation");
+        extraTime(exam, anna, Code.EXTRA_TIME_50, formalClose());
+        clock.at(formalClose().minusSeconds(2));
+        var preview = asAccommodationActor(anna.name(), () -> starts.previewAccommodatedExam(command));
+        assertThat(preview.timing().availableAtStart()).isEqualTo(Duration.ofSeconds(2));
+        var crossed = advanceClockBeforeAttemptInitialization(formalClose().plusSeconds(secondsAfterClose));
+        try {
+            denied(() -> accommodated(randomStarts(), anna, command, preview.reference()), ENTRY_CLOSED);
+            assertThat(crossed).isTrue();
+        } finally { observer().reset(); }
+        assertNoAccommodationStart();
+        assertThat(count("assignment_capacity_state")).isZero();
+    }
+
+    @Test void accommodationStartReturnsFreshTermsWhenTheIncreaseExpiresDuringPreparation() {
+        var anna = formalParticipant();
+        var roster = List.of(anna.id());
+        var revision = formalBank();
+        var exam = publishFormalDraft(formalDraft(revision, roster, 1, 0, null, personal(),
+                new Capacity(1, CapacityEnforcement.HARD)), roster);
+        var differentRevision = correctFormalBank(revision);
+        var command = assignmentCommand(exam, "accommodation-expires-during-preparation");
+        var expiry = clock.instant().plusSeconds(60);
+        extraTime(exam, anna, Code.EXTRA_TIME_50, expiry);
+        var preview = asAccommodationActor(anna.name(), () -> starts.previewAccommodatedExam(command));
+        var crossed = advanceClockBeforeAttemptInitialization(expiry);
+        AttemptStartService.ExamTimingOffer revised;
+        try {
+            revised = asAccommodationActor(anna.name(), () -> tx.execute(status -> {
+                var request = new AttemptStartService.AccommodatedExamCommand(command, preview.reference());
+                var outcome = randomStarts().startAccommodatedExam(request, true);
+                assertThat(outcome).isInstanceOf(AttemptStartService.ExamTimingConfirmationRequired.class);
+                var changed = ((AttemptStartService.ExamTimingConfirmationRequired) outcome).offer();
+                assertThat(changed.timing().nominalDuration()).isEqualTo(Duration.ofMinutes(30));
+                assertThat(changed.previousIncreaseEnded()).isTrue();
+                assertThat(status.isRollbackOnly()).isFalse();
+                // The deferred work must not leave the first revision's scope bound to an outer transaction.
+                contracts.declareScope(ownerId, Set.of(differentRevision));
+                return changed;
+            }));
+            assertThat(crossed).isTrue();
+        } finally { observer().reset(); }
+        assertNoAccommodationStart();
+        assertThat(count("assignment_capacity_state")).isZero();
+
+        var accepted = accommodated(randomStarts(), anna, command, revised.reference());
+        assertThat(accepted.timing().nominalDuration()).isEqualTo(Duration.ofMinutes(30));
+        assertThat(timingRow(accepted.start().attemptId()).startedAt()).isEqualTo(expiry);
+        assertThat(count("attempt_assignment_start_binding")).isOne();
+        assertThat(count("attempt_command_receipt")).isOne();
+        assertThat(count("attempt_accommodation_grant")).isZero();
+    }
+
+    @Test void accommodationStartCapturesFreshTimeAndWinningVersionsWhenNominalTermsStayEqual() {
+        var anna = formalParticipant();
+        var exam = publishFormal(formalBank(), List.of(anna.id()), 1, 0, null);
+        var command = assignmentCommand(exam, "accommodation-same-time-new-winner");
+        var expiry = clock.instant().plusSeconds(60);
+        extraTime(exam, anna, Code.EXTRA_TIME_50, expiry);
+        var replacement = extraTime(exam, anna, Code.EXTRA_TIME_25, formalClose());
+        var supersede = new AssignmentAccommodationService.Command(exam.captured().snapshot().assignmentId(),
+                replacement.grantId(), null, UUID.randomUUID(), replacement.version(), Operation.SUPERSEDE,
+                new Terms(Code.EXTRA_TIME_50, clock.instant(), formalClose()), ReasonCode.ADMINISTRATIVE_CORRECTION);
+        asAccommodationActor(username, () -> accommodationCommands.change(supersede));
+        var preview = asAccommodationActor(anna.name(), () -> starts.previewAccommodatedExam(command));
+        var crossed = advanceClockBeforeAttemptInitialization(expiry);
+        AttemptStartService.AccommodatedExamStarted started;
+        try {
+            started = accommodated(randomStarts(), anna, command, preview.reference());
+            assertThat(crossed).isTrue();
+        } finally { observer().reset(); }
+        assertThat(started.timing().deadline()).isEqualTo(expiry.plus(Duration.ofMinutes(45)));
+        assertThat(timingRow(started.start().attemptId()).startedAt()).isEqualTo(expiry);
+        assertThat(sql.queryForList("""
+                SELECT BIN_TO_UUID(grant_id) FROM attempt_accommodation_grant
+                WHERE attempt_id=UUID_TO_BIN(?) AND grant_version=2
+                """, String.class, started.start().attemptId().toString())).containsExactly(replacement.grantId().toString());
+        assertThat(count("attempt_accommodation_grant")).isOne();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,3,SUPERSEDE", "true,3,SUPERSEDE", "false,2,REVOKE"})
+    void accommodationStartRejectsCorruptGrantHistory(boolean revokeFirst, long version, Operation operation) {
+        var anna = formalParticipant();
+        var exam = publishFormal(formalBank(), List.of(anna.id()), 1, 0, null);
+        var command = assignmentCommand(exam, "accommodation-corrupt-history");
+        var grant = extraTime(exam, anna, Code.EXTRA_TIME_50, formalClose());
+        var preview = asAccommodationActor(anna.name(), () -> starts.previewAccommodatedExam(command));
+        if (revokeFirst) revokeExtraTime(exam, grant);
+        assertThat(sql.update("""
+                INSERT INTO assignment_accommodation_grant_versions
+                    (grant_id, grant_version, assignment_id, publication_id, quiz_revision_id, organization_id,
+                     learner_id, actor_id, command_id, command_fingerprint, operation, overlay_version,
+                     overlay_code, effective_from, expires_at, reason_code, recorded_at)
+                SELECT grant_id, ?, assignment_id, publication_id, quiz_revision_id, organization_id,
+                       learner_id, actor_id, UUID_TO_BIN(?), command_fingerprint, ?, overlay_version,
+                       'EXTRA_TIME_100', effective_from, expires_at, reason_code, recorded_at
+                FROM assignment_accommodation_grant_versions
+                WHERE assignment_id=UUID_TO_BIN(?) AND grant_id=UUID_TO_BIN(?) AND grant_version=1
+                """, version, UUID.randomUUID().toString(), operation.name(),
+                exam.captured().snapshot().assignmentId().toString(), grant.grantId().toString())).isOne();
+
+        denied(() -> asAccommodationActor(anna.name(), () -> starts.previewAccommodatedExam(command)),
+                PERSISTENCE_UNAVAILABLE);
+        denied(() -> accommodated(randomStarts(), anna, command, preview.reference()), PERSISTENCE_UNAVAILABLE);
+        assertNoAccommodationStart();
+    }
+
+    private AtomicBoolean advanceClockBeforeAttemptInitialization(Instant at) {
+        var crossed = new AtomicBoolean();
+        observer().beforeSql = (statement, connection) -> {
+            if (statement.contains("INSERT INTO attempt_lifecycle_state") && crossed.compareAndSet(false, true)) {
+                clock.at(at);
+            }
+        };
+        return crossed;
+    }
+
     private AssignmentAccommodationService.Result extraTime(AssignmentPublication.Result exam,
             AssignmentParticipant learner, Code code, Instant expires) {
         var assignment = exam.captured().snapshot().assignmentId();

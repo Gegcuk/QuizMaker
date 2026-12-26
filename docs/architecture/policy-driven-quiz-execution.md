@@ -7457,10 +7457,12 @@ Accessibility also requires:
 [#565](https://github.com/Gegcuk/QuizMaker/issues/565) composes this timing
 with the canonical authenticated rostered D38 start. Preview reads the exact
 scope and produces a server-authenticated timing reference. Fresh admission
-holds the assignment and learner guards used by grant changes. If the offered
-duration changed, the command returns a revised offer before reserving a
-receipt, starting a clock or spending an allowance or seat. The next command
-rechecks authority, timing, the closing window and admission. Pending offers
+holds the assignment and learner guards used by grant changes and verifies
+the complete version chain for each scoped grant. Immediately before opening
+the attempt, the server samples its clock again and resolves the locked grant
+facts at that instant. Closure aborts the start. A changed duration returns a
+revised offer and leaves no committed form, receipt, clock, allowance or seat.
+The next command rechecks authority, timing, the closing window and admission. Pending offers
 are stateless, so the participant may discard an offer or request fresh
 terms after a server key rotation. The original command and reference still
 recover a committed start, using its saved timing and current start access.

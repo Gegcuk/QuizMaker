@@ -37,15 +37,17 @@ public interface CommandReceiptService {
      */
     Result execute(Request request, Authorization authorization, Work work, ReplayCheck replayCheck);
 
-    /** A fresh command may defer without reserving a receipt. Authorization must serialize
+    /** A fresh command may defer during admission or the tentative JDBC work. Either path
+     * rolls back its changes, including any receipt and guards. Authorization must serialize
      * competing attempts for the same operation and scope before inspecting the key.
-     * Authorization and readiness may read and acquire JDBC guards only, with no JPA mutations
-     * or transaction synchronizations that would outlive a rolled-back guard. */
+     * Work may use transaction-scoped readers that clean up on rollback. It must not flush
+     * JPA mutations or register effects that can survive a savepoint rollback. */
     Optional<Result> executeIf(Request request, Authorization authorization, BooleanSupplier ready,
-            Work work, ReplayCheck replayCheck);
+            ConditionalWork work, ReplayCheck replayCheck);
 
     @FunctionalInterface interface Authorization { void check(); }
     @FunctionalInterface interface Work { Acknowledgement execute(UUID commandId); }
+    @FunctionalInterface interface ConditionalWork { Optional<Acknowledgement> execute(UUID commandId); }
     @FunctionalInterface interface ReplayCheck { void check(Stored receipt); }
 
     /**

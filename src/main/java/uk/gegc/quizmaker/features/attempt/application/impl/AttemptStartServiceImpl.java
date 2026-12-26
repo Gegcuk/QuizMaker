@@ -252,9 +252,13 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                         if (channel == AssignmentChannel.FORMAL_OPEN && launch == null) {
                             service.requireParticipantReadAccess(authorized.context);
                         }
-                        var acknowledgement = createAssignment(command, subject, service, authorized, commandId);
-                        if (launch != null) authorized.captured = accommodationService().captured(acknowledgement.attemptId());
-                        return acknowledgement;
+                        try {
+                            var acknowledgement = createAssignment(command, subject, service, authorized, commandId);
+                            if (launch != null) authorized.captured = accommodationService().captured(acknowledgement.attemptId());
+                            return Optional.of(acknowledgement);
+                        } catch (RevisedExamTiming deferred) {
+                            return Optional.empty();
+                        }
                     }, (authorized, receipt) -> {
                         var attempt = receipt.acknowledgement().attemptId();
                         authorized.replayWarning = service.replayCapacityWarning(authorized.context, attempt);
@@ -551,10 +555,12 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                     : policies.resolve(new PolicyResolutionRequest(1, 1, PolicyResolutionRequest.HASH_ALGORITHM,
                             preset, content, List.of()));
         }
-        var anchor = input.accommodation != null ? input.accommodation.at()
-                : opportunity != null && opportunity.first() ? opportunity.acceptedAt() : null;
+        var anchor = opportunity != null && opportunity.first() ? opportunity.acceptedAt() : null;
+        Supplier<java.time.Instant> recheckTiming = input.accommodation == null ? null
+                : () -> confirmStartTiming(command, input);
         var acknowledgement = persistStart(subject, source.ownerId(), revision, resolution,
-                commandId, null, null, null, null, false, false, opportunity == null ? null : opportunity.retainedSelection(), anchor);
+                commandId, null, null, null, null, false, false, opportunity == null ? null : opportunity.retainedSelection(),
+                anchor, recheckTiming);
         if (input.accommodation != null) {
             accommodationService().capture(command.publication().assignmentId(), acknowledgement.attemptId(), input.accommodation);
         }
@@ -569,6 +575,17 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         input.admission = admission;
         return acknowledgement;
     }
+
+    private java.time.Instant confirmStartTiming(AssignmentCommand command, AssignmentInput input) {
+        var offered = input.accommodation;
+        var atStart = accommodationService().refresh(command, input.context, offered);
+        input.accommodation = atStart;
+        if (!atStart.effective().timing().equals(offered.effective().timing())) throw new RevisedExamTiming();
+        return atStart.at();
+    }
+
+    /** Local control flow, caught before leaving the receipt's tentative JDBC work. */
+    private static final class RevisedExamTiming extends RuntimeException { }
 
     private static AttemptLimitPolicy formalTerms(FormalExamPolicy exam) {
         return new AttemptLimitPolicy(AttemptLimitMode.FIXED_COUNT, exam.attemptLimit(),
@@ -714,11 +731,11 @@ public class AttemptStartServiceImpl implements AttemptStartService {
 
     private <T> AuthorizedReceipt<T> execute(CommandReceipt.Request request, Supplier<T> authorize,
             BiFunction<T, UUID, CommandReceipt.Acknowledgement> write, BiConsumer<T, CommandReceipt.Stored> replay) {
-        return execute(request, authorize, write, replay, null);
+        return execute(request, authorize, (access, id) -> Optional.ofNullable(write.apply(access, id)), replay, null);
     }
 
     private <T> AuthorizedReceipt<T> execute(CommandReceipt.Request request, Supplier<T> authorize,
-            BiFunction<T, UUID, CommandReceipt.Acknowledgement> write, BiConsumer<T, CommandReceipt.Stored> replay,
+            BiFunction<T, UUID, Optional<CommandReceipt.Acknowledgement>> write, BiConsumer<T, CommandReceipt.Stored> replay,
             Predicate<T> ready) {
         // Invocation-local state: never retained across a retry, thread or process restart.
         class Invocation {
@@ -733,12 +750,12 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         var call = new Invocation();
         try {
             CommandReceiptService.Authorization check = () -> call.checked(() -> call.access = authorize.get());
-            CommandReceiptService.Work work = id -> call.checked(() -> write.apply(call.access, id));
+            CommandReceiptService.ConditionalWork work = id -> call.checked(() -> write.apply(call.access, id));
             CommandReceiptService.ReplayCheck verify = stored -> call.checked(() -> {
                 replay.accept(call.access, stored);
                 return null;
             });
-            var receipt = ready == null ? receipts.execute(request, check, work, verify)
+            var receipt = ready == null ? receipts.execute(request, check, id -> work.execute(id).orElse(null), verify)
                     : receipts.executeIf(request, check, () -> call.checked(() -> ready.test(call.access)), work, verify)
                             .orElse(null);
             return new AuthorizedReceipt<>(receipt, call.access);
@@ -852,14 +869,15 @@ public class AttemptStartServiceImpl implements AttemptStartService {
             PracticeLanguageCapture.Plan languages, PracticeTranslationService.Selection language, boolean editable,
             boolean publicPractice) {
         return persistStart(subject, ownerId, revision, resolution, commandId, allowanceScope, ungraded,
-                languages, language, editable, publicPractice, null, null);
+                languages, language, editable, publicPractice, null, null, null);
     }
 
     private CommandReceipt.Acknowledgement persistStart(AttemptSubject subject, UUID ownerId,
             QuizRevision revision, PolicyResolution resolution,
             UUID commandId, RetakeEligibility.Scope allowanceScope, UngradedConfiguration ungraded,
             PracticeLanguageCapture.Plan languages, PracticeTranslationService.Selection language, boolean editable,
-            boolean publicPractice, QuestionSelection.Result retainedSelection, java.time.Instant anchor) {
+            boolean publicPractice, QuestionSelection.Result retainedSelection, java.time.Instant anchor,
+            Supplier<java.time.Instant> recheckTiming) {
         if (allowanceScope != null) allowance.check(allowanceScope, resolution.policy().attempts());
         var snapshot = snapshots.createOrReplay(ownerId, new PolicySnapshot(UUID.randomUUID(), resolution));
         var policy = resolution.policy();
@@ -886,7 +904,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                 .mapToObj(n -> new FixedForm.Item(UUID.randomUUID(), ordered.itemIds().get(n), n)).toList());
         forms.materializeSelected(ownerId, new FixedFormMaterializer.Command(form, selected, ordered, policy.answerOrdering()));
         return persistFormStart(subject, snapshot, form, commandId, allowanceScope, ungraded, languages, language,
-                publicPractice, null, anchor);
+                publicPractice, null, anchor, recheckTiming);
     }
 
     private CommandReceipt.Acknowledgement persistFormStart(AttemptSubject subject, PolicySnapshot snapshot, FixedForm form,
@@ -894,13 +912,14 @@ public class AttemptStartServiceImpl implements AttemptStartService {
             PracticeLanguageCapture.Plan languages, PracticeTranslationService.Selection language,
             boolean publicPractice, SectionedAttemptStart sectionStart) {
         return persistFormStart(subject, snapshot, form, commandId, allowanceScope, ungraded, languages, language,
-                publicPractice, sectionStart, null);
+                publicPractice, sectionStart, null, null);
     }
 
     private CommandReceipt.Acknowledgement persistFormStart(AttemptSubject subject, PolicySnapshot snapshot, FixedForm form,
             UUID commandId, RetakeEligibility.Scope allowanceScope, UngradedConfiguration ungraded,
             PracticeLanguageCapture.Plan languages, PracticeTranslationService.Selection language,
-            boolean publicPractice, SectionedAttemptStart sectionStart, java.time.Instant anchor) {
+            boolean publicPractice, SectionedAttemptStart sectionStart, java.time.Instant anchor,
+            Supplier<java.time.Instant> recheckTiming) {
         var policy = snapshot.resolution().policy();
         subjects.bindOrReplay(subject.userId(), subject);
         if (languages != null) practiceLanguages.save(subject.attemptId(), languages, language);
@@ -913,7 +932,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
             require(decision.outcome() == AttemptCommands.Outcome.ALLOWED, UNSUPPORTED_CAPABILITY);
         }
         // A structured start has already validated its published form and policy; both paths use the same lifecycle transition.
-        var started = begin(snapshot, initial, anchor);
+        var started = begin(snapshot, initial, recheckTiming == null ? anchor : recheckTiming.get());
         if (sectionStart == null && policy.navigation().mode() == NavigationMode.SEQUENTIAL) {
             require(!form.items().isEmpty(), UNSUPPORTED_CAPABILITY);
             navigation.initialize(subject.attemptId(), new uk.gegc.quizmaker.features.attempt.domain.model.navigation.FlatNavigation.Cursor(

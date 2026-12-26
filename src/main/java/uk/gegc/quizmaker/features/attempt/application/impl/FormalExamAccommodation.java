@@ -9,6 +9,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.UUID;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -18,6 +19,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentAccommodation.State;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Context;
 import uk.gegc.quizmaker.features.assignment.domain.repository.AssignmentAccommodationRepository;
+import uk.gegc.quizmaker.features.assignment.domain.repository.AssignmentAccommodationRepository.StartGrant;
 import uk.gegc.quizmaker.features.attempt.application.AccommodationOverlayResolver;
 import uk.gegc.quizmaker.features.attempt.application.AttemptStartService.AssignmentCommand;
 import uk.gegc.quizmaker.features.attempt.application.AttemptStartService.ExamTiming;
@@ -64,13 +66,28 @@ public final class FormalExamAccommodation {
         var assignment = context.assignment();
         var scope = new Scope(assignment.scope().organizationId(), assignment.id(),
                 assignment.definition().quizRevisionId(), context.subject().userId());
+        var facts = grants.forStart(assignment.assignmentId(), scope);
+        return resolve(command, context, base, scope, facts);
+    }
+
+    Plan refresh(AssignmentCommand command, Context context, Plan previous) {
+        // The start still owns the learner guard. Only time can change the applicability of these facts.
+        return resolve(command, context, previous.base(), previous.scope(), previous.grants());
+    }
+
+    private Plan resolve(AssignmentCommand command, Context context, PolicyResolution base, Scope scope,
+            List<StartGrant> facts) {
+        var assignment = context.assignment();
         var now = CommandReceipt.time(clock.instant());
+        var opensAt = assignment.definition().availability().opensAt();
+        if (opensAt != null && now.isBefore(opensAt)) throw new AttemptStartException(ENTRY_CLOSED);
         var current = new ArrayList<Grant>();
         boolean ended = false;
-        for (var fact : grants.forStart(assignment.assignmentId(), scope, now)) {
+        for (var fact : facts) {
             var version = fact.version();
             var terms = version.terms();
-            ended |= fact.previousIncreaseEnded() || version.state() == State.GRANTED && !now.isBefore(terms.expiresAt());
+            ended |= fact.previousIncreaseEndedAt() != null && !now.isBefore(fact.previousIncreaseEndedAt())
+                    || version.state() == State.GRANTED && !now.isBefore(terms.expiresAt());
             if (version.state() == State.GRANTED) {
                 current.add(new Grant(version.overlayVersion(), version.grantId(), version.version(), version.scope(),
                         terms.code(), terms.effectiveFrom(), terms.expiresAt()));
@@ -97,7 +114,7 @@ public final class FormalExamAccommodation {
                 String.valueOf(scope.organizationId()), scope.participantId().toString(), command.key().digest(),
                 base.hash(), timing.duration().toString());
         String reference = HexFormat.of().formatHex(authenticate(offerKey, data));
-        return new Plan(now, base, effective, new ExamTimingOffer(offered, reference, ended));
+        return new Plan(now, base, scope, facts, effective, new ExamTimingOffer(offered, reference, ended));
     }
 
     boolean accepts(Plan current, String reference) {
@@ -163,7 +180,8 @@ public final class FormalExamAccommodation {
         }
     }
 
-    record Plan(Instant at, PolicyResolution base, AccommodationOverlay.Result effective, ExamTimingOffer offer) {
+    record Plan(Instant at, PolicyResolution base, Scope scope, List<StartGrant> grants,
+                AccommodationOverlay.Result effective, ExamTimingOffer offer) {
         @Override public String toString() { return "AccommodationStartPlan[redacted]"; }
     }
 }
