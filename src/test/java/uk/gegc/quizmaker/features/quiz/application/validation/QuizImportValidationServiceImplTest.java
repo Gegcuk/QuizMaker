@@ -48,6 +48,8 @@ class QuizImportValidationServiceImplTest extends BaseUnitTest {
     @Mock
     QuestionHandler questionHandler;
     @Mock
+    ImportQuestionContentValidator contentValidator;
+    @Mock
     UserRepository userRepository;
     @Mock
     AccessPolicy accessPolicy;

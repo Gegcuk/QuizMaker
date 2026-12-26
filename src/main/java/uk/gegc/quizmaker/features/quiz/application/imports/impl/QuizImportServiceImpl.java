@@ -23,6 +23,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.category.domain.model.Category;
 import uk.gegc.quizmaker.features.category.domain.repository.CategoryRepository;
+import uk.gegc.quizmaker.features.question.application.QuestionContractException;
 import uk.gegc.quizmaker.features.question.domain.model.Question;
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
 import uk.gegc.quizmaker.features.question.domain.model.DifficultyLevel;
@@ -177,6 +178,9 @@ public class QuizImportServiceImpl implements QuizImportService {
     }
 
     private static ImportErrorDto importError(int index, UUID quizId, Exception failure) {
+        if (failure instanceof QuestionContractException validation) {
+            return new ImportErrorDto(index, quizId, validation.getField(), validation.getMessage(), "ValidationException");
+        }
         if (DatabaseConflictException.from(failure).isPresent()
                 || failure instanceof ConcurrencyFailureException || failure instanceof LockTimeoutException
                 || failure instanceof PessimisticLockException || failure instanceof OptimisticLockException) {

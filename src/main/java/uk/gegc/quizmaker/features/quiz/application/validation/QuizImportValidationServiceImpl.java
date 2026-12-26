@@ -37,6 +37,7 @@ public class QuizImportValidationServiceImpl implements QuizImportValidationServ
     private static final String CDN_HOST = "cdn.quizzence.com";
 
     private final QuestionHandlerFactory questionHandlerFactory;
+    private final ImportQuestionContentValidator contentValidator;
     private final UserRepository userRepository;
     private final AccessPolicy accessPolicy;
 
@@ -89,6 +90,7 @@ public class QuizImportValidationServiceImpl implements QuizImportValidationServ
 
         var handler = questionHandlerFactory.getHandler(question.type());
         handler.validateContent(new EntityQuestionContentRequest(question.type(), question.content()));
+        contentValidator.validate(question.type(), question.content());
     }
 
     private void validateTitle(String title) {

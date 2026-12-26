@@ -52,7 +52,7 @@ public class QuestionSchemaService {
         
         return new QuestionSchemaResponse(schema, example, description,
                 new QuestionFamilySchemasV1(1,
-                        QuestionContracts.schema(type, QuestionContracts.View.AUTHOR),
+                        questionSchemaRegistry.getAuthorContentSchema(type),
                         QuestionContracts.schema(type, QuestionContracts.View.SAFE),
                         QuestionContracts.schema(type, QuestionContracts.View.RESPONSE),
                         QuestionContracts.schema(type, QuestionContracts.View.CORRECT)));

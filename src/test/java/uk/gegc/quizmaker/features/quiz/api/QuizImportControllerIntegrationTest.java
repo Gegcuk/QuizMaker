@@ -16,6 +16,7 @@ import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
 import uk.gegc.quizmaker.features.question.domain.model.DifficultyLevel;
 import uk.gegc.quizmaker.features.question.domain.model.Question;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
+import uk.gegc.quizmaker.features.question.domain.repository.QuestionRepository;
 import uk.gegc.quizmaker.features.quiz.api.dto.imports.QuestionImportDto;
 import uk.gegc.quizmaker.features.quiz.api.dto.imports.QuizImportDto;
 import uk.gegc.quizmaker.features.quiz.application.imports.ContentHashUtil;
@@ -66,6 +67,9 @@ class QuizImportControllerIntegrationTest extends BaseIntegrationTest {
 
     @Autowired
     private QuizRepository quizRepository;
+
+    @Autowired
+    private QuestionRepository questionRepository;
 
     @Autowired
     private UserRepository userRepository;
@@ -687,6 +691,74 @@ class QuizImportControllerIntegrationTest extends BaseIntegrationTest {
                 .andExpect(jsonPath("$.failed").value(1))
                 .andExpect(jsonPath("$.errors.length()").value(1))
                 .andExpect(jsonPath("$.errors[0].message").value(org.hamcrest.Matchers.containsStringIgnoringCase("question text")));
+    }
+
+    @Test
+    void jsonImportReportsTypedContentErrorsBeforeWritingTheAffectedQuiz() throws Exception {
+        User importer = createUserWithPermission("import_user_" + UUID.randomUUID());
+        var invalid = new QuestionImportDto(null, QuestionType.OPEN, Difficulty.EASY, "How much is six times seven?",
+                objectMapper.createObjectNode().put("answer", 42), null, null, null);
+        var valid = new QuestionImportDto(null, QuestionType.OPEN, Difficulty.EASY, "How much is six times seven?",
+                objectMapper.createObjectNode().put("answer", "42"), null, null, null);
+        var quizzes = List.of(buildQuiz(null, "Numeric answer", List.of(valid, invalid)),
+                buildQuiz(null, "Text answer", List.of(valid)));
+        var file = new MockMultipartFile("file", "quizzes.json", MediaType.APPLICATION_JSON_VALUE,
+                objectMapper.writeValueAsBytes(quizzes));
+        long questionCount = questionRepository.count();
+
+        for (boolean dryRun : List.of(true, false)) {
+            mockMvc.perform(multipart("/api/v1/quizzes/import")
+                            .file(file)
+                            .param("format", "JSON_EDITABLE")
+                            .param("strategy", "CREATE_ONLY")
+                            .param("dryRun", String.valueOf(dryRun))
+                            .with(user(importer.getUsername())))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.total").value(2))
+                    .andExpect(jsonPath("$.created").value(dryRun ? 0 : 1))
+                    .andExpect(jsonPath("$.failed").value(1))
+                    .andExpect(jsonPath("$.errors[0].index").value(0))
+                    .andExpect(jsonPath("$.errors[0].code").value("ValidationException"))
+                    .andExpect(jsonPath("$.errors[0].field").value("content.answer"))
+                    .andExpect(jsonPath("$.errors[0].message").value("Question data does not match contract v1."));
+            assertThat(questionRepository.count()).isEqualTo(questionCount + (dryRun ? 0 : 1));
+            assertThat(quizRepository.findByCreatorId(importer.getId())).extracting(Quiz::getTitle)
+                    .containsExactlyElementsOf(dryRun ? List.of() : List.of("Text answer"));
+        }
+    }
+
+    @Test
+    void xlsxImportReportsContentSchemaViolationsWithTheSameFieldPath() throws Exception {
+        User importer = createUserWithPermission("import_user_" + UUID.randomUUID());
+        UUID quizId = UUID.randomUUID();
+        try (Workbook workbook = createXlsxWorkbookWithId(quizId, "Open answer XLSX")) {
+            Sheet questions = workbook.createSheet("OPEN");
+            Row header = questions.createRow(0);
+            header.createCell(0).setCellValue("Quiz ID");
+            header.createCell(1).setCellValue("Question Text");
+            header.createCell(2).setCellValue("Difficulty");
+            header.createCell(3).setCellValue("Sample Answer");
+            Row question = questions.createRow(1);
+            question.createCell(0).setCellValue(quizId.toString());
+            question.createCell(1).setCellValue("How much is six times seven?");
+            question.createCell(2).setCellValue("EASY");
+            question.createCell(3).setCellValue("x".repeat(10_001));
+
+            performXlsxImport(importer, workbook, "CREATE_ONLY", false)
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.failed").value(1))
+                    .andExpect(jsonPath("$.created").value(0))
+                    .andExpect(jsonPath("$.errors[0].field").value("content.answer"));
+            assertThat(quizRepository.findByCreatorId(importer.getId())).isEmpty();
+
+            question.getCell(3).setCellValue("42");
+            performXlsxImport(importer, workbook, "CREATE_ONLY", false)
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.failed").value(0))
+                    .andExpect(jsonPath("$.created").value(1));
+            assertThat(quizRepository.findByCreatorId(importer.getId())).extracting(Quiz::getTitle)
+                    .containsExactly("Open answer XLSX");
+        }
     }
 
     @Test

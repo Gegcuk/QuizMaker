@@ -1576,6 +1576,8 @@ public class QuizController {
                     + "An update by ID requires authoring scope for every reused question. A different legacy category "
                     + "cannot replace an exact grade of 1 or 5. An update by content hash retains a question with "
                     + "an exact grade only when its legacy content can be matched uniquely. "
+                    + "Question content must match the editable author schema for its type. For example, OPEN "
+                    + "content.answer is a string. Schema violations report the field in the per-quiz summary. "
                     + "These checks apply both to dry runs and to writes. "
                     + "If a write loses a concurrent update, the affected quiz reports ImportConflict. "
                     + "Reload the quiz before retrying it. Technical failures use a safe per-quiz message. "

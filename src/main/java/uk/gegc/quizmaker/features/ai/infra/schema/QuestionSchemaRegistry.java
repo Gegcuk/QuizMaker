@@ -8,6 +8,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 import uk.gegc.quizmaker.features.question.application.HotspotSemantics;
+import uk.gegc.quizmaker.features.question.application.QuestionContracts;
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 
@@ -29,6 +30,11 @@ import static uk.gegc.quizmaker.features.question.application.FillGapContentVali
 public class QuestionSchemaRegistry {
     
     private final ObjectMapper objectMapper;
+
+    /** The editable question body shared by authoring clients and imports. */
+    public ObjectNode getAuthorContentSchema(QuestionType questionType) {
+        return QuestionContracts.schema(questionType, QuestionContracts.View.AUTHOR);
+    }
     
     /**
      * Get the JSON schema for a specific question type.

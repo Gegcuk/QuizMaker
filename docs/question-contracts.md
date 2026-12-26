@@ -66,6 +66,13 @@ for the legacy edit and rollout rules.
 
 ### Legacy quiz import
 
+JSON and XLSX imports check each question against the editable `contracts.author`
+schema for its type and the existing question handler rules. An OPEN answer
+must be a string, for example `{"answer":"42"}`. A schema violation identifies
+the failing content field in the per-quiz import summary without echoing its
+value. Dry runs report the same violation. During a write, the invalid quiz
+and its questions are skipped while other valid quizzes can still commit.
+
 `UPSERT_BY_ID` checks every reused question across its active quiz memberships,
 or checks confirmed source ownership for a detached question. It rejects a
 different legacy category for grade 1 or 5. `UPSERT_BY_CONTENT_HASH` keeps the
