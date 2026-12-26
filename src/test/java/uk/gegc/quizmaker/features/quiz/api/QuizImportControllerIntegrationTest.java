@@ -1,13 +1,21 @@
 package uk.gegc.quizmaker.features.quiz.api;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.node.TextNode;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.StatementCreatorUtils;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.transaction.annotation.Propagation;
@@ -51,6 +59,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
@@ -815,6 +824,84 @@ class QuizImportControllerIntegrationTest extends BaseIntegrationTest {
                 response.andExpect(jsonPath("$.content.correctOrder", contains(1, 2)));
             }
         }
+    }
+
+    @Test
+    void importsIndividualDocumentsAtMySqlsMaximumJsonDepth() throws Exception {
+        User importer = createUserWithPermission("import_user_" + UUID.randomUUID());
+        var depth99 = objectMapper.createObjectNode().put("answer", false);
+        depth99.set("editorMetadata", nestedMetadata(99));
+        var depth100 = objectMapper.createObjectNode().put("answer", "A valid answer");
+        depth100.set("editorMetadata", nestedMetadata(100));
+        var quiz = buildQuiz(null, "Deep editor metadata", List.of(
+                importQuestion(QuestionType.TRUE_FALSE, depth99), importQuestion(QuestionType.OPEN, depth100)));
+
+        performImport(importer, quiz, "CREATE_ONLY", true)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.created").value(0))
+                .andExpect(jsonPath("$.failed").value(0));
+        assertThat(quizRepository.findByCreatorId(importer.getId())).isEmpty();
+        performImport(importer, quiz, "CREATE_ONLY", false)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.created").value(1))
+                .andExpect(jsonPath("$.failed").value(0));
+
+        var imported = quizRepository.findByCreatorId(importer.getId());
+        assertThat(imported).hasSize(1);
+        var saved = quizRepository.findByIdWithTagsAndQuestions(imported.get(0).getId()).orElseThrow();
+        var expectedContent = Map.of(QuestionType.TRUE_FALSE, depth99, QuestionType.OPEN, depth100);
+        var expectedDepth = Map.of(QuestionType.TRUE_FALSE, 99, QuestionType.OPEN, 100);
+        assertThat(saved.getQuestions()).extracting(Question::getType)
+                .containsExactlyInAnyOrder(QuestionType.TRUE_FALSE, QuestionType.OPEN);
+        for (var question : saved.getQuestions()) {
+            assertThat(jdbcTemplate.queryForObject("SELECT JSON_DEPTH(content) FROM questions WHERE id=UUID_TO_BIN(?)",
+                    Integer.class, question.getId().toString())).isEqualTo(expectedDepth.get(question.getType()));
+            var body = mockMvc.perform(get("/api/v1/questions/{id}", question.getId()).with(user(importer.getUsername())))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.contentAvailability").value("AVAILABLE"))
+                    .andReturn().getResponse().getContentAsString();
+            assertThat(objectMapper.readTree(body).path("content")).isEqualTo(expectedContent.get(question.getType()));
+        }
+    }
+
+    private JsonNode nestedMetadata(int documentDepth) {
+        JsonNode nested = TextNode.valueOf("editor metadata");
+        // The question object and the scalar leaf also count towards JSON_DEPTH.
+        for (int i = 0; i < documentDepth - 2; i++) {
+            nested = objectMapper.createArrayNode().add(nested);
+        }
+        return nested;
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void importDoesNotLogAnswersInJdbcTrace(boolean dryRun) throws Exception {
+        User importer = createUserWithPermission("import_user_" + UUID.randomUUID());
+        String answer = "answer-marker-" + UUID.randomUUID();
+        var question = importQuestion(QuestionType.OPEN, objectMapper.createObjectNode().put("answer", answer));
+        var quiz = buildQuiz(null, "Private answer binding", List.of(question));
+        var logger = (Logger) LoggerFactory.getLogger(StatementCreatorUtils.class);
+        var previousLevel = logger.getLevel();
+        boolean previousAdditivity = logger.isAdditive();
+        var trace = new ListAppender<ILoggingEvent>();
+        trace.start();
+        logger.addAppender(trace);
+        logger.setAdditive(false);
+        logger.setLevel(Level.TRACE);
+        try {
+            performImport(importer, quiz, "CREATE_ONLY", dryRun)
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.failed").value(0))
+                    .andExpect(jsonPath("$.created").value(dryRun ? 0 : 1));
+        } finally {
+            logger.setLevel(previousLevel);
+            logger.setAdditive(previousAdditivity);
+            logger.detachAppender(trace);
+            trace.stop();
+        }
+        var messages = trace.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
+        assertThat(messages).anyMatch(message -> message.contains("[private SQL text]"));
+        assertThat(messages).noneMatch(message -> message.contains(answer));
     }
 
     @Test
