@@ -156,6 +156,7 @@ class QuizImportReferenceCacheIntegrationTest extends BaseIntegrationTest {
             assertThat(measurement.batches).isEmpty();
             assertThat(measurement.reads.get("categories")).isEqualTo(1);
             assertThat(measurement.reads.get("tags")).isEqualTo(quizCount + 1);
+            assertThat(measurement.reads.get("question_content_projection")).isEqualTo(quizCount);
         }
 
         List<QuizImportDto> update = assertCommittedAndBuildUpdate(importer, input);
@@ -185,6 +186,7 @@ class QuizImportReferenceCacheIntegrationTest extends BaseIntegrationTest {
         try (var measurement = jdbcObserver.measure()) {
             var result = run(importer, update, true, true, UpsertStrategy.UPSERT_BY_ID);
             assertThat(result.errors()).isEmpty();
+            assertThat(measurement.reads.get("question_content_projection")).isEqualTo(quizCount);
             assertThat(measurement.singles).isEmpty();
             assertThat(measurement.batches).isEmpty();
             assertThat(measurement.committedWrites).isZero();

@@ -81,11 +81,13 @@ final class ImportJdbcObserver {
 
     private PreparedStatement observeStatement(PreparedStatement real, String sql, ObservedTransaction transaction) {
         var match = SQL_SHAPE.matcher(sql);
-        if (!match.find()) {
+        boolean contentProjection = sql.startsWith("SELECT CAST(CAST(? AS JSON)");
+        if (!contentProjection && !match.find()) {
             return real;
         }
-        boolean read = match.group(3) != null;
-        String table = (read ? match.group(3) : match.group(2)).toLowerCase(Locale.ROOT);
+        boolean read = contentProjection || match.group(3) != null;
+        String table = contentProjection ? "question_content_projection"
+                : (read ? match.group(3) : match.group(2)).toLowerCase(Locale.ROOT);
         String operation = read ? "select" : match.group(1).split("\\s+", 2)[0].toLowerCase(Locale.ROOT);
         return (PreparedStatement) Proxy.newProxyInstance(PreparedStatement.class.getClassLoader(),
                 new Class<?>[]{PreparedStatement.class}, new java.lang.reflect.InvocationHandler() {

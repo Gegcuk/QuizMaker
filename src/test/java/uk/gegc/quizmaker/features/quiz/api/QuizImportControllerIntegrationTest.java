@@ -1,10 +1,21 @@
 package uk.gegc.quizmaker.features.quiz.api;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.databind.node.TextNode;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.StatementCreatorUtils;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.transaction.annotation.Propagation;
@@ -16,6 +27,7 @@ import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
 import uk.gegc.quizmaker.features.question.domain.model.DifficultyLevel;
 import uk.gegc.quizmaker.features.question.domain.model.Question;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
+import uk.gegc.quizmaker.features.question.domain.repository.QuestionRepository;
 import uk.gegc.quizmaker.features.quiz.api.dto.imports.QuestionImportDto;
 import uk.gegc.quizmaker.features.quiz.api.dto.imports.QuizImportDto;
 import uk.gegc.quizmaker.features.quiz.application.imports.ContentHashUtil;
@@ -47,11 +59,14 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.hamcrest.Matchers.contains;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -66,6 +81,9 @@ class QuizImportControllerIntegrationTest extends BaseIntegrationTest {
 
     @Autowired
     private QuizRepository quizRepository;
+
+    @Autowired
+    private QuestionRepository questionRepository;
 
     @Autowired
     private UserRepository userRepository;
@@ -690,6 +708,269 @@ class QuizImportControllerIntegrationTest extends BaseIntegrationTest {
     }
 
     @Test
+    void jsonImportReportsTypedContentErrorsBeforeWritingTheAffectedQuiz() throws Exception {
+        User importer = createUserWithPermission("import_user_" + UUID.randomUUID());
+        var invalid = new QuestionImportDto(null, QuestionType.OPEN, Difficulty.EASY, "How much is six times seven?",
+                objectMapper.createObjectNode().put("answer", 42), null, null, null);
+        var valid = new QuestionImportDto(null, QuestionType.OPEN, Difficulty.EASY, "How much is six times seven?",
+                objectMapper.createObjectNode().put("answer", "42"), null, null, null);
+        var quizzes = List.of(buildQuiz(null, "Numeric answer", List.of(valid, invalid)),
+                buildQuiz(null, "Text answer", List.of(valid)));
+        var file = new MockMultipartFile("file", "quizzes.json", MediaType.APPLICATION_JSON_VALUE,
+                objectMapper.writeValueAsBytes(quizzes));
+        long questionCount = questionRepository.count();
+
+        for (boolean dryRun : List.of(true, false)) {
+            mockMvc.perform(multipart("/api/v1/quizzes/import")
+                            .file(file)
+                            .param("format", "JSON_EDITABLE")
+                            .param("strategy", "CREATE_ONLY")
+                            .param("dryRun", String.valueOf(dryRun))
+                            .with(user(importer.getUsername())))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.total").value(2))
+                    .andExpect(jsonPath("$.created").value(dryRun ? 0 : 1))
+                    .andExpect(jsonPath("$.failed").value(1))
+                    .andExpect(jsonPath("$.errors[0].index").value(0))
+                    .andExpect(jsonPath("$.errors[0].code").value("ValidationException"))
+                    .andExpect(jsonPath("$.errors[0].field").value("content.answer"))
+                    .andExpect(jsonPath("$.errors[0].message").value("Question data does not match contract v1."));
+            assertThat(questionRepository.count()).isEqualTo(questionCount + (dryRun ? 0 : 1));
+            assertThat(quizRepository.findByCreatorId(importer.getId())).extracting(Quiz::getTitle)
+                    .containsExactlyElementsOf(dryRun ? List.of() : List.of("Text answer"));
+        }
+    }
+
+    @Test
+    void xlsxImportReportsContentSchemaViolationsWithTheSameFieldPath() throws Exception {
+        User importer = createUserWithPermission("import_user_" + UUID.randomUUID());
+        UUID quizId = UUID.randomUUID();
+        try (Workbook workbook = createXlsxWorkbookWithId(quizId, "Open answer XLSX")) {
+            Sheet questions = workbook.createSheet("OPEN");
+            Row header = questions.createRow(0);
+            header.createCell(0).setCellValue("Quiz ID");
+            header.createCell(1).setCellValue("Question Text");
+            header.createCell(2).setCellValue("Difficulty");
+            header.createCell(3).setCellValue("Sample Answer");
+            Row question = questions.createRow(1);
+            question.createCell(0).setCellValue(quizId.toString());
+            question.createCell(1).setCellValue("How much is six times seven?");
+            question.createCell(2).setCellValue("EASY");
+            question.createCell(3).setCellValue("x".repeat(10_001));
+
+            performXlsxImport(importer, workbook, "CREATE_ONLY", false)
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.failed").value(1))
+                    .andExpect(jsonPath("$.created").value(0))
+                    .andExpect(jsonPath("$.errors[0].field").value("content.answer"));
+            assertThat(quizRepository.findByCreatorId(importer.getId())).isEmpty();
+
+            question.getCell(3).setCellValue("42");
+            performXlsxImport(importer, workbook, "CREATE_ONLY", false)
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.failed").value(0))
+                    .andExpect(jsonPath("$.created").value(1));
+            assertThat(quizRepository.findByCreatorId(importer.getId())).extracting(Quiz::getTitle)
+                    .containsExactly("Open answer XLSX");
+        }
+    }
+
+    @Test
+    void rejectsContentThatCannotBeReadAfterImport() throws Exception {
+        User importer = createUserWithPermission("import_user_" + UUID.randomUUID());
+        var extendedOpen = objectMapper.createObjectNode().put("answer", "42");
+        var extras = extendedOpen.putArray("editorMetadata");
+        for (int i = 0; i < 101; i++) {
+            extras.add(i);
+        }
+        var fractionalId = importQuestion(QuestionType.MATCHING, """
+                {"left":[{"id":1.0,"text":"A","matchId":3},{"id":2,"text":"B","matchId":4}],
+                 "right":[{"id":3,"text":"One"},{"id":4,"text":"Two"}]}
+                """);
+        var inputs = List.of(
+                sizedQuestion("Oversized MCQ", QuestionType.MCQ_SINGLE, 66_764),
+                buildQuiz(null, "Oversized extension array", List.of(importQuestion(QuestionType.OPEN, extendedOpen))),
+                buildQuiz(null, "Decimal matching ID", List.of(fractionalId)),
+                sizedQuestion("MCQ grows in MySQL", QuestionType.MCQ_SINGLE, 65_520),
+                sizedQuestion("Ordering grows in MySQL", QuestionType.ORDERING, 65_520),
+                sizedQuestion("Readable MCQ", QuestionType.MCQ_SINGLE, 65_400),
+                sizedQuestion("Readable ordering", QuestionType.ORDERING, 65_400));
+        long before = questionRepository.count();
+
+        for (boolean dryRun : List.of(true, false)) {
+            performImport(importer, inputs, "CREATE_ONLY", dryRun)
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.failed").value(5))
+                    .andExpect(jsonPath("$.created").value(dryRun ? 0 : 2))
+                    .andExpect(jsonPath("$.errors[*].index", contains(0, 1, 2, 3, 4)))
+                    .andExpect(jsonPath("$.errors[*].field", contains(
+                            "content", "content", "content.left[0].id", "content", "content")));
+            assertThat(questionRepository.count()).isEqualTo(before + (dryRun ? 0 : 2));
+        }
+
+        var importedQuizzes = quizRepository.findByCreatorId(importer.getId());
+        assertThat(importedQuizzes).extracting(Quiz::getTitle)
+                .containsExactlyInAnyOrder("Readable MCQ", "Readable ordering");
+        for (var quiz : importedQuizzes) {
+            var saved = quizRepository.findByIdWithTagsAndQuestions(quiz.getId()).orElseThrow();
+            assertThat(saved.getQuestions()).hasSize(1);
+            var question = saved.getQuestions().iterator().next();
+            var response = mockMvc.perform(get("/api/v1/questions/{id}", question.getId())
+                            .with(user(importer.getUsername())))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.contentAvailability").value("AVAILABLE"))
+                    .andExpect(jsonPath("$.content.editorMetadata").isArray());
+            if (question.getType() == QuestionType.ORDERING) {
+                response.andExpect(jsonPath("$.content.correctOrder", contains(1, 2)));
+            }
+        }
+    }
+
+    @Test
+    void importsIndividualDocumentsAtMySqlsMaximumJsonDepth() throws Exception {
+        User importer = createUserWithPermission("import_user_" + UUID.randomUUID());
+        var depth99 = objectMapper.createObjectNode().put("answer", false);
+        depth99.set("editorMetadata", nestedMetadata(99));
+        var depth100 = objectMapper.createObjectNode().put("answer", "A valid answer");
+        depth100.set("editorMetadata", nestedMetadata(100));
+        var quiz = buildQuiz(null, "Deep editor metadata", List.of(
+                importQuestion(QuestionType.TRUE_FALSE, depth99), importQuestion(QuestionType.OPEN, depth100)));
+
+        performImport(importer, quiz, "CREATE_ONLY", true)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.created").value(0))
+                .andExpect(jsonPath("$.failed").value(0));
+        assertThat(quizRepository.findByCreatorId(importer.getId())).isEmpty();
+        performImport(importer, quiz, "CREATE_ONLY", false)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.created").value(1))
+                .andExpect(jsonPath("$.failed").value(0));
+
+        var imported = quizRepository.findByCreatorId(importer.getId());
+        assertThat(imported).hasSize(1);
+        var saved = quizRepository.findByIdWithTagsAndQuestions(imported.get(0).getId()).orElseThrow();
+        var expectedContent = Map.of(QuestionType.TRUE_FALSE, depth99, QuestionType.OPEN, depth100);
+        var expectedDepth = Map.of(QuestionType.TRUE_FALSE, 99, QuestionType.OPEN, 100);
+        assertThat(saved.getQuestions()).extracting(Question::getType)
+                .containsExactlyInAnyOrder(QuestionType.TRUE_FALSE, QuestionType.OPEN);
+        for (var question : saved.getQuestions()) {
+            assertThat(jdbcTemplate.queryForObject("SELECT JSON_DEPTH(content) FROM questions WHERE id=UUID_TO_BIN(?)",
+                    Integer.class, question.getId().toString())).isEqualTo(expectedDepth.get(question.getType()));
+            var body = mockMvc.perform(get("/api/v1/questions/{id}", question.getId()).with(user(importer.getUsername())))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.contentAvailability").value("AVAILABLE"))
+                    .andReturn().getResponse().getContentAsString();
+            assertThat(objectMapper.readTree(body).path("content")).isEqualTo(expectedContent.get(question.getType()));
+        }
+    }
+
+    private JsonNode nestedMetadata(int documentDepth) {
+        JsonNode nested = TextNode.valueOf("editor metadata");
+        // The question object and the scalar leaf also count towards JSON_DEPTH.
+        for (int i = 0; i < documentDepth - 2; i++) {
+            nested = objectMapper.createArrayNode().add(nested);
+        }
+        return nested;
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void importDoesNotLogAnswersInJdbcTrace(boolean dryRun) throws Exception {
+        User importer = createUserWithPermission("import_user_" + UUID.randomUUID());
+        String answer = "answer-marker-" + UUID.randomUUID();
+        var question = importQuestion(QuestionType.OPEN, objectMapper.createObjectNode().put("answer", answer));
+        var quiz = buildQuiz(null, "Private answer binding", List.of(question));
+        var logger = (Logger) LoggerFactory.getLogger(StatementCreatorUtils.class);
+        var previousLevel = logger.getLevel();
+        boolean previousAdditivity = logger.isAdditive();
+        var trace = new ListAppender<ILoggingEvent>();
+        trace.start();
+        logger.addAppender(trace);
+        logger.setAdditive(false);
+        logger.setLevel(Level.TRACE);
+        try {
+            performImport(importer, quiz, "CREATE_ONLY", dryRun)
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.failed").value(0))
+                    .andExpect(jsonPath("$.created").value(dryRun ? 0 : 1));
+        } finally {
+            logger.setLevel(previousLevel);
+            logger.setAdditive(previousAdditivity);
+            logger.detachAppender(trace);
+            trace.stop();
+        }
+        var messages = trace.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
+        assertThat(messages).anyMatch(message -> message.contains("[private SQL text]"));
+        assertThat(messages).noneMatch(message -> message.contains(answer));
+    }
+
+    @Test
+    void reportsSchemaPathsBeforeHandlerRulesAndKeepsRejectedValuesPrivate() throws Exception {
+        User importer = createUserWithPermission("import_user_" + UUID.randomUUID());
+        var wrongCorrectType = importQuestion(QuestionType.MCQ_SINGLE, """
+                {"options":[{"id":"a","text":"First","correct":"private marker"},
+                            {"id":"b","text":"Second","correct":false}]}
+                """);
+        var wrongAnswerType = importQuestion(QuestionType.TRUE_FALSE, """
+                {"answer":"true"}
+                """);
+        String longId = "private repeated id ".repeat(600);
+        var duplicates = objectMapper.createObjectNode();
+        var options = duplicates.putArray("options");
+        options.addObject().put("id", longId).put("text", "First").put("correct", true);
+        options.addObject().put("id", longId).put("text", "Second").put("correct", false);
+        var handlerFailure = importQuestion(QuestionType.FILL_GAP, """
+                {"text":"First {1} and second {2}",
+                 "gaps":[{"id":1,"answer":"Private solution"},{"id":2,"answer":"private solution"}],
+                 "options":["Private solution","Other"]}
+                """);
+        var inputs = List.of(
+                buildQuiz(null, "Wrong correct type", List.of(wrongCorrectType)),
+                buildQuiz(null, "Wrong answer type", List.of(wrongAnswerType)),
+                buildQuiz(null, "Long duplicate IDs", List.of(importQuestion(QuestionType.MCQ_SINGLE, duplicates))),
+                buildQuiz(null, "Duplicate gap answers", List.of(handlerFailure)));
+        long before = questionRepository.count();
+
+        for (boolean dryRun : List.of(true, false)) {
+            var response = performImport(importer, inputs, "CREATE_ONLY", dryRun)
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.created").value(0))
+                    .andExpect(jsonPath("$.failed").value(4))
+                    .andExpect(jsonPath("$.errors[*].field", contains(
+                            "content.options[0].correct", "content.answer", "content.options[0].id", "content")))
+                    .andReturn().getResponse().getContentAsString();
+            assertThat(response).doesNotContain("private marker", "private repeated id", "Private solution", "private solution");
+        }
+        assertThat(quizRepository.findByCreatorId(importer.getId())).isEmpty();
+        assertThat(questionRepository.count()).isEqualTo(before);
+    }
+
+    private QuizImportDto sizedQuestion(String title, QuestionType type, int size) throws Exception {
+        var content = (ObjectNode) objectMapper.readTree(type == QuestionType.MCQ_SINGLE ? """
+                {"options":[{"id":"a","text":"First","correct":true},
+                            {"id":"b","text":"Second","correct":false}]}
+                """ : """
+                {"items":[{"id":1,"text":"First"},{"id":2,"text":"Second"}]}
+                """);
+        var extras = content.putArray("editorMetadata");
+        for (int i = 0; i < 6; i++) {
+            extras.add("x".repeat(10_000));
+        }
+        extras.add("");
+        extras.set(6, TextNode.valueOf("x".repeat(size - objectMapper.writeValueAsBytes(content).length)));
+        assertThat(objectMapper.writeValueAsBytes(content)).hasSize(size);
+        return buildQuiz(null, title, List.of(importQuestion(type, content)));
+    }
+
+    private QuestionImportDto importQuestion(QuestionType type, String content) throws Exception {
+        return importQuestion(type, objectMapper.readTree(content));
+    }
+
+    private QuestionImportDto importQuestion(QuestionType type, JsonNode content) {
+        return new QuestionImportDto(null, type, Difficulty.EASY, "An imported question", content, null, null, null);
+    }
+
+    @Test
     @DisplayName("importQuizzes: multiple errors returns all errors in summary")
     void importQuizzes_multipleErrors_returnsAllErrors() throws Exception {
         User user = createUserWithPermission("import_user_" + UUID.randomUUID());
@@ -949,7 +1230,11 @@ class QuizImportControllerIntegrationTest extends BaseIntegrationTest {
     }
 
     private ResultActions performImport(User user, QuizImportDto quiz, String strategy, boolean dryRun) throws Exception {
-        String payload = objectMapper.writeValueAsString(List.of(quiz));
+        return performImport(user, List.of(quiz), strategy, dryRun);
+    }
+
+    private ResultActions performImport(User user, List<QuizImportDto> quizzes, String strategy, boolean dryRun) throws Exception {
+        String payload = objectMapper.writeValueAsString(quizzes);
         MockMultipartFile file = new MockMultipartFile(
                 "file",
                 "quizzes.json",

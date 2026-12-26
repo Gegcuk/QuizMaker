@@ -2,7 +2,6 @@ package uk.gegc.quizmaker.features.quiz.application.validation;
 
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
-import uk.gegc.quizmaker.features.question.api.dto.EntityQuestionContentRequest;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.features.question.infra.factory.QuestionHandlerFactory;
 import uk.gegc.quizmaker.features.quiz.api.dto.imports.QuestionImportDto;
@@ -37,6 +36,7 @@ public class QuizImportValidationServiceImpl implements QuizImportValidationServ
     private static final String CDN_HOST = "cdn.quizzence.com";
 
     private final QuestionHandlerFactory questionHandlerFactory;
+    private final ImportQuestionContentValidator contentValidator;
     private final UserRepository userRepository;
     private final AccessPolicy accessPolicy;
 
@@ -67,6 +67,7 @@ public class QuizImportValidationServiceImpl implements QuizImportValidationServ
             for (QuestionImportDto question : quiz.questions()) {
                 validateQuestion(question, username);
             }
+            contentValidator.validateStoredContent(quiz.questions());
         }
     }
 
@@ -87,8 +88,8 @@ public class QuizImportValidationServiceImpl implements QuizImportValidationServ
         validateQuestionText(question.questionText());
         validateAttachmentUrl(question.attachmentUrl(), question.attachment() != null ? question.attachment().assetId() : null);
 
-        var handler = questionHandlerFactory.getHandler(question.type());
-        handler.validateContent(new EntityQuestionContentRequest(question.type(), question.content()));
+        contentValidator.validate(question.type(), question.content());
+        questionHandlerFactory.validateStoredContent(question.type(), question.content());
     }
 
     private void validateTitle(String title) {

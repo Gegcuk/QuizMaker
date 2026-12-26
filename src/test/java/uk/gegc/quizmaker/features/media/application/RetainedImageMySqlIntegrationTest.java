@@ -31,6 +31,7 @@ import org.springframework.transaction.annotation.*;
 import org.springframework.transaction.support.*;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
+import uk.gegc.quizmaker.features.ai.infra.schema.QuestionSchemaRegistry;
 import uk.gegc.quizmaker.features.category.domain.model.Category;
 import uk.gegc.quizmaker.features.category.domain.repository.CategoryRepository;
 import uk.gegc.quizmaker.features.media.application.impl.*;
@@ -51,10 +52,14 @@ import uk.gegc.quizmaker.features.question.domain.repository.QuestionRepository;
 import uk.gegc.quizmaker.features.question.infra.factory.QuestionHandlerFactory;
 import uk.gegc.quizmaker.features.question.infra.handler.*;
 import uk.gegc.quizmaker.features.question.infra.mapping.QuestionMediaResolver;
+import uk.gegc.quizmaker.features.question.infra.mapping.QuestionImportMapper;
 import uk.gegc.quizmaker.features.question.infra.repository.JdbcQuestionCopyRepository;
+import uk.gegc.quizmaker.features.quiz.application.validation.ImportQuestionContentValidator;
+import uk.gegc.quizmaker.features.quiz.application.validation.QuizImportValidationServiceImpl;
 import uk.gegc.quizmaker.features.quiz.domain.model.*;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRepository;
 import uk.gegc.quizmaker.features.quiz.infra.repository.JdbcQuestionSourceScopeRepository;
+import uk.gegc.quizmaker.features.quiz.infra.repository.JdbcImportQuestionContent;
 import uk.gegc.quizmaker.features.quiz.infra.repository.JdbcQuizPublicationRepository;
 import uk.gegc.quizmaker.features.user.domain.model.Permission;
 import uk.gegc.quizmaker.features.user.domain.model.PermissionName;
@@ -1317,14 +1322,17 @@ class RetainedImageMySqlIntegrationTest {
 
     private uk.gegc.quizmaker.features.quiz.application.imports.QuizImportService importer() {
         var mapper = new ObjectMapper().findAndRegisterModules();
+        var importMapper = new QuestionImportMapper(mapper);
         var policy = new uk.gegc.quizmaker.shared.security.AccessPolicy(permissions, null);
         return new uk.gegc.quizmaker.features.quiz.application.imports.impl.QuizImportServiceImpl(
                 new uk.gegc.quizmaker.features.quiz.application.imports.ImportParserFactory(
                         new uk.gegc.quizmaker.features.quiz.application.imports.impl.JsonImportParser(mapper), null),
-                new uk.gegc.quizmaker.features.quiz.application.validation.QuizImportValidationServiceImpl(importHandlers, users, policy),
+                new QuizImportValidationServiceImpl(importHandlers,
+                        new ImportQuestionContentValidator(new QuestionSchemaRegistry(mapper),
+                                importMapper, new JdbcImportQuestionContent(sql)), users, policy),
                 new uk.gegc.quizmaker.features.quiz.application.imports.impl.ReferenceResolutionServiceImpl(categories, importTags),
                 new uk.gegc.quizmaker.features.quiz.infra.mapping.QuizImportAssembler(),
-                new uk.gegc.quizmaker.features.question.infra.mapping.QuestionImportMapper(mapper),
+                importMapper,
                 new uk.gegc.quizmaker.features.quiz.application.imports.ContentHashUtil(mapper),
                 quizzes, questions, categories, importTags,
                 new uk.gegc.quizmaker.features.quiz.config.QuizDefaultsProperties(), users, policy, manager,

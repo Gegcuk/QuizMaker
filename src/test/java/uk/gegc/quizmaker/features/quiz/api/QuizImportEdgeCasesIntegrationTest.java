@@ -571,7 +571,7 @@ class QuizImportEdgeCasesIntegrationTest extends BaseIntegrationTest {
                 .andExpect(jsonPath("$.total").value(1))
                 .andExpect(jsonPath("$.failed").value(1))
                 .andExpect(jsonPath("$.errors.length()").value(1))
-                .andExpect(jsonPath("$.errors[0].message").value(org.hamcrest.Matchers.containsStringIgnoringCase("answer")));
+                .andExpect(jsonPath("$.errors[0].field").value("content.answer"));
         
         // Verify quiz was not created
         List<Quiz> createdQuizzes = quizRepository.findByCreatorId(user.getId());
@@ -616,7 +616,7 @@ class QuizImportEdgeCasesIntegrationTest extends BaseIntegrationTest {
                 .andExpect(jsonPath("$.total").value(1))
                 .andExpect(jsonPath("$.failed").value(1))
                 .andExpect(jsonPath("$.errors.length()").value(1))
-                .andExpect(jsonPath("$.errors[0].message").value(org.hamcrest.Matchers.containsStringIgnoringCase("answer")));
+                .andExpect(jsonPath("$.errors[0].field").value("content.answer"));
         
         // Verify quiz was not created
         List<Quiz> createdQuizzes = quizRepository.findByCreatorId(user.getId());

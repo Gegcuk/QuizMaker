@@ -7,11 +7,10 @@ import org.junit.jupiter.api.Test;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import uk.gegc.quizmaker.BaseUnitTest;
-import uk.gegc.quizmaker.features.question.api.dto.EntityQuestionContentRequest;
+import uk.gegc.quizmaker.features.question.application.QuestionContractException;
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.features.question.infra.factory.QuestionHandlerFactory;
-import uk.gegc.quizmaker.features.question.infra.handler.QuestionHandler;
 import uk.gegc.quizmaker.features.quiz.api.dto.imports.QuestionImportDto;
 import uk.gegc.quizmaker.features.quiz.api.dto.imports.QuizImportDto;
 import uk.gegc.quizmaker.features.quiz.domain.model.QuizImportOptions;
@@ -36,8 +35,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 @DisplayName("QuizImportValidationService")
@@ -46,7 +45,7 @@ class QuizImportValidationServiceImplTest extends BaseUnitTest {
     @Mock
     QuestionHandlerFactory questionHandlerFactory;
     @Mock
-    QuestionHandler questionHandler;
+    ImportQuestionContentValidator contentValidator;
     @Mock
     UserRepository userRepository;
     @Mock
@@ -202,8 +201,8 @@ class QuizImportValidationServiceImplTest extends BaseUnitTest {
     @DisplayName("validateQuestion rejects invalid question type")
     void validateQuestion_invalidType_throwsException() {
         QuestionImportDto question = questionWithType(QuestionType.MCQ_SINGLE);
-        when(questionHandlerFactory.getHandler(eq(QuestionType.MCQ_SINGLE)))
-                .thenThrow(new UnsupportedOperationException("No handler for type MCQ_SINGLE"));
+        doThrow(new UnsupportedOperationException("No handler for type MCQ_SINGLE"))
+                .when(questionHandlerFactory).validateStoredContent(question.type(), question.content());
 
         assertThatThrownBy(() -> service.validateQuestion(question, "user"))
                 .isInstanceOf(UnsupportedOperationException.class)
@@ -224,7 +223,6 @@ class QuizImportValidationServiceImplTest extends BaseUnitTest {
     @DisplayName("validateQuestion accepts valid question type")
     void validateQuestion_validType_passes() {
         QuestionImportDto question = questionWithType(QuestionType.MCQ_SINGLE);
-        when(questionHandlerFactory.getHandler(eq(QuestionType.MCQ_SINGLE))).thenReturn(questionHandler);
 
         assertThatCode(() -> service.validateQuestion(question, "user"))
                 .doesNotThrowAnyException();
@@ -264,7 +262,6 @@ class QuizImportValidationServiceImplTest extends BaseUnitTest {
     @DisplayName("validateQuestion accepts valid question text")
     void validateQuestion_textValid_passes() {
         QuestionImportDto question = questionWithText("Valid question text");
-        when(questionHandlerFactory.getHandler(eq(QuestionType.MCQ_SINGLE))).thenReturn(questionHandler);
 
         assertThatCode(() -> service.validateQuestion(question, "user"))
                 .doesNotThrowAnyException();
@@ -284,51 +281,33 @@ class QuizImportValidationServiceImplTest extends BaseUnitTest {
     @DisplayName("validateQuestion accepts valid difficulty")
     void validateQuestion_validDifficulty_passes() {
         QuestionImportDto question = questionWithDifficulty(Difficulty.MEDIUM);
-        when(questionHandlerFactory.getHandler(eq(QuestionType.MCQ_SINGLE))).thenReturn(questionHandler);
 
         assertThatCode(() -> service.validateQuestion(question, "user"))
                 .doesNotThrowAnyException();
     }
 
     @Test
-    @DisplayName("validateQuestion rejects null content")
-    void validateQuestion_nullContent_throwsException() {
-        QuestionImportDto question = questionWithContent(null);
-        when(questionHandlerFactory.getHandler(eq(QuestionType.MCQ_SINGLE))).thenReturn(questionHandler);
-        doThrow(new ValidationException("Question content is required"))
-                .when(questionHandler)
-                .validateContent(eq(new EntityQuestionContentRequest(QuestionType.MCQ_SINGLE, null)));
-
-        assertThatThrownBy(() -> service.validateQuestion(question, "user"))
-                .isInstanceOf(ValidationException.class)
-                .hasMessageContaining("Question content is required");
-    }
-
-    @Test
-    @DisplayName("validateQuestion rejects invalid content")
-    void validateQuestion_invalidContent_throwsException() {
+    void rejectsInvalidSchemaBeforeCallingAuthoringRules() {
         JsonNode content = JsonNodeFactory.instance.objectNode().put("invalid", true);
         QuestionImportDto question = questionWithContent(content);
-        when(questionHandlerFactory.getHandler(eq(QuestionType.MCQ_SINGLE))).thenReturn(questionHandler);
-        doThrow(new ValidationException("Invalid content"))
-                .when(questionHandler)
-                .validateContent(eq(new EntityQuestionContentRequest(QuestionType.MCQ_SINGLE, content)));
+        doThrow(new QuestionContractException("INVALID_SHAPE", "content.options"))
+                .when(contentValidator).validate(QuestionType.MCQ_SINGLE, content);
 
         assertThatThrownBy(() -> service.validateQuestion(question, "user"))
-                .isInstanceOf(ValidationException.class)
-                .hasMessageContaining("Invalid content");
+                .isInstanceOf(QuestionContractException.class);
+        verifyNoInteractions(questionHandlerFactory);
     }
 
     @Test
-    @DisplayName("validateQuestion delegates content validation to handler")
-    void validateQuestion_delegatesToHandler() {
+    void validatesSchemaThenAuthoringRules() {
         JsonNode content = JsonNodeFactory.instance.objectNode().put("key", "value");
         QuestionImportDto question = questionWithContent(content);
-        when(questionHandlerFactory.getHandler(eq(QuestionType.MCQ_SINGLE))).thenReturn(questionHandler);
 
         service.validateQuestion(question, "user");
 
-        verify(questionHandler).validateContent(eq(new EntityQuestionContentRequest(QuestionType.MCQ_SINGLE, content)));
+        var order = inOrder(contentValidator, questionHandlerFactory);
+        order.verify(contentValidator).validate(QuestionType.MCQ_SINGLE, content);
+        order.verify(questionHandlerFactory).validateStoredContent(QuestionType.MCQ_SINGLE, content);
     }
 
     @Test
@@ -345,7 +324,6 @@ class QuizImportValidationServiceImplTest extends BaseUnitTest {
     @DisplayName("validateQuestion accepts valid attachmentUrl")
     void validateQuestion_validAttachmentUrl_passes() {
         QuestionImportDto question = questionWithAttachmentUrl("https://cdn.quizzence.com/file.png");
-        when(questionHandlerFactory.getHandler(eq(QuestionType.MCQ_SINGLE))).thenReturn(questionHandler);
 
         assertThatCode(() -> service.validateQuestion(question, "user"))
                 .doesNotThrowAnyException();
@@ -355,7 +333,6 @@ class QuizImportValidationServiceImplTest extends BaseUnitTest {
     @DisplayName("validateQuestion allows null attachmentUrl")
     void validateQuestion_nullAttachmentUrl_passes() {
         QuestionImportDto question = questionWithAttachmentUrl(null);
-        when(questionHandlerFactory.getHandler(eq(QuestionType.MCQ_SINGLE))).thenReturn(questionHandler);
 
         assertThatCode(() -> service.validateQuestion(question, "user"))
                 .doesNotThrowAnyException();
@@ -668,7 +645,6 @@ class QuizImportValidationServiceImplTest extends BaseUnitTest {
     void validateQuiz_exactlyMaxQuestions_passes() {
         List<QuestionImportDto> questions = Collections.nCopies(50, minimalQuestion());
         QuizImportDto quiz = quizWithQuestions(questions);
-        when(questionHandlerFactory.getHandler(eq(QuestionType.MCQ_SINGLE))).thenReturn(questionHandler);
 
         assertThatCode(() -> service.validateQuiz(quiz, "user", QuizImportOptions.defaults(10)))
                 .doesNotThrowAnyException();
@@ -737,144 +713,9 @@ class QuizImportValidationServiceImplTest extends BaseUnitTest {
     @DisplayName("validateQuestion ignores attachment URL when assetId present")
     void validateQuestion_attachmentUrlWithAssetId_ignoresUrl() {
         QuestionImportDto question = questionWithAttachmentUrlAndAssetId("https://example.com/bad.png", UUID.randomUUID());
-        when(questionHandlerFactory.getHandler(eq(QuestionType.MCQ_SINGLE))).thenReturn(questionHandler);
 
         assertThatCode(() -> service.validateQuestion(question, "user"))
                 .doesNotThrowAnyException();
-    }
-
-    @Test
-    @DisplayName("validateQuestion rejects OPEN question without answer field")
-    void validateQuestion_openQuestion_missingAnswer_throwsException() {
-        JsonNode content = JsonNodeFactory.instance.objectNode();
-        QuestionImportDto question = questionWithTypeAndContent(QuestionType.OPEN, content);
-        QuestionHandler openHandler = mock(QuestionHandler.class);
-        when(questionHandlerFactory.getHandler(eq(QuestionType.OPEN))).thenReturn(openHandler);
-        doThrow(new ValidationException("OPEN question must have a non-empty 'answer' field"))
-                .when(openHandler).validateContent(any(EntityQuestionContentRequest.class));
-
-        assertThatThrownBy(() -> service.validateQuestion(question, "user"))
-                .isInstanceOf(ValidationException.class)
-                .hasMessageContaining("OPEN question must have a non-empty 'answer' field");
-    }
-
-    @Test
-    @DisplayName("validateQuestion rejects OPEN question with empty answer")
-    void validateQuestion_openQuestion_emptyAnswer_throwsException() {
-        JsonNode content = JsonNodeFactory.instance.objectNode().put("answer", "");
-        QuestionImportDto question = questionWithTypeAndContent(QuestionType.OPEN, content);
-        QuestionHandler openHandler = mock(QuestionHandler.class);
-        when(questionHandlerFactory.getHandler(eq(QuestionType.OPEN))).thenReturn(openHandler);
-        doThrow(new ValidationException("OPEN question must have a non-empty 'answer' field"))
-                .when(openHandler).validateContent(any(EntityQuestionContentRequest.class));
-
-        assertThatThrownBy(() -> service.validateQuestion(question, "user"))
-                .isInstanceOf(ValidationException.class)
-                .hasMessageContaining("OPEN question must have a non-empty 'answer' field");
-    }
-
-    @Test
-    @DisplayName("validateQuestion rejects TRUE_FALSE question without answer field")
-    void validateQuestion_trueFalseQuestion_missingAnswer_throwsException() {
-        JsonNode content = JsonNodeFactory.instance.objectNode();
-        QuestionImportDto question = questionWithTypeAndContent(QuestionType.TRUE_FALSE, content);
-        QuestionHandler tfHandler = mock(QuestionHandler.class);
-        when(questionHandlerFactory.getHandler(eq(QuestionType.TRUE_FALSE))).thenReturn(tfHandler);
-        doThrow(new ValidationException("TRUE_FALSE requires an 'answer' boolean field"))
-                .when(tfHandler).validateContent(any(EntityQuestionContentRequest.class));
-
-        assertThatThrownBy(() -> service.validateQuestion(question, "user"))
-                .isInstanceOf(ValidationException.class)
-                .hasMessageContaining("TRUE_FALSE requires an 'answer' boolean field");
-    }
-
-    @Test
-    @DisplayName("validateQuestion rejects TRUE_FALSE question with non-boolean answer")
-    void validateQuestion_trueFalseQuestion_nonBooleanAnswer_throwsException() {
-        JsonNode content = JsonNodeFactory.instance.objectNode().put("answer", "true");
-        QuestionImportDto question = questionWithTypeAndContent(QuestionType.TRUE_FALSE, content);
-        QuestionHandler tfHandler = mock(QuestionHandler.class);
-        when(questionHandlerFactory.getHandler(eq(QuestionType.TRUE_FALSE))).thenReturn(tfHandler);
-        doThrow(new ValidationException("TRUE_FALSE requires an 'answer' boolean field"))
-                .when(tfHandler).validateContent(any(EntityQuestionContentRequest.class));
-
-        assertThatThrownBy(() -> service.validateQuestion(question, "user"))
-                .isInstanceOf(ValidationException.class)
-                .hasMessageContaining("TRUE_FALSE requires an 'answer' boolean field");
-    }
-
-    @Test
-    @DisplayName("validateQuestion rejects MCQ question without options")
-    void validateQuestion_mcqQuestion_missingOptions_throwsException() {
-        JsonNode content = JsonNodeFactory.instance.objectNode();
-        QuestionImportDto question = questionWithTypeAndContent(QuestionType.MCQ_SINGLE, content);
-        when(questionHandlerFactory.getHandler(eq(QuestionType.MCQ_SINGLE))).thenReturn(questionHandler);
-        doThrow(new ValidationException("MCQ question must have at least 2 options"))
-                .when(questionHandler).validateContent(any(EntityQuestionContentRequest.class));
-
-        assertThatThrownBy(() -> service.validateQuestion(question, "user"))
-                .isInstanceOf(ValidationException.class)
-                .hasMessageContaining("MCQ question must have at least 2 options");
-    }
-
-    @Test
-    @DisplayName("validateQuestion rejects FILL_GAP question with invalid content")
-    void validateQuestion_fillGapQuestion_invalidContent_throwsException() {
-        JsonNode content = JsonNodeFactory.instance.objectNode();
-        QuestionImportDto question = questionWithTypeAndContent(QuestionType.FILL_GAP, content);
-        QuestionHandler fgHandler = mock(QuestionHandler.class);
-        when(questionHandlerFactory.getHandler(eq(QuestionType.FILL_GAP))).thenReturn(fgHandler);
-        doThrow(new ValidationException("FILL_GAP requires non-empty 'text' field"))
-                .when(fgHandler).validateContent(any(EntityQuestionContentRequest.class));
-
-        assertThatThrownBy(() -> service.validateQuestion(question, "user"))
-                .isInstanceOf(ValidationException.class)
-                .hasMessageContaining("FILL_GAP requires non-empty 'text' field");
-    }
-
-    @Test
-    @DisplayName("validateQuestion rejects ORDERING question with invalid content")
-    void validateQuestion_orderingQuestion_invalidContent_throwsException() {
-        JsonNode content = JsonNodeFactory.instance.objectNode();
-        QuestionImportDto question = questionWithTypeAndContent(QuestionType.ORDERING, content);
-        QuestionHandler orderingHandler = mock(QuestionHandler.class);
-        when(questionHandlerFactory.getHandler(eq(QuestionType.ORDERING))).thenReturn(orderingHandler);
-        doThrow(new ValidationException("ORDERING must have at least 2 items"))
-                .when(orderingHandler).validateContent(any(EntityQuestionContentRequest.class));
-
-        assertThatThrownBy(() -> service.validateQuestion(question, "user"))
-                .isInstanceOf(ValidationException.class)
-                .hasMessageContaining("ORDERING must have at least 2 items");
-    }
-
-    @Test
-    @DisplayName("validateQuestion rejects COMPLIANCE question with invalid content")
-    void validateQuestion_complianceQuestion_invalidContent_throwsException() {
-        JsonNode content = JsonNodeFactory.instance.objectNode();
-        QuestionImportDto question = questionWithTypeAndContent(QuestionType.COMPLIANCE, content);
-        QuestionHandler complianceHandler = mock(QuestionHandler.class);
-        when(questionHandlerFactory.getHandler(eq(QuestionType.COMPLIANCE))).thenReturn(complianceHandler);
-        doThrow(new ValidationException("COMPLIANCE must have at least 2 statements"))
-                .when(complianceHandler).validateContent(any(EntityQuestionContentRequest.class));
-
-        assertThatThrownBy(() -> service.validateQuestion(question, "user"))
-                .isInstanceOf(ValidationException.class)
-                .hasMessageContaining("COMPLIANCE must have at least 2 statements");
-    }
-
-    @Test
-    @DisplayName("validateQuestion rejects MATCHING question with invalid content")
-    void validateQuestion_matchingQuestion_invalidContent_throwsException() {
-        JsonNode content = JsonNodeFactory.instance.objectNode();
-        QuestionImportDto question = questionWithTypeAndContent(QuestionType.MATCHING, content);
-        QuestionHandler matchingHandler = mock(QuestionHandler.class);
-        when(questionHandlerFactory.getHandler(eq(QuestionType.MATCHING))).thenReturn(matchingHandler);
-        doThrow(new ValidationException("MATCHING must have at least 2 left-right pairs"))
-                .when(matchingHandler).validateContent(any(EntityQuestionContentRequest.class));
-
-        assertThatThrownBy(() -> service.validateQuestion(question, "user"))
-                .isInstanceOf(ValidationException.class)
-                .hasMessageContaining("MATCHING must have at least 2 left-right pairs");
     }
 
     @Test
@@ -891,7 +732,6 @@ class QuizImportValidationServiceImplTest extends BaseUnitTest {
     @DisplayName("validateQuestion accepts question text exactly at minimum length")
     void validateQuestion_textExactlyMinLength_passes() {
         QuestionImportDto question = questionWithText("abc");
-        when(questionHandlerFactory.getHandler(eq(QuestionType.MCQ_SINGLE))).thenReturn(questionHandler);
 
         assertThatCode(() -> service.validateQuestion(question, "user"))
                 .doesNotThrowAnyException();
@@ -901,7 +741,6 @@ class QuizImportValidationServiceImplTest extends BaseUnitTest {
     @DisplayName("validateQuestion accepts question text exactly at maximum length")
     void validateQuestion_textExactlyMaxLength_passes() {
         QuestionImportDto question = questionWithText("a".repeat(1000));
-        when(questionHandlerFactory.getHandler(eq(QuestionType.MCQ_SINGLE))).thenReturn(questionHandler);
 
         assertThatCode(() -> service.validateQuestion(question, "user"))
                 .doesNotThrowAnyException();
@@ -1174,18 +1013,4 @@ class QuizImportValidationServiceImplTest extends BaseUnitTest {
         );
     }
 
-    private QuestionImportDto questionWithTypeAndContent(QuestionType type, JsonNode content) {
-        QuestionImportDto base = minimalQuestion();
-        return new QuestionImportDto(
-                base.id(),
-                type,
-                base.difficulty(),
-                base.questionText(),
-                content,
-                base.hint(),
-                base.explanation(),
-                base.attachmentUrl(),
-                base.attachment()
-        );
-    }
 }

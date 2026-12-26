@@ -66,6 +66,15 @@ for the legacy edit and rollout rules.
 
 ### Legacy quiz import
 
+JSON and XLSX imports check each question against the editable `contracts.author`
+schema for its type and the existing question handler rules. An OPEN answer
+must be a string, for example `{"answer":"42"}`. The author contract applies
+to both the input and the final content after mapper and MySQL normalization.
+The 65,536-byte limit applies to the JSON text that will be read from storage.
+The per-quiz summary reports the offending field without echoing rejected
+values. Dry runs use the same checks. During a write, other valid quizzes in
+the batch can still commit.
+
 `UPSERT_BY_ID` checks every reused question across its active quiz memberships,
 or checks confirmed source ownership for a detached question. It rejects a
 different legacy category for grade 1 or 5. `UPSERT_BY_CONTENT_HASH` keeps the
