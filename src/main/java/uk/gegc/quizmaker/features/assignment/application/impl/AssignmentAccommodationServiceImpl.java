@@ -144,9 +144,12 @@ public class AssignmentAccommodationServiceImpl implements AssignmentAccommodati
                 command.operation(), command.terms() == null ? previous.terms() : command.terms());
         if (command.operation() != REVOKE) {
             require(!head.revoked() && snapshot.id().equals(head.publicationId()), INVALID_REFERENCE);
-            var close = publications.formalClose(assignment, snapshot.id(), snapshot.definition().availability().closesAt());
+            var availability = snapshot.definition().availability();
+            var close = publications.formalClose(assignment, snapshot.id(), availability.closesAt());
             require(now.isBefore(close) && version.terms().effectiveFrom().isBefore(close)
-                    && now.isBefore(version.terms().expiresAt()), INVALID_REFERENCE);
+                    && now.isBefore(version.terms().expiresAt())
+                    && (availability.opensAt() == null || version.terms().expiresAt().isAfter(availability.opensAt())),
+                    INVALID_REFERENCE);
             require(previous == null || !previous.terms().equals(version.terms()), CONFLICT);
             require(!grants.containsEquivalentGrant(assignment, scope, version.grantId(), version.terms()), CONFLICT);
         }

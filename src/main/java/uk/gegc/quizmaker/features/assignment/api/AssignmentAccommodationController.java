@@ -34,8 +34,7 @@ import static uk.gegc.quizmaker.features.assignment.domain.model.AssignmentAccom
 @RestController
 @ConditionalOnProperty(name = {AssignmentDraftController.ENABLED_PROPERTY, AssignmentAccommodationController.ENABLED_PROPERTY},
         havingValue = "true")
-@RequestMapping(value = AssignmentDraftController.PATH + "/{assignmentId}/accommodation-grants",
-        produces = MediaType.APPLICATION_JSON_VALUE)
+@RequestMapping(value = AssignmentAccommodationController.PATH, produces = MediaType.APPLICATION_JSON_VALUE)
 @SecurityRequirement(name = "bearerAuth")
 @ApiResponse(responseCode = "200", description = "Committed grant version or authorized exact replay.",
         content = @Content(schema = @Schema(implementation = AssignmentAccommodationController.Acknowledgement.class)))
@@ -49,11 +48,12 @@ import static uk.gegc.quizmaker.features.assignment.domain.model.AssignmentAccom
         content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class)))
 @ApiResponse(responseCode = "409", description = "Stale version, changed command, or conflicting grant state.",
         content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class)))
-@ApiResponse(responseCode = "422", description = "The assignment cannot accept this grant change.",
+@ApiResponse(responseCode = "422", description = "The assignment cannot accept this grant change, including an interval that cannot overlap the open exam.",
         content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class)))
 @ApiResponse(responseCode = "503", description = "Outcome unavailable. Retry with the original key and body.",
         content = @Content(mediaType = MediaType.APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(implementation = ProblemDetail.class)))
 public class AssignmentAccommodationController {
+    static final String PATH = AssignmentDraftController.PATH + "/{assignmentId}/accommodation-grants";
     public static final String ENABLED_PROPERTY = "quizmaker.assignments.accommodation-grants-enabled";
     private static final String ACCESS = " Requires ASSIGNMENT_MANAGE_ACCOMMODATIONS in the exact assignment scope. "
             + "Online only. Exact replay uses one UUID Idempotency-Key and the original input, with current access rechecked.";
