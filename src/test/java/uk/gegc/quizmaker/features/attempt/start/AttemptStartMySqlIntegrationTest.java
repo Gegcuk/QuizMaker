@@ -33,6 +33,7 @@ import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.*;
 import org.springframework.dao.DataAccessException;
+import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.*;
@@ -43,6 +44,8 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.*;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.test.web.servlet.result.MockMvcResultMatchers;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -169,6 +172,7 @@ import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 
 import static org.assertj.core.api.Assertions.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException.Reason.*;
 
@@ -1724,8 +1728,7 @@ class AttemptStartMySqlIntegrationTest {
         var pass = gradeFormal(randomStarts().startFormalExam(command, true), 16);
         authenticate(failing.name());
         var fail = gradeFormal(randomStarts().startFormalExam(command, true), 12);
-        var mvc = MockMvcBuilders.standaloneSetup(new FormalExamOpportunityController(examOpportunities))
-                .setControllerAdvice(new PublicPracticeStartErrorHandler()).build();
+        var mvc = formalOpportunityMvc();
 
         var reference = command.publication();
         var beforeRelease = readFormalOpportunity(mvc, reference, passing);
@@ -1755,6 +1758,105 @@ class AttemptStartMySqlIntegrationTest {
         var failed = readFormalOpportunity(mvc, reference, failing);
         assertThat(failed.path("closure").asText()).isEqualTo(Closure.WINDOW_CLOSED.name());
         assertThat(failed.path("currentScoreBasisPoints").asInt()).isEqualTo(6000);
+    }
+
+    @Test void formalFinalizeHttpConcealsUnreleasedPassFailWhenAttemptsAreExhausted() throws Exception {
+        var passing = formalParticipant();
+        var failing = formalParticipant();
+        var roster = List.of(passing.id(), failing.id());
+        var terms = new FormalExamPolicy.CertificateTerms(FormalExamPolicy.CompletionMode.LEARNER_CHOICE, 7200, false, null, false);
+        var publication = publishFormalDraft(formalDraft(formalBooleanBank(), roster, 2, 0, null, personal(),
+                new Capacity(null, null), false, terms), roster);
+        var first = assignmentCommand(publication, "finalize-disclosure-first");
+        var second = assignmentCommand(publication, "finalize-disclosure-second");
+        authenticate(passing.name());
+        gradeFormal(randomStarts().startFormalExam(first, true), 12);
+        gradeFormal(randomStarts().startFormalExam(second, true), 16);
+        authenticate(failing.name());
+        gradeFormal(randomStarts().startFormalExam(first, true), 12);
+        gradeFormal(randomStarts().startFormalExam(second, true), 12);
+
+        var mvc = formalOpportunityMvc();
+        var reference = first.publication();
+        var progress = readFormalOpportunity(mvc, reference, passing);
+        assertThat(progress).isEqualTo(readFormalOpportunity(mvc, reference, failing));
+        assertThat(progress.path("remainingAttempts").asInt()).isZero();
+        assertThat(progress.has("canFinalize")).isFalse();
+        String finality = """
+                SELECT BIN_TO_UUID(participant_id) participant_id, finalized_at, finalization_reason, BIN_TO_UUID(finalize_key) finalize_key
+                FROM formal_exam_opportunities WHERE assignment_id=UUID_TO_BIN(?) ORDER BY participant_id
+                """;
+        String assignment = reference.assignmentId().toString();
+        var before = sql.queryForList(finality, assignment);
+        assertThat(before).hasSize(2).anySatisfy(row -> {
+            assertThat(row).containsEntry("participant_id", passing.id().toString())
+                    .containsEntry("finalization_reason", "EXHAUSTED").containsEntry("finalize_key", null);
+            assertThat(row.get("finalized_at")).isNotNull();
+        }).anySatisfy(row -> assertThat(row).containsEntry("participant_id", failing.id().toString())
+                .containsEntry("finalization_reason", null).containsEntry("finalized_at", null).containsEntry("finalize_key", null));
+
+        var passingKey = UUID.randomUUID();
+        var failingKey = UUID.randomUUID();
+        var conflict = formalFinalizeConflict(mvc, reference, passing, passingKey);
+        assertThat(formalFinalizeConflict(mvc, reference, failing, failingKey)).isEqualTo(conflict);
+        assertThat(formalFinalizeConflict(mvc, reference, passing, passingKey)).isEqualTo(conflict);
+        assertThat(formalFinalizeConflict(mvc, reference, failing, failingKey)).isEqualTo(conflict);
+        assertThat(sql.queryForList(finality, assignment)).isEqualTo(before);
+        assertThat(count("attempt_result_release")).isZero();
+    }
+
+    @Test void formalFinalizeHttpReplaysConfirmedCommandBeforeDisclosure() throws Exception {
+        var participant = formalParticipant();
+        var terms = new FormalExamPolicy.CertificateTerms(FormalExamPolicy.CompletionMode.LEARNER_CHOICE, 7200, false, null, false);
+        var publication = certificateExam(participant, terms, false, 2);
+        var command = assignmentCommand(publication, "finalize-replay-first");
+        authenticate(participant.name());
+        gradeFormal(randomStarts().startFormalExam(command, true), 16);
+
+        var mvc = formalOpportunityMvc();
+        var reference = command.publication();
+        var key = UUID.randomUUID();
+        var confirmed = JSON.readTree(postFormalFinalize(mvc, reference, participant, key).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString());
+        assertThat(confirmed.path("closure").asText()).isEqualTo("LEARNER");
+        assertThat(confirmed.path("remainingAttempts").asInt()).isOne();
+        assertThat(confirmed.has("currentScoreBasisPoints")).isFalse();
+
+        clock.at(StartClock.INITIAL.plusSeconds(terms.windowSeconds()));
+        var replay = JSON.readTree(postFormalFinalize(mvc, reference, participant, key).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString());
+        assertThat(replay).isEqualTo(confirmed);
+        formalFinalizeConflict(mvc, reference, participant, UUID.randomUUID());
+        assertThat(sql.queryForObject("""
+                SELECT BIN_TO_UUID(finalize_key) FROM formal_exam_opportunities
+                WHERE assignment_id=UUID_TO_BIN(?) AND participant_id=UUID_TO_BIN(?)
+                """, String.class, reference.assignmentId().toString(), participant.id().toString())).isEqualTo(key.toString());
+        assertThat(count("attempt_result_release")).isZero();
+    }
+
+    private MockMvc formalOpportunityMvc() {
+        return MockMvcBuilders.standaloneSetup(new FormalExamOpportunityController(examOpportunities))
+                .setControllerAdvice(new PublicPracticeStartErrorHandler()).build();
+    }
+
+    private static ResultActions postFormalFinalize(MockMvc mvc, Reference reference, AssignmentParticipant participant, UUID key)
+            throws Exception {
+        authenticate(participant.name());
+        var payload = JSON.createObjectNode().put("publicationId", reference.snapshotId().toString())
+                .put("publicationNumber", reference.assignmentVersion());
+        return mvc.perform(post("/api/v2/attempts/assignments/{assignmentId}/formal/opportunity/finalize", reference.assignmentId())
+                .header("Idempotency-Key", key.toString()).contentType(MediaType.APPLICATION_JSON).content(payload.toString()));
+    }
+
+    private static JsonNode formalFinalizeConflict(MockMvc mvc, Reference reference, AssignmentParticipant participant, UUID key)
+            throws Exception {
+        var response = postFormalFinalize(mvc, reference, participant, key).andExpect(status().isConflict())
+                .andExpect(MockMvcResultMatchers.content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andReturn().getResponse();
+        var problem = (ObjectNode) JSON.readTree(response.getContentAsString());
+        assertThat(problem.path("code").asText()).isEqualTo("START_CONFLICT");
+        assertThat(problem.remove("timestamp")).isNotNull();
+        return problem;
     }
 
     private static JsonNode readFormalOpportunity(MockMvc mvc, Reference reference, AssignmentParticipant participant) throws Exception {

@@ -97,6 +97,7 @@ class ResponseAcceptanceOpenApiTest {
                     .isEqualTo("offerFormalExamRiskRetake");
             var finalize = paths.path(EXAM_OPPORTUNITY + "/finalize").path("post");
             assertThat(finalize.path("operationId").asText()).isEqualTo("finalizeFormalExamOpportunity");
+            assertThat(finalize.path("description").asText()).contains("returns 409 when attempts are exhausted", "pass/fail disclosure");
             assertThat(finalize.at("/responses/409/content/application~1problem+json/schema/$ref").asText())
                     .endsWith("/PublicPracticeStartProblem");
             var opportunity = spec.at("/components/schemas/FormalExamOpportunity");

@@ -164,7 +164,7 @@ public class FormalExamOpportunityServiceImpl implements FormalExamOpportunitySe
                 require(key.equals(current.state().finalizeKey()), CONFLICT);
                 return progress(context, current, null);
             }
-            require(current.closure() == null && !current.active(), CONFLICT);
+            require(!current.finalizationRequiresPassFailDisclosure() && current.closure() == null && !current.active(), CONFLICT);
             close(scope, current.now(), Closure.LEARNER, key);
             return progress(context, inspect(context, scope), null);
         });
@@ -323,8 +323,7 @@ public class FormalExamOpportunityServiceImpl implements FormalExamOpportunitySe
         Boolean canContinue = continuationAllowedWithoutResult
                 && snapshot.passFailRestricted() && terms != null && terms.completionMode() == CompletionMode.AUTOMATIC_SUCCESS
                 ? null : continuationAllowedWithoutResult && snapshot.closure() == null && !snapshot.waitingForAutomaticGrade();
-        Boolean canFinalize = finalizationAllowedWithoutResult
-                && snapshot.passFailRestricted() && snapshot.assessment().remainingAttempts() == 0
+        Boolean canFinalize = finalizationAllowedWithoutResult && snapshot.finalizationRequiresPassFailDisclosure()
                 ? null : finalizationAllowedWithoutResult && snapshot.closure() == null;
         return new Progress(terms == null ? null : terms.completionMode(), snapshot.assessment().remainingAttempts(),
                 snapshot.close(), snapshot.state() == null || !outcomeVisible ? null : snapshot.state().finalizedAt(),
@@ -369,5 +368,9 @@ public class FormalExamOpportunityServiceImpl implements FormalExamOpportunitySe
     private record Snapshot(FormalExamPolicy exam, State state, Instant now, Instant close, RetakeEligibility.Facts facts,
                             RetakeEligibility.Assessment assessment, boolean active, boolean waitingForAutomaticGrade,
                             boolean unresolvedResult, boolean passFailRestricted, List<GradedAttempt> grades,
-                            ResultSelection.Reference selected, Closure closure) { }
+                            ResultSelection.Reference selected, Closure closure) {
+        boolean finalizationRequiresPassFailDisclosure() {
+            return passFailRestricted && assessment.remainingAttempts() == 0;
+        }
+    }
 }

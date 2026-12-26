@@ -34,6 +34,10 @@ finalization time and any action hint that would reveal a hidden outcome. A dead
 attempt allowance can still make `canContinue` false independently. An explicit learner
 finalization remains visible. The HTTP regression compares the complete JSON for passing and
 failing learners with the same schedule and attempt allowance, including just before release.
+When attempts are exhausted and pass/fail remains private, `POST .../finalize` returns the same
+`409 START_CONFLICT` for both grades without recording a manual finalization. An exact replay
+of a previously confirmed finalization still succeeds. The MySQL HTTP tests check the problem
+body, committed closure and idempotency key.
 
 Cold opportunity reads prepare missing projections in bounded SQL batches. The query-count
 regression measures server-side SELECTs for one and four released results, then repeats the same
@@ -45,7 +49,7 @@ Run the focused MySQL and HTTP tests before the canonical verification gate.
 
 ```shell
 ./mvnw -o test '-Dtest=AttemptStartMySqlIntegrationTest#formalEarlyScoreIsAnExplicitOptInEvenWithoutCertificates+realCertificateRetakesKeepTheComparableFormAndRestoreOnlyTheCurrentRiskPredecessor+certificateFinalizeAndStartSerializeOnTheRealAllowanceGuard+certificateProofRequiresCurrentApprovalAndOfficialReleaseEvenWithAnEarlyScore+automaticExamSuccessClosesAllStartsRegardlessOfEarlyScoreVisibility+certificateProofWaitsForACompletedOrdinaryOrRiskRetakeToBeGradedAndPublished+certificateProofRestoresThePredecessorAfterCommittedAndReplayedTechnicalCancellation+firstFormalReadBatchesSqlAcrossMultipleReleasedResults+certificateProofSerializesWithConcurrentCorrectionAndTechnicalInvalidation,ResponseAcceptanceOpenApiTest,AssignmentDraftOpenApiTest'
-./mvnw -o test '-Dtest=AttemptStartMySqlIntegrationTest#automaticExamStartCannotRaceWithAPassingGrade+formalOpportunityHttpWaitsForOfficialPassFailDisclosure'
+./mvnw -o test '-Dtest=AttemptStartMySqlIntegrationTest#automaticExamStartCannotRaceWithAPassingGrade+formalOpportunityHttpWaitsForOfficialPassFailDisclosure+formalFinalizeHttp*'
 ```
 
 ## Author publication to first Learning review (#1082, stage 1)

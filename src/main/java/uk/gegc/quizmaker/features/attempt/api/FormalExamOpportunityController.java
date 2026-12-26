@@ -78,7 +78,8 @@ public class FormalExamOpportunityController {
     @PostMapping("/finalize")
     @Operation(operationId = "finalizeFormalExamOpportunity", summary = "Finish a learner-choice certificate exam",
             description = "Irreversibly closes remaining ordinary starts for the current learner. Requires a prior committed "
-                    + "start and no active attempt. Repeat the same publication and UUID Idempotency-Key after response loss.")
+                    + "start and no active attempt. A new finalization returns 409 when attempts are exhausted and pass/fail disclosure "
+                    + "is still restricted. Repeat the same publication and UUID Idempotency-Key after response loss.")
     public ResponseEntity<OpportunityResponse> finalizeExam(@PathVariable UUID assignmentId,
             @Valid @RequestBody Publication request, @RequestHeader("Idempotency-Key") String[] keys) {
         AssignmentStartKey.parse(keys);
