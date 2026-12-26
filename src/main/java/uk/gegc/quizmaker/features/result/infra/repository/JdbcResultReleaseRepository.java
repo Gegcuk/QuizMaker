@@ -6,6 +6,7 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.*;
+import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Repository;
@@ -156,25 +157,26 @@ public class JdbcResultReleaseRepository implements ResultReleaseRepository {
     }
 
     @Override public Optional<ResultRelease> find(UUID resultId) {
-        try {
-            return jdbc.getJdbcTemplate().query("""
-                SELECT BIN_TO_UUID(r.id) id,r.schema_version,r.released_at,m.release_id IS NOT NULL AS is_manual,
+        return Optional.ofNullable(findAll(List.of(resultId)).get(resultId));
+    }
+
+    @Override public Map<UUID, ResultRelease> findAll(List<UUID> resultIds) {
+        return queryByResultIds("""
+                SELECT BIN_TO_UUID(r.result_id) result_id,BIN_TO_UUID(r.id) id,r.schema_version,r.released_at,m.release_id IS NOT NULL AS is_manual,
                 """ + RELEASE_TRACE_MATCHES + """
                 AS trace_matches
                 FROM attempt_result_release r JOIN attempt_automatic_result a ON a.id=r.result_id
                 JOIN attempt_trace_event t ON t.event_id=r.id
                 JOIN attempt_trace_stream t2 ON t2.attempt_id=a.attempt_id
                 LEFT JOIN attempt_manual_release_receipt m ON m.release_id=r.id
-                WHERE r.result_id=UUID_TO_BIN(?) FOR SHARE OF r,a,t,t2
-                """, ps -> ps.setString(1, resultId.toString()), (r, n) -> {
-                require(r.getBoolean("trace_matches"), CORRUPT);
-                return new ResultRelease(uuid(r, "id"), r.getInt("schema_version"), resultId,
-                        r.getObject("released_at", LocalDateTime.class).toInstant(ZoneOffset.UTC), r.getBoolean("is_manual"));
-            }).stream().findFirst();
-        } catch (DataAccessException failure) {
-            throw SafeDataAccess.sanitize(failure);
-        }
+                WHERE r.result_id IN (%s) ORDER BY r.result_id FOR SHARE OF r,a,t,t2
+                """, resultIds, (r, n) -> {
+            require(r.getBoolean("trace_matches"), CORRUPT);
+            return new ResultRelease(uuid(r, "id"), r.getInt("schema_version"), uuid(r, "result_id"),
+                    r.getObject("released_at", LocalDateTime.class).toInstant(ZoneOffset.UTC), r.getBoolean("is_manual"));
+        });
     }
+
     @Override public boolean scheduled(UUID resultId) {
         try {
             return !jdbc.getJdbcTemplate().query("SELECT 1 FROM attempt_scheduled_release WHERE result_id=UUID_TO_BIN(?)",
@@ -184,9 +186,12 @@ public class JdbcResultReleaseRepository implements ResultReleaseRepository {
         }
     }
     @Override public Optional<ReleaseConfiguration> scheduledRule(UUID resultId) {
-        try {
-            return jdbc.getJdbcTemplate().query("""
-                    SELECT c.canonical_configuration,c.configuration_hash,j.configuration_hash captured_hash,j.due_at,
+        return Optional.ofNullable(scheduledRules(List.of(resultId)).get(resultId));
+    }
+
+    @Override public Map<UUID, ReleaseConfiguration> scheduledRules(List<UUID> resultIds) {
+        return queryByResultIds("""
+                    SELECT BIN_TO_UUID(j.result_id) result_id,c.canonical_configuration,c.configuration_hash,j.configuration_hash captured_hash,j.due_at,
                         j.schema_version=1 AND c.revision_id=r.quiz_revision_id AND c.quiz_id=q.quiz_id
                         AND ((j.work_state='RELEASED' AND published.id=j.event_id AND published.released_at>=j.due_at)
                             OR (j.work_state<>'RELEASED' AND published.id IS NULL)) AS consistent
@@ -194,23 +199,24 @@ public class JdbcResultReleaseRepository implements ResultReleaseRepository {
                     LEFT JOIN result_release_configurations c ON c.id=j.configuration_id
                     JOIN attempt_automatic_result r ON r.id=j.result_id
                     LEFT JOIN attempt_result_release published ON published.result_id=r.id
-                    JOIN quiz_revisions q ON q.id=r.quiz_revision_id WHERE j.result_id=UUID_TO_BIN(?)
-                    """, ps -> ps.setString(1, resultId.toString()), (r, n) -> {
-                require(r.getBoolean("consistent") && Objects.equals(r.getString("configuration_hash"),r.getString("captured_hash")),CORRUPT);
-                var rule=configurationFormat.decode(r.getString("canonical_configuration"),r.getString("captured_hash"));
-                require(rule.family()==ResultDisclosure.Family.FORMAL_ASSESSMENT
-                        && rule.triggers().equals(Set.of(ReleaseConfiguration.Trigger.SCHEDULED))
-                        && rule.schedule().instant().equals(r.getObject("due_at",LocalDateTime.class).toInstant(ZoneOffset.UTC)),UNSUPPORTED);
-                return rule;
-            }).stream().findFirst();
-        } catch (DataAccessException failure) {
-            throw SafeDataAccess.sanitize(failure);
-        }
+                    JOIN quiz_revisions q ON q.id=r.quiz_revision_id WHERE j.result_id IN (%s)
+                    """, resultIds, (r, n) -> {
+            require(r.getBoolean("consistent") && Objects.equals(r.getString("configuration_hash"),r.getString("captured_hash")), CORRUPT);
+            var rule = configurationFormat.decode(r.getString("canonical_configuration"),r.getString("captured_hash"));
+            require(rule.family() == ResultDisclosure.Family.FORMAL_ASSESSMENT
+                    && rule.triggers().equals(Set.of(ReleaseConfiguration.Trigger.SCHEDULED))
+                    && rule.schedule().instant().equals(r.getObject("due_at", LocalDateTime.class).toInstant(ZoneOffset.UTC)), UNSUPPORTED);
+            return rule;
+        });
     }
+
     @Override public Optional<ReleaseConfiguration> manualRule(UUID resultId) {
-        try {
-            return jdbc.getJdbcTemplate().query("""
-                    SELECT c.canonical_configuration, m.configuration_hash,
+        return Optional.ofNullable(manualRules(List.of(resultId)).get(resultId));
+    }
+
+    @Override public Map<UUID, ReleaseConfiguration> manualRules(List<UUID> resultIds) {
+        return queryByResultIds("""
+                    SELECT BIN_TO_UUID(m.result_id) result_id,c.canonical_configuration, m.configuration_hash,
                            c.configuration_hash=m.configuration_hash AND c.revision_id=r.quiz_revision_id
                            AND c.quiz_id=q.quiz_id AND p.result_id=r.id AND published.schema_version=1
                            AND published.scope_kind='ORGANIZATION' AND published.organization_id IS NOT NULL
@@ -224,15 +230,28 @@ public class JdbcResultReleaseRepository implements ResultReleaseRepository {
                         ON b.attempt_id=r.attempt_id AND b.assignment_version_id=m.assignment_version_id
                     LEFT JOIN assignment_versions published
                         ON published.assignment_id=b.assignment_id AND published.id=b.assignment_version_id
-                    WHERE m.result_id=UUID_TO_BIN(?)
-                    """, ps -> ps.setString(1, resultId.toString()), (row, n) -> {
-                require(row.getBoolean("consistent"), CORRUPT);
-                var rule = configurationFormat.decode(row.getString("canonical_configuration"),
-                        row.getString("configuration_hash"));
-                require(rule.family() == ResultDisclosure.Family.FORMAL_ASSESSMENT
-                        && rule.triggers().equals(Set.of(ReleaseConfiguration.Trigger.MANUAL)), UNSUPPORTED);
-                return rule;
-            }).stream().findFirst();
+                    WHERE m.result_id IN (%s)
+                    """, resultIds, (r, n) -> {
+            require(r.getBoolean("consistent"), CORRUPT);
+            var rule = configurationFormat.decode(r.getString("canonical_configuration"), r.getString("configuration_hash"));
+            require(rule.family() == ResultDisclosure.Family.FORMAL_ASSESSMENT
+                    && rule.triggers().equals(Set.of(ReleaseConfiguration.Trigger.MANUAL)), UNSUPPORTED);
+            return rule;
+        });
+    }
+
+    private <T> Map<UUID, T> queryByResultIds(String query, List<UUID> resultIds, RowMapper<T> mapper) {
+        if (resultIds.isEmpty()) return Map.of();
+        var parameters = String.join(",", Collections.nCopies(resultIds.size(), "UUID_TO_BIN(?)"));
+        try {
+            var collected = new HashMap<UUID,T>();
+            jdbc.getJdbcTemplate().query(query.formatted(parameters), statement -> {
+                for (int i = 0; i < resultIds.size(); i++) statement.setString(i + 1, resultIds.get(i).toString());
+            }, (ResultSet row) -> {
+                var id = uuid(row, "result_id");
+                require(collected.putIfAbsent(id, mapper.mapRow(row, 0)) == null, CORRUPT);
+            });
+            return collected;
         } catch (DataAccessException failure) {
             throw SafeDataAccess.sanitize(failure);
         }

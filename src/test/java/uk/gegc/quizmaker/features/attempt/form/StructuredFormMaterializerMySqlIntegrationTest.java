@@ -2090,7 +2090,8 @@ class StructuredFormMaterializerMySqlIntegrationTest {
                 beans.getBeanProvider(uk.gegc.quizmaker.features.attempt.application.BranchingAttemptService.class),
                 beans.getBeanProvider(AssignedScenarioParticipantFlow.class),
                 beans.getBeanProvider(uk.gegc.quizmaker.features.attempt.application.AssignedCompletionActivityService.class),
-                beans.getBeanProvider(uk.gegc.quizmaker.features.attempt.domain.repository.AssignedActivityNoticeRepository.class));
+                beans.getBeanProvider(uk.gegc.quizmaker.features.attempt.domain.repository.AssignedActivityNoticeRepository.class),
+                beans.getBeanProvider(uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService.class));
         var converters = new ArrayList<org.springframework.http.converter.HttpMessageConverter<?>>();
         converters.add(new org.springframework.http.converter.json.MappingJackson2HttpMessageConverter(
                 org.springframework.http.converter.json.Jackson2ObjectMapperBuilder.json()

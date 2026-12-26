@@ -58,13 +58,16 @@ public final class AssignmentPublishDto {
     @Schema(name = "PublishedFormalExam", description = "FORMAL_EXAM/v1 uses a precomputed RANDOM_COUNT form, sequential one-at-a-time delivery, answer before next, no skip or backtracking, binary points, no pause or grace and detailed review disabled.")
     public record PublishedExam(@NotNull String presetId, int presetVersion, int questionCount,
             @NotNull String selectionVersion, int durationSeconds, int passBasisPoints, long attemptLimit,
-            long cooldownSeconds, @NotNull String examTimeZone, @NotNull Instant closesAt, @NotNull PublishedRelease release) {
+            long cooldownSeconds, @NotNull String examTimeZone, @NotNull Instant closesAt, @NotNull PublishedRelease release,
+            @JsonInclude(JsonInclude.Include.NON_NULL) Boolean earlyScore,
+            @JsonInclude(JsonInclude.Include.NON_NULL) AssignmentDraftDto.CertificateSettings certificate) {
         static PublishedExam from(FormalExamPolicy policy, Instant close) {
             if (policy == null) return null;
             return new PublishedExam(FormalExamPolicy.REFERENCE.id(), FormalExamPolicy.REFERENCE.version(),
                     FormalExamPolicy.RULES.questionCount(), FormalExamPolicy.RULES.selectionVersion(), FormalExamPolicy.RULES.durationSeconds(),
                     FormalExamPolicy.RULES.passBasisPoints(), policy.attemptLimit(), policy.cooldownSeconds(), policy.examTimeZone(),
-                    close, PublishedRelease.from(policy.release()));
+                    close, PublishedRelease.from(policy.release()), policy.earlyScore(),
+                    AssignmentDraftDto.CertificateSettings.from(policy.certificate()));
         }
     }
 

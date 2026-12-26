@@ -22,7 +22,8 @@ import uk.gegc.quizmaker.shared.api.problem.ProblemDetailBuilder;
 import java.util.Objects;
 
 @RestControllerAdvice(assignableTypes = {PublicPracticeStartController.class, AssignedScenarioStartController.class,
-        FormalExamStartController.class, CompletionActivityStartController.class, AssignedCompletionActivityController.class})
+        FormalExamStartController.class, FormalExamOpportunityController.class,
+        CompletionActivityStartController.class, AssignedCompletionActivityController.class})
 @Order(Ordered.HIGHEST_PRECEDENCE)
 public class PublicPracticeStartErrorHandler {
     @ExceptionHandler(AttemptStartException.class)

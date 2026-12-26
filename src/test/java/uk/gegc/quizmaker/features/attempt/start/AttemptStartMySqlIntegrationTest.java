@@ -6,6 +6,7 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.classic.spi.ThrowableProxyUtil;
 import ch.qos.logback.core.read.ListAppender;
 import org.slf4j.LoggerFactory;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -32,6 +33,7 @@ import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.*;
 import org.springframework.dao.DataAccessException;
+import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.*;
@@ -42,6 +44,8 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.*;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.test.web.servlet.result.MockMvcResultMatchers;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -71,8 +75,10 @@ import uk.gegc.quizmaker.features.attempt.audit.application.ExecutionAuditServic
 import uk.gegc.quizmaker.features.attempt.audit.application.impl.ExecutionAuditServiceImpl;
 import uk.gegc.quizmaker.features.attempt.support.OfflineRetentionTestInstallation;
 import uk.gegc.quizmaker.features.attempt.audit.infra.JdbcExecutionAuditRepository;
+import uk.gegc.quizmaker.features.attempt.api.FormalExamOpportunityController;
 import uk.gegc.quizmaker.features.attempt.api.OfflinePackageDownloadController;
 import uk.gegc.quizmaker.features.attempt.api.OfflinePackageDownloadErrorHandler;
+import uk.gegc.quizmaker.features.attempt.api.PublicPracticeStartErrorHandler;
 import uk.gegc.quizmaker.features.attempt.application.*;
 import uk.gegc.quizmaker.features.attempt.application.FixedFormMaterializer;
 import uk.gegc.quizmaker.features.attempt.application.impl.*;
@@ -95,6 +101,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.navigation.NavigationExce
 import uk.gegc.quizmaker.features.attempt.domain.model.response.ResponseAcceptanceException;
 import uk.gegc.quizmaker.features.attempt.domain.model.ordering.AuthoredQuestionOrder;
 import uk.gegc.quizmaker.features.attempt.domain.repository.FixedFormRepository;
+import uk.gegc.quizmaker.features.attempt.domain.repository.FormalExamOpportunityRepository.Closure;
 import uk.gegc.quizmaker.features.attempt.infra.selection.HmacSelectionSeedSource;
 import uk.gegc.quizmaker.features.attempt.infra.repository.*;
 import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcFixedFormRepository;
@@ -164,6 +171,9 @@ import uk.gegc.quizmaker.shared.security.MembershipResolver;
 import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 
 import static org.assertj.core.api.Assertions.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException.Reason.*;
 
 /** Real publication and five-family bindings feed the real atomic start. Only external storage is fake. */
@@ -214,6 +224,10 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStart
         AutomaticResultServiceImpl.class, JdbcAutomaticResultRepository.class, ParticipantResultServiceImpl.class,
         ResultDisclosureServiceImpl.class, JdbcResultReleaseRepository.class, ScheduledResultReleaseServiceImpl.class,
         JdbcScheduledReleaseRepository.class, JdbcResultNotificationEventRepository.class,
+        uk.gegc.quizmaker.features.attempt.application.impl.FormalExamOpportunityServiceImpl.class,
+        uk.gegc.quizmaker.features.attempt.infra.repository.JdbcFormalExamOpportunityRepository.class,
+        uk.gegc.quizmaker.features.result.application.impl.ResultSelectionServiceImpl.class,
+        uk.gegc.quizmaker.features.result.infra.repository.JdbcResultSelectionRepository.class,
         JdbcAnswerDraftRepository.class,
         ExecutionAuditServiceImpl.class, JdbcExecutionAuditRepository.class,
         AttemptStartMySqlIntegrationTest.Config.class})
@@ -472,6 +486,10 @@ class AttemptStartMySqlIntegrationTest {
 
     @AfterEach void cleanup() {
         observer().reset(); SecurityContextHolder.clearContext();
+        if (count("formal_exam_opportunities") > 0 || count("result_selection_entry") > 0) {
+            truncateFixtureTables("formal_exam_risk_offers", "formal_exam_opportunities", "formal_exam_early_scores",
+                    "result_selection_risk", "result_selection_version", "result_selection_entry", "result_selection_scope");
+        }
         if (count("assignment_versions") > 0) {
             truncateFixtureTables("assignment_capacity_seat", "assignment_capacity_state",
                     "assignment_stop_attempts", "assignment_stop_commands",
@@ -1628,6 +1646,626 @@ class AttemptStartMySqlIntegrationTest {
         denied(() -> asEntrant(restarted(), anna, command), ACCESS_DENIED);
     }
 
+    @Autowired uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService examOpportunities;
+    @Autowired uk.gegc.quizmaker.features.result.application.ResultSelectionService examSelection;
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void automaticExamSuccessClosesAllStartsRegardlessOfEarlyScoreVisibility(boolean early) {
+        var participant = formalParticipant();
+        var publication = certificateExam(participant, new FormalExamPolicy.CertificateTerms(
+                FormalExamPolicy.CompletionMode.AUTOMATIC_SUCCESS, 7200, false, null, false), early, 3);
+        var command = assignmentCommand(publication, "automatic-success");
+        authenticate(participant.name());
+        var grade = gradeFormal(randomStarts().startFormalExam(command, true), 16);
+        // Check the start before any opportunity read can persist the derived closure.
+        denied(() -> starts.startFormalExam(assignmentCommand(publication, "after-success"), true), ENTRY_CLOSED);
+        var progress = examOpportunities.read(command.publication());
+        assertThat(progress.closure()).isNull();
+        assertThat(progress.finalizedAt()).isNull();
+        assertThat(progress.currentScoreBasisPoints()).isEqualTo(early ? 8000 : null);
+        assertThat(progress.canContinue()).isNull();
+        assertThat(proof(command.publication(), null)).isEmpty();
+        assertThat(count("attempt_assignment_start_binding")).isOne();
+        releaseFormalGrade(publication, grade);
+        var released = examOpportunities.read(command.publication());
+        assertThat(released.closure()).isEqualTo(Closure.SUCCESS);
+        assertThat(released.finalizedAt()).isEqualTo(StartClock.INITIAL);
+        assertThat(released.canContinue()).isFalse();
+        assertThat(proof(command.publication(), null)).isPresent();
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void automaticExamStartCannotRaceWithAPassingGrade(boolean riskRetake) throws Exception {
+        var participant = formalParticipant();
+        var publication = certificateExam(participant, new FormalExamPolicy.CertificateTerms(
+                FormalExamPolicy.CompletionMode.AUTOMATIC_SUCCESS, 7200, riskRetake, null, false), true, 3);
+        authenticate(participant.name());
+        var first = assignmentCommand(publication, "grading-race-first");
+        var submission = submitFormal(randomStarts().startFormalExam(first, true), 16);
+        var retry = assignmentCommand(publication, "grading-race-retry");
+        denied(() -> starts.startFormalExam(retry, true), ELIGIBILITY_UNAVAILABLE);
+
+        var gradeSnapshotRead = new CountDownLatch(1);
+        var gradeCommitted = new CountDownLatch(1);
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            observer().afterSql = (statement, connection) -> {
+                if (statement.contains("projected_scope") && statement.contains("officially_released")) {
+                    gradeSnapshotRead.countDown();
+                    awaitAssignmentGate(gradeCommitted);
+                }
+            };
+            var contender = pool.submit(() -> {
+                authenticate(participant.name());
+                try {
+                    denied(() -> starts.startFormalExam(retry, true), riskRetake ? ELIGIBILITY_UNAVAILABLE : ENTRY_CLOSED);
+                } finally { SecurityContextHolder.clearContext(); }
+            });
+            assertThat(gradeSnapshotRead.await(15, TimeUnit.SECONDS)).isTrue();
+            grades.finalizeSubmission(submission);
+            gradeCommitted.countDown();
+            contender.get(20, TimeUnit.SECONDS);
+        } finally {
+            gradeCommitted.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+            observer().reset();
+        }
+        denied(() -> starts.startFormalExam(retry, true), ENTRY_CLOSED);
+        assertThat(count("attempt_assignment_start_binding")).isOne();
+    }
+
+    @ParameterizedTest @CsvSource({"AUTOMATIC_SUCCESS,1,SUCCESS", "AUTOMATIC_SUCCESS,3,SUCCESS", "LEARNER_CHOICE,1,EXHAUSTED"})
+    void formalOpportunityHttpWaitsForOfficialPassFailDisclosure(FormalExamPolicy.CompletionMode mode,
+            int limit, Closure passingClosure) throws Exception {
+        var passing = formalParticipant();
+        var failing = formalParticipant();
+        var roster = List.of(passing.id(), failing.id());
+        var publication = publishFormalDraft(formalDraft(formalBooleanBank(), roster, limit, 0, null, personal(),
+                new Capacity(null, null), false, new FormalExamPolicy.CertificateTerms(mode, 7200, false, null, false)), roster);
+        var command = assignmentCommand(publication, "disclosure-first");
+        authenticate(passing.name());
+        var pass = gradeFormal(randomStarts().startFormalExam(command, true), 16);
+        authenticate(failing.name());
+        var fail = gradeFormal(randomStarts().startFormalExam(command, true), 12);
+        var mvc = formalOpportunityMvc();
+
+        var reference = command.publication();
+        var beforeRelease = readFormalOpportunity(mvc, reference, passing);
+        assertThat(beforeRelease).isEqualTo(readFormalOpportunity(mvc, reference, failing));
+        assertThat(beforeRelease.has("currentScoreBasisPoints")).isFalse();
+        assertThat(beforeRelease.has("closure")).isFalse();
+        assertThat(beforeRelease.has("finalizedAt")).isFalse();
+        assertThat(beforeRelease.path("remainingAttempts").asInt()).isEqualTo(limit - 1);
+        if (limit == 1) assertThat(beforeRelease.path("canContinue").asText()).isEqualTo("false");
+        else assertThat(beforeRelease.has("canContinue")).isFalse();
+        if (mode == FormalExamPolicy.CompletionMode.LEARNER_CHOICE) assertThat(beforeRelease.has("canFinalize")).isFalse();
+        else assertThat(beforeRelease.path("canFinalize").asText()).isEqualTo("false");
+        assertThat(sql.queryForObject("""
+                SELECT finalization_reason FROM formal_exam_opportunities
+                WHERE assignment_id=UUID_TO_BIN(?) AND participant_id=UUID_TO_BIN(?)
+                """, String.class, reference.assignmentId().toString(), passing.id().toString())).isEqualTo(passingClosure.name());
+
+        clock.at(formalClose());
+        assertThat(readFormalOpportunity(mvc, reference, passing)).isEqualTo(readFormalOpportunity(mvc, reference, failing));
+        assertThat(count("attempt_result_release")).isZero();
+        releaseFormalGrade(publication, pass);
+        releaseFormalGrade(publication, fail);
+        var passed = readFormalOpportunity(mvc, reference, passing);
+        assertThat(passed.path("closure").asText()).isEqualTo(passingClosure.name());
+        assertThat(passed.has("finalizedAt")).isTrue();
+        assertThat(passed.path("currentScoreBasisPoints").asInt()).isEqualTo(8000);
+        var failed = readFormalOpportunity(mvc, reference, failing);
+        assertThat(failed.path("closure").asText()).isEqualTo(Closure.WINDOW_CLOSED.name());
+        assertThat(failed.path("currentScoreBasisPoints").asInt()).isEqualTo(6000);
+    }
+
+    @Test void formalFinalizeHttpConcealsUnreleasedPassFailWhenAttemptsAreExhausted() throws Exception {
+        var passing = formalParticipant();
+        var failing = formalParticipant();
+        var roster = List.of(passing.id(), failing.id());
+        var terms = new FormalExamPolicy.CertificateTerms(FormalExamPolicy.CompletionMode.LEARNER_CHOICE, 7200, false, null, false);
+        var publication = publishFormalDraft(formalDraft(formalBooleanBank(), roster, 2, 0, null, personal(),
+                new Capacity(null, null), false, terms), roster);
+        var first = assignmentCommand(publication, "finalize-disclosure-first");
+        var second = assignmentCommand(publication, "finalize-disclosure-second");
+        authenticate(passing.name());
+        gradeFormal(randomStarts().startFormalExam(first, true), 12);
+        gradeFormal(randomStarts().startFormalExam(second, true), 16);
+        authenticate(failing.name());
+        gradeFormal(randomStarts().startFormalExam(first, true), 12);
+        gradeFormal(randomStarts().startFormalExam(second, true), 12);
+
+        var mvc = formalOpportunityMvc();
+        var reference = first.publication();
+        var progress = readFormalOpportunity(mvc, reference, passing);
+        assertThat(progress).isEqualTo(readFormalOpportunity(mvc, reference, failing));
+        assertThat(progress.path("remainingAttempts").asInt()).isZero();
+        assertThat(progress.has("canFinalize")).isFalse();
+        String finality = """
+                SELECT BIN_TO_UUID(participant_id) participant_id, finalized_at, finalization_reason, BIN_TO_UUID(finalize_key) finalize_key
+                FROM formal_exam_opportunities WHERE assignment_id=UUID_TO_BIN(?) ORDER BY participant_id
+                """;
+        String assignment = reference.assignmentId().toString();
+        var before = sql.queryForList(finality, assignment);
+        assertThat(before).hasSize(2).anySatisfy(row -> {
+            assertThat(row).containsEntry("participant_id", passing.id().toString())
+                    .containsEntry("finalization_reason", "EXHAUSTED").containsEntry("finalize_key", null);
+            assertThat(row.get("finalized_at")).isNotNull();
+        }).anySatisfy(row -> assertThat(row).containsEntry("participant_id", failing.id().toString())
+                .containsEntry("finalization_reason", null).containsEntry("finalized_at", null).containsEntry("finalize_key", null));
+
+        var passingKey = UUID.randomUUID();
+        var failingKey = UUID.randomUUID();
+        var conflict = formalFinalizeConflict(mvc, reference, passing, passingKey);
+        assertThat(formalFinalizeConflict(mvc, reference, failing, failingKey)).isEqualTo(conflict);
+        assertThat(formalFinalizeConflict(mvc, reference, passing, passingKey)).isEqualTo(conflict);
+        assertThat(formalFinalizeConflict(mvc, reference, failing, failingKey)).isEqualTo(conflict);
+        assertThat(sql.queryForList(finality, assignment)).isEqualTo(before);
+        assertThat(count("attempt_result_release")).isZero();
+    }
+
+    @Test void formalFinalizeHttpReplaysConfirmedCommandBeforeDisclosure() throws Exception {
+        var participant = formalParticipant();
+        var terms = new FormalExamPolicy.CertificateTerms(FormalExamPolicy.CompletionMode.LEARNER_CHOICE, 7200, false, null, false);
+        var publication = certificateExam(participant, terms, false, 2);
+        var command = assignmentCommand(publication, "finalize-replay-first");
+        authenticate(participant.name());
+        gradeFormal(randomStarts().startFormalExam(command, true), 16);
+
+        var mvc = formalOpportunityMvc();
+        var reference = command.publication();
+        var key = UUID.randomUUID();
+        var confirmed = JSON.readTree(postFormalFinalize(mvc, reference, participant, key).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString());
+        assertThat(confirmed.path("closure").asText()).isEqualTo("LEARNER");
+        assertThat(confirmed.path("remainingAttempts").asInt()).isOne();
+        assertThat(confirmed.has("currentScoreBasisPoints")).isFalse();
+
+        clock.at(StartClock.INITIAL.plusSeconds(terms.windowSeconds()));
+        var replay = JSON.readTree(postFormalFinalize(mvc, reference, participant, key).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString());
+        assertThat(replay).isEqualTo(confirmed);
+        formalFinalizeConflict(mvc, reference, participant, UUID.randomUUID());
+        assertThat(sql.queryForObject("""
+                SELECT BIN_TO_UUID(finalize_key) FROM formal_exam_opportunities
+                WHERE assignment_id=UUID_TO_BIN(?) AND participant_id=UUID_TO_BIN(?)
+                """, String.class, reference.assignmentId().toString(), participant.id().toString())).isEqualTo(key.toString());
+        assertThat(count("attempt_result_release")).isZero();
+    }
+
+    private MockMvc formalOpportunityMvc() {
+        return MockMvcBuilders.standaloneSetup(new FormalExamOpportunityController(examOpportunities))
+                .setControllerAdvice(new PublicPracticeStartErrorHandler()).build();
+    }
+
+    private static ResultActions postFormalFinalize(MockMvc mvc, Reference reference, AssignmentParticipant participant, UUID key)
+            throws Exception {
+        authenticate(participant.name());
+        var payload = JSON.createObjectNode().put("publicationId", reference.snapshotId().toString())
+                .put("publicationNumber", reference.assignmentVersion());
+        return mvc.perform(post("/api/v2/attempts/assignments/{assignmentId}/formal/opportunity/finalize", reference.assignmentId())
+                .header("Idempotency-Key", key.toString()).contentType(MediaType.APPLICATION_JSON).content(payload.toString()));
+    }
+
+    private static JsonNode formalFinalizeConflict(MockMvc mvc, Reference reference, AssignmentParticipant participant, UUID key)
+            throws Exception {
+        var response = postFormalFinalize(mvc, reference, participant, key).andExpect(status().isConflict())
+                .andExpect(MockMvcResultMatchers.content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andReturn().getResponse();
+        var problem = (ObjectNode) JSON.readTree(response.getContentAsString());
+        assertThat(problem.path("code").asText()).isEqualTo("START_CONFLICT");
+        assertThat(problem.remove("timestamp")).isNotNull();
+        return problem;
+    }
+
+    private static JsonNode readFormalOpportunity(MockMvc mvc, Reference reference, AssignmentParticipant participant) throws Exception {
+        authenticate(participant.name());
+        var response = mvc.perform(get("/api/v2/attempts/assignments/{assignmentId}/formal/opportunity", reference.assignmentId())
+                        .param("publicationId", reference.snapshotId().toString())
+                        .param("publicationNumber", Integer.toString(reference.assignmentVersion())))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        return JSON.readTree(response.getContentAsString());
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void certificateProofWaitsForACompletedOrdinaryOrRiskRetakeToBeGradedAndPublished(boolean riskMode) {
+        var participant = formalParticipant();
+        var publication = certificateExam(participant, new FormalExamPolicy.CertificateTerms(
+                FormalExamPolicy.CompletionMode.LEARNER_CHOICE, 7200, riskMode, null, false), riskMode, 3);
+        var command = assignmentCommand(publication, "pending-predecessor");
+        authenticate(participant.name());
+        var predecessor = gradeFormal(randomStarts().startFormalExam(command, true), 16);
+        var retake = assignmentCommand(publication, "pending-retake");
+        if (riskMode) {
+            var offer = examOpportunities.offerRisk(command.publication()).riskOffer();
+            retake = new AttemptStartService.AssignmentCommand(retake.version(), retake.publication(), retake.key(), offer.id());
+        }
+        var submission = submitFormal(randomStarts().startFormalExam(retake, true), 0);
+        releaseFormalGrade(publication, predecessor);
+        assertThat(proof(command.publication(), null)).isEmpty();
+        assertThat(proof(command.publication(), null)).isEmpty();
+        var next = grades.finalizeSubmission(submission);
+        assertThat(proof(command.publication(), null)).isEmpty();
+        releaseFormalGrade(publication, next);
+        var resultingProof = proof(command.publication(), null);
+        if (riskMode) assertThat(resultingProof).isEmpty();
+        else assertThat(resultingProof).get().extracting(it -> it.resultId()).isEqualTo(predecessor.id());
+    }
+
+    @Test
+    void certificateProofRestoresThePredecessorAfterCommittedAndReplayedTechnicalCancellation() {
+        var participant = formalParticipant();
+        var publication = certificateExam(participant, new FormalExamPolicy.CertificateTerms(
+                FormalExamPolicy.CompletionMode.LEARNER_CHOICE, 7200, true, null, false), true, 3);
+        grant(ownerId, "ATTEMPT_EMERGENCY_CANCEL");
+        var command = assignmentCommand(publication, "cancel-predecessor");
+        authenticate(participant.name());
+        var predecessor = gradeFormal(randomStarts().startFormalExam(command, true), 16);
+        var offer = examOpportunities.offerRisk(command.publication()).riskOffer();
+        var risk = new AttemptStartService.AssignmentCommand(1, command.publication(), CommandReceipt.Key.from("cancel-risk"), offer.id());
+        var attempt = randomStarts().startFormalExam(risk, true);
+        releaseFormalGrade(publication, predecessor);
+        assertThat(proof(command.publication(), null)).isEmpty();
+        var cancel = stopCommand(publication, AssignmentStop.Operation.CANCEL_ONE, attempt.attemptId());
+        var cancelled = asAssignmentOperator(cancel);
+        assertThat(asAssignmentOperator(cancel)).isEqualTo(cancelled);
+        authenticate(participant.name());
+        var restored = proof(command.publication(), null).orElseThrow();
+        assertThat(restored.resultId()).isEqualTo(predecessor.id());
+        assertThat(proof(command.publication(), null)).contains(restored);
+    }
+
+    @Test
+    void firstFormalReadBatchesSqlAcrossMultipleReleasedResults(TestReporter reporter) {
+        var single = formalParticipant();
+        var multiple = formalParticipant();
+        var roster = List.of(single.id(), multiple.id());
+        var publication = publishFormalDraft(formalDraft(formalBooleanBank(), roster, 4, 0, null, personal(),
+                new Capacity(null, null), null, new FormalExamPolicy.CertificateTerms(
+                        FormalExamPolicy.CompletionMode.LEARNER_CHOICE, 7200, false, null, false)), roster);
+        var results = new ArrayList<uk.gegc.quizmaker.features.result.domain.model.AutomaticResult>();
+        var reference = assignmentCommand(publication, "count-one").publication();
+        authenticate(single.name());
+        results.add(gradeFormal(randomStarts().startFormalExam(assignmentCommand(publication, "count-one"), true), 12));
+        authenticate(multiple.name());
+        for (int attempt = 0; attempt < 4; attempt++) {
+            results.add(gradeFormal(randomStarts().startFormalExam(assignmentCommand(publication, "count-" + attempt), true), 12));
+        }
+        results.forEach(grade -> releaseFormalGrade(publication, grade));
+        assertThat(count("result_selection_entry")).isZero();
+        authenticate(single.name());
+        long one = opportunitySelectCount(reference);
+        long oneReplay = opportunitySelectCount(reference);
+        authenticate(multiple.name());
+        long four = opportunitySelectCount(reference);
+        long fourReplay = opportunitySelectCount(reference);
+        reporter.publishEntry(Map.of("oneCold", Long.toString(one), "fourCold", Long.toString(four),
+                "oneWarm", Long.toString(oneReplay), "fourWarm", Long.toString(fourReplay)));
+        assertThat(four).isEqualTo(one);
+        assertThat(fourReplay).isEqualTo(oneReplay);
+        assertThat(count("result_selection_entry")).isEqualTo(5);
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {true, false})
+    void certificateProofSerializesWithConcurrentCorrectionAndTechnicalInvalidation(boolean proofFirst) throws Exception {
+        var participant = formalParticipant();
+        var publication = certificateExam(participant, new FormalExamPolicy.CertificateTerms(
+                FormalExamPolicy.CompletionMode.LEARNER_CHOICE, 7200, true, null, true), true, 3);
+        var command = assignmentCommand(publication, "concurrent-proof-first");
+        var reference = command.publication();
+        authenticate(participant.name());
+        var predecessor = gradeFormal(randomStarts().startFormalExam(command, true), 16);
+        var offer = examOpportunities.offerRisk(reference).riskOffer();
+        var retake = new AttemptStartService.AssignmentCommand(1, reference, CommandReceipt.Key.from("concurrent-proof-risk"), offer.id());
+        var risk = gradeFormal(randomStarts().startFormalExam(retake, true), 15);
+        releaseFormalGrade(publication, predecessor);
+        releaseFormalGrade(publication, risk);
+        var initial = new uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService.Approval(risk.id(), 1);
+        assertThat(proof(reference, initial)).isPresent();
+        var correction = new uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Version(UUID.randomUUID(), predecessor.id(), 2,
+                uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Disposition.RELEASED, 8500);
+        var invalidation = new uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Version(UUID.randomUUID(), risk.id(), 2,
+                uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Disposition.TECHNICALLY_INVALID, null);
+        var reached = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var pool = Executors.newFixedThreadPool(3);
+        try {
+            Future<Optional<uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService.Proof>> issuer;
+            Future<?> invalidator;
+            if (proofFirst) {
+                issuer = pool.submit(() -> {
+                    authenticate(participant.name());
+                    try {
+                        return tx.execute(status -> {
+                            var candidate = proof(reference, initial);
+                            reached.countDown();
+                            awaitProofGate(release);
+                            return candidate;
+                        });
+                    } finally { SecurityContextHolder.clearContext(); }
+                });
+                assertThat(reached.await(15, TimeUnit.SECONDS)).isTrue();
+                invalidator = pool.submit(() -> examSelection.projectVersion(invalidation));
+                awaitAssignmentLock("result_selection_scope", invalidator);
+            } else {
+                invalidator = pool.submit(() -> tx.execute(status -> {
+                    examSelection.projectVersion(invalidation);
+                    reached.countDown();
+                    awaitProofGate(release);
+                    return null;
+                }));
+                assertThat(reached.await(15, TimeUnit.SECONDS)).isTrue();
+                issuer = pool.submit(() -> {
+                    authenticate(participant.name());
+                    try { return proof(reference, initial); }
+                    finally { SecurityContextHolder.clearContext(); }
+                });
+                awaitAssignmentLock("result_selection_scope", issuer);
+            }
+            var correcting = pool.submit(() -> examSelection.projectVersion(correction));
+            awaitAssignmentLocks("result_selection_scope", List.of(proofFirst ? invalidator : issuer, correcting));
+            release.countDown();
+            var observed = issuer.get(20, TimeUnit.SECONDS);
+            if (proofFirst) assertThat(observed.orElseThrow().resultId()).isEqualTo(risk.id());
+            else assertThat(observed).isEmpty();
+            invalidator.get(20, TimeUnit.SECONDS);
+            correcting.get(20, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+        }
+        assertThat(proof(reference, initial)).isEmpty();
+        var approval = new uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService.Approval(predecessor.id(), 2);
+        var restored = proof(reference, approval).orElseThrow();
+        assertThat(restored.resultId()).isEqualTo(predecessor.id());
+        assertThat(restored.resultVersion()).isEqualTo(2);
+        examSelection.projectVersion(invalidation);
+        examSelection.projectVersion(correction);
+        assertThat(proof(reference, approval)).contains(restored);
+    }
+
+    private static void awaitProofGate(CountDownLatch gate) {
+        try {
+            awaitAssignmentGate(gate);
+        } catch (SQLException failure) {
+            throw new AssertionError("Could not release the proof transaction", failure);
+        }
+    }
+
+    private long opportunitySelectCount(Reference reference) {
+        return tx.execute(status -> {
+            long before = mysqlSelects();
+            assertThat(examOpportunities.read(reference).currentScoreBasisPoints()).isEqualTo(6000);
+            return mysqlSelects() - before;
+        });
+    }
+
+    private long mysqlSelects() {
+        return sql.queryForObject("SHOW SESSION STATUS LIKE 'Com_select'", (row, n) -> row.getLong(2));
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void formalEarlyScoreIsAnExplicitOptInEvenWithoutCertificates(boolean early) {
+        var participant = formalParticipant();
+        var publication = publishFormalDraft(formalDraft(formalBooleanBank(), List.of(participant.id()), 1, 0,
+                null, personal(), new Capacity(null, null), early ? Boolean.TRUE : null, null), List.of(participant.id()));
+        var command = assignmentCommand(publication, "early-score");
+        authenticate(participant.name());
+        var grade = gradeFormal(randomStarts().startFormalExam(command, true), 16);
+        var before = examOpportunities.read(command.publication());
+        assertThat(before.currentScoreBasisPoints()).isEqualTo(early ? 8000 : null);
+        assertThat(count("attempt_result_release")).isZero();
+        assertThat(count("formal_exam_early_scores")).isEqualTo(early ? 1 : 0);
+        assertThat(examOpportunities.read(command.publication()).currentScoreBasisPoints()).isEqualTo(before.currentScoreBasisPoints());
+        assertThat(count("formal_exam_early_scores")).isEqualTo(early ? 1 : 0);
+        assertThatThrownBy(() -> examSelection.projectReleased(grade.id())).isInstanceOfSatisfying(
+                uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Failure.class,
+                failure -> assertThat(failure.reason()).isEqualTo(uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Reason.NOT_READY));
+        var foreign = formalParticipant();
+        authenticate(foreign.name());
+        denied(() -> examOpportunities.read(command.publication()), ACCESS_DENIED);
+        authenticate(participant.name());
+        releaseFormalGrade(publication, grade);
+        assertThat(examOpportunities.read(command.publication()).currentScoreBasisPoints()).isEqualTo(8000);
+    }
+
+    @Test void realCertificateRetakesKeepTheComparableFormAndRestoreOnlyTheCurrentRiskPredecessor() {
+        var participant = formalParticipant();
+        var terms = new FormalExamPolicy.CertificateTerms(FormalExamPolicy.CompletionMode.LEARNER_CHOICE, 7200, true, null, false);
+        var publication = certificateExam(participant, terms, true, 4);
+        var command = assignmentCommand(publication, "certificate-first");
+        authenticate(participant.name());
+        var first = randomStarts().startFormalExam(command, true);
+        var predecessor = gradeFormal(first, 16);
+        clock.at(clock.instant().plusSeconds(30));
+        var normal = randomStarts().startFormalExam(assignmentCommand(publication, "certificate-normal"), true);
+        assertThat(sourceOccurrences(normal.formId())).containsExactlyElementsOf(sourceOccurrences(first.formId()));
+        gradeFormal(normal, 12);
+        var offered = examOpportunities.offerRisk(command.publication());
+        assertThat(offered.currentScoreBasisPoints()).isEqualTo(8000);
+        assertThat(offered.closesAt()).isEqualTo(StartClock.INITIAL.plusSeconds(7200));
+        var risk = new AttemptStartService.AssignmentCommand(1, command.publication(),
+                CommandReceipt.Key.from("certificate-risk"), offered.riskOffer().id());
+        var riskStart = randomStarts().startFormalExam(risk, true);
+        assertThat(timingRow(riskStart.attemptId()).effectiveDeadline()).isEqualTo(offered.riskOffer().deadline());
+        assertThat(randomStarts().startFormalExam(risk, true).replayed()).isTrue();
+        assertThat(count("result_selection_risk")).isOne();
+        var riskGrade = gradeFormal(riskStart, 12);
+        assertThat(examOpportunities.read(command.publication()).currentScoreBasisPoints()).isEqualTo(6000);
+        releaseFormalGrade(publication, predecessor);
+        releaseFormalGrade(publication, riskGrade);
+        var invalidation = new uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Version(
+                UUID.randomUUID(), riskGrade.id(), 2,
+                uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Disposition.TECHNICALLY_INVALID, null);
+        examSelection.projectVersion(invalidation);
+        examSelection.projectVersion(new uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Version(
+                UUID.randomUUID(), predecessor.id(), 2,
+                uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Disposition.RELEASED, 8200));
+        examSelection.projectVersion(invalidation);
+        assertThat(examOpportunities.read(command.publication()).currentScoreBasisPoints()).isEqualTo(8200);
+        assertThat(count("attempt_assignment_start_binding")).isEqualTo(3);
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void certificateFinalizeAndStartSerializeOnTheRealAllowanceGuard(boolean finalizeFirst) throws Exception {
+        var participant = formalParticipant();
+        var terms = new FormalExamPolicy.CertificateTerms(FormalExamPolicy.CompletionMode.LEARNER_CHOICE, 7200, false, null, false);
+        var publication = certificateExam(participant, terms, false, 3);
+        var first = assignmentCommand(publication, "race-first");
+        finishFormal(participant, asEntrant(randomStarts(), participant, first), "race-submit");
+        var next = assignmentCommand(publication, "race-next");
+        var key = UUID.randomUUID();
+        var reached = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var expected = finalizeFirst ? "UPDATE formal_exam_opportunities" : "INSERT INTO attempt_assignment_start_binding";
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            observer().afterSql = (statement, connection) -> {
+                if (statement.contains(expected)) {
+                    reached.countDown();
+                    awaitAssignmentGate(release);
+                }
+            };
+            var winner = pool.submit(() -> {
+                authenticate(participant.name());
+                try {
+                    if (finalizeFirst) examOpportunities.finalizeOpportunity(first.publication(), key);
+                    else starts.startFormalExam(next, true);
+                } finally { SecurityContextHolder.clearContext(); }
+            });
+            assertThat(reached.await(15, TimeUnit.SECONDS)).isTrue();
+            var denied = pool.submit(() -> {
+                authenticate(participant.name());
+                try {
+                    if (finalizeFirst) denied(() -> starts.startFormalExam(next, true), ENTRY_CLOSED);
+                    else denied(() -> examOpportunities.finalizeOpportunity(first.publication(), key), CONFLICT);
+                } finally { SecurityContextHolder.clearContext(); }
+            });
+            awaitAssignmentLock("attempt_formal_assignment_allowance_guard", denied);
+            release.countDown();
+            winner.get(20, TimeUnit.SECONDS);
+            denied.get(20, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+            observer().reset();
+        }
+        authenticate(participant.name());
+        var current = examOpportunities.read(first.publication());
+        assertThat(current.closesAt()).isEqualTo(StartClock.INITIAL.plusSeconds(7200));
+        assertThat(count("attempt_assignment_start_binding")).isEqualTo(finalizeFirst ? 1 : 2);
+        if (finalizeFirst) assertThat(examOpportunities.finalizeOpportunity(first.publication(), key)).isEqualTo(current);
+        else assertThat(current.finalizedAt()).isNull();
+    }
+
+    @Test void certificateProofRequiresCurrentApprovalAndOfficialReleaseEvenWithAnEarlyScore() {
+        var participant = formalParticipant();
+        var notBefore = formalClose().plusSeconds(60);
+        var terms = new FormalExamPolicy.CertificateTerms(FormalExamPolicy.CompletionMode.AUTOMATIC_SUCCESS,
+                3600, false, notBefore, true);
+        var publication = certificateExam(participant, terms, true, 1);
+        var command = assignmentCommand(publication, "proof-first");
+        authenticate(participant.name());
+        var grade = gradeFormal(randomStarts().startFormalExam(command, true), 16);
+        var approved = new uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService.Approval(grade.id(), 1);
+        var progress = examOpportunities.read(command.publication());
+        assertThat(progress.finalizedAt()).isNull();
+        assertThat(progress.currentScoreBasisPoints()).isEqualTo(8000);
+        assertThat(proof(command.publication(), approved)).isEmpty();
+        releaseFormalGrade(publication, grade);
+        assertThat(proof(command.publication(), approved)).isEmpty();
+        examSelection.projectVersion(new uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Version(
+                UUID.randomUUID(), grade.id(), 2, uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Disposition.RELEASED, 8500));
+        clock.at(notBefore);
+        assertThat(proof(command.publication(), approved)).isEmpty();
+        var matching = new uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService.Approval(grade.id(), 2);
+        var ready = proof(command.publication(), matching).orElseThrow();
+        assertThat(ready.finalizedAt()).isEqualTo(StartClock.INITIAL);
+        assertThat(examOpportunities.read(command.publication()).finalizedAt()).isEqualTo(ready.finalizedAt());
+        assertThat(ready.resultId()).isEqualTo(grade.id());
+        assertThat(ready.resultVersion()).isEqualTo(2);
+        assertThat(ready.releaseVersion()).isEqualTo(1);
+        assertThat(proof(command.publication(), matching)).contains(ready);
+    }
+
+    @Test void certificateFinalizationRollsBackAtTheReachedWriteAndCanBeRetried() {
+        var participant = formalParticipant();
+        var publication = certificateExam(participant, new FormalExamPolicy.CertificateTerms(
+                FormalExamPolicy.CompletionMode.LEARNER_CHOICE, 7200, false, null, false), false, 3);
+        var command = assignmentCommand(publication, "rollback-start");
+        finishFormal(participant, asEntrant(randomStarts(), participant, command), "rollback-submit");
+        var key = UUID.randomUUID();
+        var reached = new AtomicBoolean();
+        authenticate(participant.name());
+        try {
+            observer().afterSql = (statement, connection) -> {
+                if (statement.contains("UPDATE formal_exam_opportunities")) {
+                    reached.set(true);
+                    throw new SQLException("Synthetic post-write failure", "HY000");
+                }
+            };
+            denied(() -> examOpportunities.finalizeOpportunity(command.publication(), key), PERSISTENCE_UNAVAILABLE);
+        } finally {
+            observer().reset();
+        }
+        assertThat(reached).isTrue();
+        assertThat(examOpportunities.read(command.publication()).finalizedAt()).isNull();
+        var committed = examOpportunities.finalizeOpportunity(command.publication(), key);
+        assertThat(committed.finalizedAt()).isNotNull();
+        assertThat(examOpportunities.finalizeOpportunity(command.publication(), key)).isEqualTo(committed);
+        denied(() -> examOpportunities.finalizeOpportunity(command.publication(), UUID.randomUUID()), CONFLICT);
+        assertThat(count("attempt_assignment_start_binding")).isOne();
+    }
+
+    private Optional<uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService.Proof> proof(
+            Reference reference, uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService.Approval approval) {
+        return tx.execute(status -> examOpportunities.proof(assignmentStartContexts.getObject()
+                .lockPreviewPublication(reference, identity.resolveCurrent(UUID.randomUUID())), approval));
+    }
+
+    private AssignmentPublication.Result certificateExam(AssignmentParticipant participant, FormalExamPolicy.CertificateTerms terms,
+            boolean early, long attempts) {
+        return publishFormalDraft(formalDraft(formalBooleanBank(), List.of(participant.id()), attempts, 0, null, personal(),
+                new Capacity(null, null), early, terms), List.of(participant.id()));
+    }
+
+    private List<UUID> sourceOccurrences(UUID formId) {
+        return tx.execute(status -> formRepository.findByIds(ownerId, List.of(formId)).get(0).items()
+                .stream().map(FixedForm.Item::sourceItemId).toList());
+    }
+
+    private uk.gegc.quizmaker.features.result.domain.model.AutomaticResult gradeFormal(AttemptStartService.Result start, int correct) {
+        return grades.finalizeSubmission(submitFormal(start, correct));
+    }
+
+    private UUID submitFormal(AttemptStartService.Result start, int correct) {
+        long version = start.stateVersion();
+        for (int item = 0; item < 20; item++) {
+            var view = delivery.read(start.attemptId());
+            var question = view.form().items().get(0);
+            var accepted = responseAcceptance.accept(new ResponseAcceptanceService.Command(start.attemptId(), question.id(),
+                    view.stateVersion(), CommandReceipt.Key.from(UUID.randomUUID().toString()), QuestionType.TRUE_FALSE,
+                    JSON.createObjectNode().put("answer", item < correct)));
+            version = accepted.stateVersion();
+            if (item < 19) version = navigation.next(new NavigationService.NextCommand(start.attemptId(), version,
+                    view.navigation().version(), CommandReceipt.Key.from(UUID.randomUUID().toString()), null)).stateVersion();
+        }
+        var submission = submissions.submit(new AttemptSubmissionService.Command(start.attemptId(), version, true,
+                CommandReceipt.Key.from(UUID.randomUUID().toString())));
+        return submission.submissionId();
+    }
+
+    private void releaseFormalGrade(AssignmentPublication.Result publication,
+            uk.gegc.quizmaker.features.result.domain.model.AutomaticResult grade) {
+        scheduledRelease.register(grade.submissionId(), grade.id(),
+                publication.captured().snapshot().definition().policy().formalExam().release().configurationId());
+        clock.at(formalClose());
+        assertThat(scheduledRelease.execute(grade.submissionId()).outcome()).isEqualTo(ScheduledResultReleaseService.Outcome.RELEASED);
+    }
+
     @Test void rosteredLearnerResumesCapturedExamAfterRepublicationAndRevokeThenSeesOnlyReleasedScore() {
         var anna = formalParticipant();
         var roster = List.of(anna.id());
@@ -2448,6 +3086,12 @@ class AttemptStartMySqlIntegrationTest {
 
     private AssignmentPublication.Result formalDraft(UUID revision, List<UUID> roster, long limit, long cooldown,
             AssignmentPublication.Result previous, Scope scope, Capacity capacity) {
+        return formalDraft(revision, roster, limit, cooldown, previous, scope, capacity, null, null);
+    }
+
+    private AssignmentPublication.Result formalDraft(UUID revision, List<UUID> roster, long limit, long cooldown,
+            AssignmentPublication.Result previous, Scope scope, Capacity capacity,
+            Boolean earlyScore, FormalExamPolicy.CertificateTerms certificate) {
         UUID release = sql.query("""
                 SELECT BIN_TO_UUID(id) FROM result_release_configurations
                 WHERE quiz_id=UUID_TO_BIN(?) AND revision_id=UUID_TO_BIN(?) AND publication_version=1
@@ -2463,7 +3107,7 @@ class AttemptStartMySqlIntegrationTest {
         }
         if (previous == null) grant(ownerId, "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH");
         var definition = new Definition(revision, 1, new PolicyReference(1, FormalExamPolicy.REFERENCE,
-                FormalExamPolicy.draft(limit, cooldown, "UTC", release, null)),
+                FormalExamPolicy.draft(limit, cooldown, "UTC", release, null, earlyScore, certificate)),
                 new Audience(1, AudienceKind.ROSTER, UUID.randomUUID(), roster),
                 new Availability(StartClock.INITIAL, formalClose()), capacity,
                 new GuestAccess(false, DisplayNameRequirement.NONE, EmailRequirement.NONE));
@@ -2588,21 +3232,27 @@ class AttemptStartMySqlIntegrationTest {
     }
 
     private static void awaitAssignmentLock(String table, Future<?> waiter) throws Exception {
+        awaitAssignmentLocks(table, List.of(waiter));
+    }
+
+    private static void awaitAssignmentLocks(String table, List<Future<?>> waiters) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
         do {
-            if (waiter.isDone()) {
-                waiter.get();
-                fail("The contender finished before reaching the expected database lock");
+            for (var waiter : waiters) {
+                if (waiter.isDone()) {
+                    waiter.get();
+                    fail("The contender finished before reaching the expected database lock");
+                }
             }
             Integer waiting = admin.queryForObject("""
-                    SELECT COUNT(*) FROM performance_schema.data_lock_waits w
+                    SELECT COUNT(DISTINCT w.REQUESTING_ENGINE_TRANSACTION_ID) FROM performance_schema.data_lock_waits w
                     JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
                     WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME=?
                     """, Integer.class, SCHEMA, table);
-            if (waiting != null && waiting > 0) return;
+            if (waiting != null && waiting >= waiters.size()) return;
             Thread.sleep(20);
         } while (System.nanoTime() < deadline);
-        fail("No database lock wait observed for " + table);
+        fail("Expected " + waiters.size() + " distinct database lock waiters for " + table);
     }
 
     @Test void freshStartUsesCurrentPublicationWhileCommittedReplayKeepsOriginalAfterDraftEditAndRepublish() {
@@ -4631,11 +5281,12 @@ class AttemptStartMySqlIntegrationTest {
 
     @Autowired org.springframework.beans.factory.ObjectProvider<uk.gegc.quizmaker.features.attempt.application.AssignedCompletionActivityService> assignedActivities;
     @Autowired org.springframework.beans.factory.ObjectProvider<uk.gegc.quizmaker.features.attempt.domain.repository.AssignedActivityNoticeRepository> assignedNotices;
+    @Autowired org.springframework.beans.factory.ObjectProvider<uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService> formalOpportunities;
 
     private AttemptStartService withGate(AttemptAllowanceService gate, Clock at) {
         return new AttemptStartServiceImpl(identity, sources, presets, policies, snapshots, contracts, selector, materializer, subjects, lifecycle, trace,
                 new CommandReceiptServiceImpl(new JdbcCommandReceiptRepository(new NamedParameterJdbcTemplate(source)), manager, at, metrics),
-                metrics, new JdbcNavigationRepository(new NamedParameterJdbcTemplate(source)), gate, timing, new JdbcUngradedActivityRepository(new NamedParameterJdbcTemplate(source)), manager, practiceLanguages, assignmentStartContexts, sectionedStarts, branchStarts, scenarioFlow, assignedActivities, assignedNotices);
+                metrics, new JdbcNavigationRepository(new NamedParameterJdbcTemplate(source)), gate, timing, new JdbcUngradedActivityRepository(new NamedParameterJdbcTemplate(source)), manager, practiceLanguages, assignmentStartContexts, sectionedStarts, branchStarts, scenarioFlow, assignedActivities, assignedNotices, formalOpportunities);
     }
 
     private AttemptStartService randomStarts() {
@@ -4645,7 +5296,7 @@ class AttemptStartMySqlIntegrationTest {
     private AttemptStartService withSelector(QuestionSelectionService configured) {
         var receipt = new CommandReceiptServiceImpl(new JdbcCommandReceiptRepository(new NamedParameterJdbcTemplate(source)), manager, clock, metrics);
         return new AttemptStartServiceImpl(identity, sources, presets, policies, snapshots, contracts, configured, materializer,
-                subjects, lifecycle, trace, receipt, metrics, new JdbcNavigationRepository(new NamedParameterJdbcTemplate(source)), allowance, timing, new JdbcUngradedActivityRepository(new NamedParameterJdbcTemplate(source)), manager, practiceLanguages, assignmentStartContexts, sectionedStarts, branchStarts, scenarioFlow, assignedActivities, assignedNotices);
+                subjects, lifecycle, trace, receipt, metrics, new JdbcNavigationRepository(new NamedParameterJdbcTemplate(source)), allowance, timing, new JdbcUngradedActivityRepository(new NamedParameterJdbcTemplate(source)), manager, practiceLanguages, assignmentStartContexts, sectionedStarts, branchStarts, scenarioFlow, assignedActivities, assignedNotices, formalOpportunities);
     }
     private static AttemptStartService.Command selected(AttemptStartService.Command c, Configuration selection) {
         return new AttemptStartService.Command(c.version(), c.quizId(), c.content(), c.publicationVersion(), c.key(), c.preset(),
@@ -4661,7 +5312,7 @@ class AttemptStartMySqlIntegrationTest {
     private AttemptStartService restarted() {
         var receipt = new CommandReceiptServiceImpl(new JdbcCommandReceiptRepository(new NamedParameterJdbcTemplate(source)), manager, clock, metrics);
         return new AttemptStartServiceImpl(identity, sources, presets, policies, snapshots, contracts, selector, materializer,
-                subjects, lifecycle, trace, receipt, metrics, new JdbcNavigationRepository(new NamedParameterJdbcTemplate(source)), allowance, timing, new JdbcUngradedActivityRepository(new NamedParameterJdbcTemplate(source)), manager, practiceLanguages, assignmentStartContexts, sectionedStarts, branchStarts, scenarioFlow, assignedActivities, assignedNotices);
+                subjects, lifecycle, trace, receipt, metrics, new JdbcNavigationRepository(new NamedParameterJdbcTemplate(source)), allowance, timing, new JdbcUngradedActivityRepository(new NamedParameterJdbcTemplate(source)), manager, practiceLanguages, assignmentStartContexts, sectionedStarts, branchStarts, scenarioFlow, assignedActivities, assignedNotices, formalOpportunities);
     }
     private Object raced(AttemptStartService.Command command, int isolation) {
         authenticate(username);

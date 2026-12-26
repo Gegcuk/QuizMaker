@@ -124,7 +124,10 @@ public interface AttemptStartService {
 
     record AssignedScenarioStart(Result result, java.time.Instant deadline) { }
 
-    record AssignmentCommand(int version, Reference publication, Key key) {
+    record AssignmentCommand(int version, Reference publication, Key key, UUID riskOfferId) {
+        public AssignmentCommand(int version, Reference publication, Key key) {
+            this(version, publication, key, null);
+        }
         @Override public String toString() { return "AssignmentStartCommand[redacted]"; }
     }
 

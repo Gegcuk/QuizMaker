@@ -68,8 +68,8 @@ public class FormalExamResultWorkImpl implements FormalExamResultWork {
             // Each worker owns its commit. The intent remains discoverable until registration
             // commits, including across a restart after grading or a lost acknowledgement.
             var result = grades.finalizeSubmission(cursor.submissionId());
-            releases.registerFormalExam(cursor.submissionId(), result.id());
-            outcome = "registered";
+            if (cursor.scheduled()) releases.registerFormalExam(cursor.submissionId(), result.id());
+            outcome = cursor.scheduled() ? "registered" : "graded";
         } catch (AutomaticResultException failure) {
             outcome = failure.reason().name().toLowerCase(Locale.ROOT);
         } catch (ResultReleaseException failure) {

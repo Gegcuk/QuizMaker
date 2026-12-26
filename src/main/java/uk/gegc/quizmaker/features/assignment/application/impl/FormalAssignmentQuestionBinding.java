@@ -33,7 +33,7 @@ public final class FormalAssignmentQuestionBinding {
 
     void bind(Definition definition) {
         var exam = definition.policy().formalExam();
-        if (exam == null || !exam.supportsD38()) return;
+        if (exam == null || !exam.supportsParticipantStart()) return;
         var source = publications.formalSource(definition.quizRevisionId()).orElseThrow(FormalAssignmentQuestionBinding::invalidBank);
         var revision = revisions.findById(source.contentOwnerId(), definition.quizRevisionId())
                 .orElseThrow(FormalAssignmentQuestionBinding::invalidBank);

@@ -1,5 +1,57 @@
 # QuizMaker Testing Guide
 
+## Formal exam opportunity and early score (#836)
+
+An omitted or false `formalExam.earlyScore` leaves the current total private until the official
+release is available. An explicit true applies to the authenticated learner's own total in
+`GET /api/v2/attempts/assignments/{assignmentId}/formal/opportunity`, including ordinary formal
+exams without certificates. The official release still follows its saved rule and the exam close.
+Early score access provides no item review, class visibility, pass/fail field or release notification.
+
+Optional `formalExam.certificate` settings capture the completion mode, positive first-start window
+in seconds, risk-retake availability and any certificate date and approval requirement. The author
+publishes these settings before the first start or adjustment. Each learner's opportunity captures
+the exact assignment publication and starts its window at the first committed start. Certificate
+retakes reuse the learner's saved question occurrence selection to keep scores comparable across
+retries and seed-key changes. An assignment extension cannot move an active attempt past the
+certificate window or accepted risk deadline. Existing formal exams keep their previous start contract.
+
+`POST .../formal/opportunity/risk-offers` requires the early score opt-in and a certificate policy
+that permits risk retakes. Display the returned current total, deadline and the consequence that a
+valid lower score replaces it. After explicit consent, send `riskOfferId` to the formal start with
+an idempotency key. `POST .../formal/opportunity/finalize` uses a UUID idempotency key and closes
+remaining starts once the learner chooses to finish. The proof consumed by the future issuer checks
+the selected result version, official release, completion and all configured certificate gates in
+the consuming transaction. A submitted attempt still blocks proof while its result can change
+selection. A risk commitment must settle through its result or a recorded authorized cancellation.
+Automatic completion uses the authoritative passing grade even when the participant cannot see
+the score. A retry stays blocked while the grade is missing from the admission read, including
+when grading commits between that read and the outcome query. Score visibility and certificate
+proof retain their independent checks.
+
+Before official `PASS_FAIL` disclosure, the opportunity response omits the closure reason,
+finalization time and any action hint that would reveal a hidden outcome. A deadline or exhausted
+attempt allowance can still make `canContinue` false independently. An explicit learner
+finalization remains visible. The HTTP regression compares the complete JSON for passing and
+failing learners with the same schedule and attempt allowance, including just before release.
+When attempts are exhausted and pass/fail remains private, `POST .../finalize` returns the same
+`409 START_CONFLICT` for both grades without recording a manual finalization. An exact replay
+of a previously confirmed finalization still succeeds. The MySQL HTTP tests check the problem
+body, committed closure and idempotency key.
+
+Cold opportunity reads prepare missing projections in bounded SQL batches. The query-count
+regression measures server-side SELECTs for one and four released results, then repeats the same
+reads after projection. The concurrency regression holds an actual MySQL result-scope lock and
+verifies that two distinct transactions are waiting before allowing proof, correction or
+invalidation to proceed.
+
+Run the focused MySQL and HTTP tests before the canonical verification gate.
+
+```shell
+./mvnw -o test '-Dtest=AttemptStartMySqlIntegrationTest#formalEarlyScoreIsAnExplicitOptInEvenWithoutCertificates+realCertificateRetakesKeepTheComparableFormAndRestoreOnlyTheCurrentRiskPredecessor+certificateFinalizeAndStartSerializeOnTheRealAllowanceGuard+certificateProofRequiresCurrentApprovalAndOfficialReleaseEvenWithAnEarlyScore+automaticExamSuccessClosesAllStartsRegardlessOfEarlyScoreVisibility+certificateProofWaitsForACompletedOrdinaryOrRiskRetakeToBeGradedAndPublished+certificateProofRestoresThePredecessorAfterCommittedAndReplayedTechnicalCancellation+firstFormalReadBatchesSqlAcrossMultipleReleasedResults+certificateProofSerializesWithConcurrentCorrectionAndTechnicalInvalidation,ResponseAcceptanceOpenApiTest,AssignmentDraftOpenApiTest'
+./mvnw -o test '-Dtest=AttemptStartMySqlIntegrationTest#automaticExamStartCannotRaceWithAPassingGrade+formalOpportunityHttpWaitsForOfficialPassFailDisclosure+formalFinalizeHttp*'
+```
+
 ## Author publication to first Learning review (#1082, stage 1)
 
 Use JDK 17, the offline test environment and disposable MySQL. Run the scoped

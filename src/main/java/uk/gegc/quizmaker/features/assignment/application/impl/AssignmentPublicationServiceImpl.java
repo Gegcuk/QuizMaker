@@ -136,6 +136,10 @@ public class AssignmentPublicationServiceImpl implements AssignmentPublicationSe
                 }
                 formal.verifyAttemptTerms(head.assignmentId(),
                         previous == null ? null : previous.definition().policy().formalExam(), definition.policy().formalExam());
+                var priorExam = previous == null ? null : previous.definition().policy().formalExam();
+                if (priorExam != null && priorExam.certificate() != null && repository.attemptPolicyFixed(head.assignmentId())) {
+                    throw new AssignmentPublicationException(FormalFinding.ATTEMPT_POLICY_FIXED);
+                }
                 int number = previous == null ? 1 : Math.addExact(previous.version(), 1);
                 published=new Captured(new Snapshot(UUID.randomUUID(),head.assignmentId(),number,1,Status.PUBLISHED,
                         head.ownerId(),head.scope(),formal.bind(definition, head.scope()),now),labels);

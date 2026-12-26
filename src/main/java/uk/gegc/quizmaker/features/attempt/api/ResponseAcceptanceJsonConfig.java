@@ -68,6 +68,7 @@ public class ResponseAcceptanceJsonConfig implements WebMvcConfigurer {
                             || type.hasRawClass(PublicPracticeStartController.PublicPracticeStartRequest.class)
                             || type.hasRawClass(AssignedScenarioStartController.Request.class)
                             || type.hasRawClass(FormalExamStartController.Request.class)
+                            || type.hasRawClass(FormalExamOpportunityController.Publication.class)
                             || type.hasRawClass(CompletionActivityStartController.StartRequest.class)
                             || type.hasRawClass(AssignedCompletionActivityController.PreviewRequest.class)
                             || type.hasRawClass(AssignedCompletionActivityController.StartRequest.class)
@@ -99,6 +100,7 @@ public class ResponseAcceptanceJsonConfig implements WebMvcConfigurer {
                 || type == SubmitSectionRequest.class || type == ContinueSectionRequest.class
                 || type == PublicPracticeStartController.PublicPracticeStartRequest.class
                 || type == AssignedScenarioStartController.Request.class || type == FormalExamStartController.Request.class
+                || type == FormalExamOpportunityController.Publication.class
                 || type == CompletionActivityStartController.StartRequest.class
                 || type == AssignedCompletionActivityController.PreviewRequest.class || type == AssignedCompletionActivityController.StartRequest.class;
     }

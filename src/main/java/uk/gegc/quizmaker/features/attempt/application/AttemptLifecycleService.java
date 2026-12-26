@@ -17,6 +17,9 @@ public interface AttemptLifecycleService {
     /** Creates only CREATED/NOT_STARTED at row version zero; duplicate IDs conflict. */
     LifecycleState initialize(UUID attemptId);
 
+    /** Canonical timed start using the server timestamp already captured for its policy window. */
+    LifecycleState initializeAt(UUID attemptId, Instant startedAt);
+
     /** Creates an ungraded state inside the caller's transaction that also binds its activity policy. */
     LifecycleState initializeUngraded(UUID attemptId);
 
@@ -35,6 +38,9 @@ public interface AttemptLifecycleService {
      * unknown commit outcome: reconcile by a fresh read; #599 owns command replay identity.
      */
     LifecycleState save(UUID attemptId, long expectedVersion, State next);
+
+    /** Moves a newly initialized attempt to IN_PROGRESS at the same captured start instant. */
+    LifecycleState startAt(UUID attemptId, State next, Instant startedAt);
 
     /** Joins the terminal transaction whose caller uses the same instant to finalize responses. */
     LifecycleState submitAt(UUID attemptId, long expectedVersion, State next, Instant submittedAt);

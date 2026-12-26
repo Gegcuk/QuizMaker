@@ -20,12 +20,20 @@ record CapturedResultRelease(ResultRelease release, Optional<ReleaseConfiguratio
         var found = releases.find(resultId);
         if (found.isEmpty()) return Optional.empty();
         var release = found.get();
+        require(!release.manual() || scheduled.isEmpty(), CORRUPT);
+        var manual = release.manual() ? releases.manualRule(resultId) : Optional.<ReleaseConfiguration>empty();
+        return validate(release, gradedAt, scheduled, manual, assignmentBound);
+    }
+
+    static Optional<CapturedResultRelease> validate(ResultRelease release, Instant gradedAt,
+            Optional<ReleaseConfiguration> scheduled, Optional<ReleaseConfiguration> manual,
+            BooleanSupplier assignmentBound) {
         require(!release.releasedAt().isBefore(gradedAt), CORRUPT);
         if (scheduled.isPresent()) require(!release.releasedAt().isBefore(scheduled.get().schedule().instant()), CORRUPT);
         var formal = scheduled;
         if (release.manual()) {
             require(scheduled.isEmpty(), CORRUPT);
-            formal = Optional.of(releases.manualRule(resultId).orElseThrow(() -> new ResultReleaseException(CORRUPT)));
+            formal = Optional.of(manual.orElseThrow(() -> new ResultReleaseException(CORRUPT)));
         }
         // Assignment results need the rule captured by the matching formal release.
         if (formal.isEmpty() && assignmentBound.getAsBoolean()) return Optional.empty();

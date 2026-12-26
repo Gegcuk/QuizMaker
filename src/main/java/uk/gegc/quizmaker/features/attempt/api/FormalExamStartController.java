@@ -46,10 +46,12 @@ public class FormalExamStartController {
     @PostMapping(value = "/{assignmentId}/formal", consumes = "application/json", produces = "application/json")
     @Operation(operationId = "startFormalExamAttempt", summary = "Start or recover an assigned formal exam",
             description = """
-                    Online D38 only. Requires current ATTEMPT_CREATE for the exact assignment and captured roster,
+                    Online only. Requires current ATTEMPT_CREATE for the exact assignment and captured roster,
                     including current organization membership where applicable. The saved publication supplies the form,
-                    one personal attempt, timer, and scheduled score and pass/fail release. Read the participant view
-                    for the saved deadline and current state. No client policy or timing overrides are accepted.
+                    personal allowance, timer and result release. Read the participant view
+                    for the saved deadline and current state. For a certificate exam, check the opportunity before
+                    starting. To accept the disclosed risk of replacing the selected score, send its server-issued
+                    riskOfferId. Omitting it starts an ordinary attempt. No client policy or timing overrides are accepted.
                     Fresh starts also require current ATTEMPT_READ for that scope, the current publication and an open
                     window. Repeat the original key and body after a lost acknowledgement. With current start access,
                     exact replay works during a new-start pause
@@ -85,13 +87,17 @@ public class FormalExamStartController {
             @Valid @RequestBody Request request) {
         var result = starts.startFormalExam(new AssignmentCommand(1,
                 new Reference(assignmentId, request.publicationId(), request.publicationNumber()),
-                AssignmentStartKey.parse(keys)), newStartsEnabled);
+                AssignmentStartKey.parse(keys), request.riskOfferId()), newStartsEnabled);
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(new Acknowledgement(result.attemptId(),
                 result.formId(), result.quizRevisionId(), result.stateVersion(), result.replayed(), result.warning()));
     }
 
     @Schema(name = "FormalExamStartRequest", additionalProperties = Schema.AdditionalPropertiesValue.FALSE)
-    public record Request(@NotNull UUID publicationId, @NotNull @Positive Integer publicationNumber) {
+    public record Request(@NotNull UUID publicationId, @NotNull @Positive Integer publicationNumber,
+                          @Schema(description = "Explicit acceptance of the currently disclosed risk offer.") UUID riskOfferId) {
+        public Request(UUID publicationId, Integer publicationNumber) {
+            this(publicationId, publicationNumber, null);
+        }
         @Override public String toString() { return "FormalExamStartRequest[redacted]"; }
     }
 
