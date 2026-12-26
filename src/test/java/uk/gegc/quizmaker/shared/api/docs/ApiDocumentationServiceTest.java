@@ -18,6 +18,17 @@ class ApiDocumentationServiceTest {
     }
 
     @Test
+    void accommodationDiscoveryRequiresAssignmentsAndGrantCommands() {
+        var draftsOnly = new ApiDocumentationService(false, "true", "false", "false", false, false, false, false, false,
+                "false", "false");
+        var grantsWithoutDrafts = new ApiDocumentationService(false, "false", "false", "true", false, false, false, false,
+                false, "false", "false");
+        for (var gated : java.util.List.of(service, draftsOnly, grantsWithoutDrafts)) {
+            assertThat(gated.listGroups()).extracting(ApiGroupSummary::group).doesNotContain("accommodations");
+        }
+    }
+
+    @Test
     @DisplayName("API discovery lists the media OpenAPI group")
     void listGroups_includesMediaContract() {
         ApiGroupSummary media = service.listGroups().stream()

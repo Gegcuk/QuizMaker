@@ -5645,6 +5645,40 @@ and different counts of committed starts. The publication suite covers the
 separately written adjustment marker. Run the complete four-worker clean
 verification on the final source inputs.
 
+### Exam accommodation grant commands (#563)
+
+`ASSIGNMENT_MANAGE_ACCOMMODATIONS` must be resolved by the installation's scoped
+assignment authority. Both `quizmaker.assignments.drafts-enabled` and
+`quizmaker.assignments.accommodation-grants-enabled` are required for the
+`accommodations` HTTP group. An enabled test installation uses a fixture
+authority bound to the exam and its roster.
+
+Create binds the current published assignment and exact quiz revision to the
+eligible learner. Supersede and revoke address the same grant and expect its
+current version. `GRANTED` is the recorded state. The effective interval starts
+inclusively and ends exclusively, and the saved exam close still limits when
+new terms can apply. A revocation can preserve the history of a previous
+publication. The response acknowledges one committed version. An exact retry
+returns that version after current permission and membership checks.
+
+The writer locks the same assignment and learner guard as formal admission.
+Reading the committed grants and applying them to a new start belongs to #565.
+Grant metadata retains its assignment and publication binding for the A31
+retention executor in #1050. HTTP queries and access auditing belong to #640.
+
+Run against disposable MySQL with JDK 17 and the offline test configuration.
+
+```sh
+./mvnw -o test '-Dtest=QuizPublicationHttpMySqlIntegrationTest#accommodationCommands*,AccommodationOverlayResolverTest'
+```
+
+The HTTP suite checks applied and replayed command versions, missing authority,
+loss of membership, strict input, and the grouped OpenAPI contract. A fault
+after the grant and audit writes proves that both roll back and the original
+key can be retried. The race waits for two connections at the real learner
+guard while a grant for a different learner commits. The stale replacement
+returns a conflict and the exact revocation replay returns the winning receipt.
+
 ### Formal exam attempt adjustments (#1071)
 
 Use JDK 17, disposable MySQL and the offline test environment.
