@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.shared.api.docs;
 
 import org.springframework.stereotype.Component;
+import uk.gegc.quizmaker.features.assignment.api.AssignmentAccommodationController;
 import uk.gegc.quizmaker.features.assignment.api.AssignmentDraftController;
 import uk.gegc.quizmaker.features.assignment.api.AssignmentPublishController;
 import uk.gegc.quizmaker.features.attempt.config.OfflineDraftReplayProperties;
@@ -130,7 +131,7 @@ public class ApiDocumentationService {
 
     private final List<ApiGroupSummary> visibleGroups;
 
-    public ApiDocumentationService() { this(false, "false", "false", false, false, false, false, false, "false", "false"); }
+    public ApiDocumentationService() { this(false, "false", "false", "false", false, false, false, false, false, "false", "false"); }
 
     @org.springframework.beans.factory.annotation.Autowired
     public ApiDocumentationService(
@@ -139,6 +140,8 @@ public class ApiDocumentationService {
                     + AssignmentDraftController.ENABLED_PROPERTY + ":false}") String assignmentDraftsEnabled,
             @org.springframework.beans.factory.annotation.Value("${"
                     + AssignmentPublishController.ENABLED_PROPERTY + ":false}") String assignmentPublicationEnabled,
+            @org.springframework.beans.factory.annotation.Value("${"
+                    + AssignmentAccommodationController.ENABLED_PROPERTY + ":false}") String accommodationGrantsEnabled,
             @org.springframework.beans.factory.annotation.Value("${"
                     + OfflineDraftReplayProperties.ENABLED + ":false}") boolean offlineDraftReplayEnabled,
             @org.springframework.beans.factory.annotation.Value("${"
@@ -188,6 +191,10 @@ public class ApiDocumentationService {
             groups.add(ApiGroupSummary.of("assignments", "Assignments",
                     publicationEnabled ? description + ", and publish immutable assignment versions" : description,
                     "📝", 3));
+            if ("true".equalsIgnoreCase(accommodationGrantsEnabled)) {
+                groups.add(ApiGroupSummary.of("accommodations", "Exam Accommodations",
+                        "Grant, supersede, and revoke scoped exam accommodations", "⏱️", 5));
+            }
         }
         visibleGroups = List.copyOf(groups);
     }

@@ -160,6 +160,7 @@ import static uk.gegc.quizmaker.features.attempt.api.ParticipantAttemptViewOpenA
         "stripe.price-small=", "stripe.price-medium=", "stripe.price-large=",
         "quizmaker.assignments.drafts-enabled=true", "quizmaker.assignments.publication-enabled=true",
         "quizmaker.assignments.deadline-extensions-enabled=true", "quizmaker.assignments.attempt-adjustments-enabled=true",
+        "quizmaker.assignments.accommodation-grants-enabled=true",
         "quizmaker.results.release-configuration-enabled=true",
         "quizmaker.attempts.formal-exam-flow-enabled=true", "quizmaker.attempts.formal-exam-start-enabled=true",
         "quizmaker.attempts.formal-exam-results-enabled=true", "quizmaker.attempts.formal-exam-result-batch-size=10",
@@ -5445,6 +5446,319 @@ class QuizPublicationHttpMySqlIntegrationTest {
         assertThat(body(request(null, get("/api/v1/api-summary"), null), 200).toString()).contains("/v3/api-docs/assignments");
     }
 
+    @Test
+    void accommodationCommandsBindTheExactPublicationAndRecheckAuthorityOnReplay() throws Exception {
+        var teacher = accommodationManager();
+        var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var outsider = persona("ASSIGNMENT_MANAGE_ACCOMMODATIONS");
+        var exam = publishFormalExam(teacher, List.of(learner), 0);
+        var path = accommodationPath(exam);
+        var input = accommodationGrant(exam, learner);
+        var key = UUID.randomUUID();
+        try {
+            CLOCK.at(exam.close().minusSeconds(7200));
+            expect(command(null, path, key, input), 401);
+            expect(command(outsider, path, key, input), 404);
+            expect(command(teacher, path, key, input.deepCopy().put("learnerId", outsider.id().toString())), 404);
+            expect(command(teacher, path, key, input.deepCopy().put("expectedVersion", exam.version() + 1)), 409);
+            expect(command(teacher, path, key, input.deepCopy().put("expiresAt", input.path("effectiveFrom").asText())), 400);
+            expect(command(teacher, path, key, input.deepCopy().put("effectiveFrom", exam.close().toString())
+                    .put("expiresAt", exam.close().plusSeconds(60).toString())), 422);
+            var rejected = body(command(teacher, path, key, input.deepCopy().put("notes", "private-do-not-store")), 400);
+            assertThat(rejected.toString()).doesNotContain("private-do-not-store");
+            assertThat(accommodationVersions(exam)).isZero();
+
+            var first = body(command(teacher, path, key, input), 200);
+            var grant = uuid(first, "grantId");
+            assertThat(first.path("version").asLong()).isOne();
+            assertThat(first.path("state").asText()).isEqualTo("GRANTED");
+            assertThat(first.size()).isEqualTo(3);
+            assertThat(body(command(teacher, path, key, input), 200)).isEqualTo(first);
+            expect(command(teacher, path, key, input.deepCopy().put("code", "EXTRA_TIME_100")), 409);
+            expect(command(teacher, path, UUID.randomUUID(), input), 409);
+            expect(command(outsider, path + "/" + grant + "/revoke", UUID.randomUUID(), accommodationRevoke(1)), 404);
+
+            var supersede = path + "/" + grant + "/supersede";
+            var replacement = accommodationReplacement(exam);
+            var replaced = body(command(teacher, supersede, UUID.randomUUID(), replacement), 200);
+            assertThat(uuid(replaced, "grantId")).isEqualTo(grant);
+            assertThat(replaced.path("version").asLong()).isEqualTo(2);
+            var revokePath = path + "/" + grant + "/revoke";
+            expect(command(teacher, revokePath, UUID.randomUUID(), accommodationRevoke(1)), 409);
+            var revokeKey = UUID.randomUUID();
+            var revoked = body(command(teacher, revokePath, revokeKey, accommodationRevoke(2)), 200);
+            assertThat(revoked.path("version").asLong()).isEqualTo(3);
+            assertThat(revoked.path("state").asText()).isEqualTo("REVOKED");
+            assertThat(body(command(teacher, revokePath, revokeKey, accommodationRevoke(2)), 200)).isEqualTo(revoked);
+            expect(command(teacher, revokePath, UUID.randomUUID(), accommodationRevoke(3)), 409);
+            assertThat(body(command(teacher, path, key, input), 200)).isEqualTo(first);
+
+            assertThat(sql.queryForList("""
+                    SELECT CONCAT(grant_version, ':', operation, ':', overlay_code) FROM assignment_accommodation_grant_versions
+                    WHERE assignment_id=UUID_TO_BIN(?) AND publication_id=UUID_TO_BIN(?) AND quiz_revision_id=UUID_TO_BIN(?)
+                      AND learner_id=UUID_TO_BIN(?) AND actor_id=UUID_TO_BIN(?) AND organization_id IS NULL
+                    ORDER BY grant_version
+                    """, String.class, exam.assignment().toString(), exam.launch().path("publicationId").asText(),
+                    exam.revision().toString(), learner.id().toString(), teacher.id().toString()))
+                    .containsExactly("1:GRANT:EXTRA_TIME_50", "2:SUPERSEDE:EXTRA_TIME_25", "3:REVOKE:EXTRA_TIME_25");
+            assertThat(sql.queryForObject("""
+                    SELECT COUNT(*) FROM execution_audit_fact WHERE resource_id=UUID_TO_BIN(?)
+                      AND operation='CHANGE_ACCOMMODATION' AND resource_type='ACCOMMODATION'
+                    """, Long.class, grant.toString())).isEqualTo(3);
+            assertThat(formalLearnerBindings(exam, learner)).isZero();
+            assertThat(allowanceAdjustmentCount(exam)).isZero();
+            assertThat(sql.update("""
+                    UPDATE fixture_scenario_assignment SET current_access=FALSE
+                    WHERE assignment_id=UUID_TO_BIN(?) AND member_id=UUID_TO_BIN(?)
+                    """, exam.assignment().toString(), learner.id().toString())).isOne();
+            expect(command(teacher, path, key, input), 404);
+            assertThat(sql.update("""
+                    DELETE rp FROM role_permissions rp JOIN permissions p ON p.permission_id=rp.permission_id
+                    JOIN user_roles ur ON ur.role_id=rp.role_id
+                    WHERE ur.user_id=UUID_TO_BIN(?) AND p.permission_name='ASSIGNMENT_MANAGE_ACCOMMODATIONS'
+                    """, teacher.id().toString())).isOne();
+            assertThat(sql.update("""
+                    UPDATE fixture_scenario_assignment SET teacher=UUID_TO_BIN(?)
+                    WHERE assignment_id=UUID_TO_BIN(?) AND teacher=UUID_TO_BIN(?)
+                    """, outsider.id().toString(), exam.assignment().toString(), teacher.id().toString())).isOne();
+            expect(command(teacher, path, key, input), 404);
+            assertThat(sql.update("""
+                    UPDATE fixture_scenario_assignment SET teacher=UUID_TO_BIN(?), current_access=TRUE
+                    WHERE assignment_id=UUID_TO_BIN(?) AND teacher=UUID_TO_BIN(?)
+                    """, teacher.id().toString(), exam.assignment().toString(), outsider.id().toString())).isOne();
+            expect(command(teacher, path, key, input), 403);
+            assertThat(accommodationVersions(exam)).isEqualTo(3);
+        } finally {
+            CLOCK.at(null);
+        }
+    }
+
+    @Test
+    void accommodationCommandsRequireGrantWindowsToOverlapExamOpening() throws Exception {
+        var teacher = accommodationManager();
+        var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var opens = Instant.now().truncatedTo(ChronoUnit.SECONDS).plusSeconds(120);
+        var exam = publishFormalExam(teacher, List.of(learner), 0, opens);
+        var path = accommodationPath(exam);
+        var starts = opens.minusSeconds(120).toString();
+        var input = accommodationGrant(exam, learner).put("effectiveFrom", starts)
+                .put("expiresAt", opens.plusSeconds(60).toString());
+        var grantKey = UUID.randomUUID();
+        try {
+            CLOCK.at(opens.minusSeconds(180));
+            for (var expiry : List.of(opens.minusSeconds(60), opens)) {
+                var key = UUID.randomUUID();
+                expect(command(teacher, path, key, input.deepCopy().put("expiresAt", expiry.toString())), 422);
+                assertThat(fresh(() -> adjustmentAuditCount(key))).isZero();
+            }
+            assertThat(fresh(() -> accommodationVersions(exam))).isZero();
+
+            var granted = body(command(teacher, path, grantKey, input), 200);
+            var grant = uuid(granted, "grantId");
+            var grantPath = path + "/" + grant;
+            var replacement = accommodationReplacement(exam).put("effectiveFrom", starts)
+                    .put("expiresAt", opens.plusSeconds(60).toString());
+            for (var expiry : List.of(opens.minusSeconds(60), opens)) {
+                var key = UUID.randomUUID();
+                expect(command(teacher, grantPath + "/supersede", key,
+                        replacement.deepCopy().put("expiresAt", expiry.toString())), 422);
+                assertThat(fresh(() -> adjustmentAuditCount(key))).isZero();
+            }
+            assertThat(fresh(() -> sql.queryForList("""
+                    SELECT CONCAT(grant_version, ':', overlay_code) FROM assignment_accommodation_grant_versions
+                    WHERE assignment_id=UUID_TO_BIN(?) AND grant_id=UUID_TO_BIN(?)
+                    """, String.class, exam.assignment().toString(), grant.toString()))).containsExactly("1:EXTRA_TIME_50");
+
+            var replacementKey = UUID.randomUUID();
+            var replaced = body(command(teacher, grantPath + "/supersede", replacementKey, replacement), 200);
+            assertThat(replaced.path("version").asLong()).isEqualTo(2);
+            CLOCK.at(opens.plusSeconds(90));
+            assertThat(body(command(teacher, path, grantKey, input), 200)).isEqualTo(granted);
+            assertThat(body(command(teacher, grantPath + "/supersede", replacementKey, replacement), 200)).isEqualTo(replaced);
+            assertThat(body(command(teacher, grantPath + "/revoke", UUID.randomUUID(), accommodationRevoke(2)), 200)
+                    .path("state").asText()).isEqualTo("REVOKED");
+            assertThat(fresh(() -> accommodationVersions(exam))).isEqualTo(3);
+        } finally {
+            CLOCK.at(null);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"DEBUG", "TRACE"})
+    void accommodationCommandsProtectRealGrantIdsInMvcAndAuthenticationDiagnostics(String level) throws Exception {
+        var teacher = accommodationManager();
+        var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var exam = publishFormalExam(teacher, List.of(learner), 0);
+        var path = accommodationPath(exam);
+        var mvcLevel = Level.toLevel(level);
+        try (var dispatcher = new DiagnosticCapture("org.springframework.test.web.servlet.TestDispatcherServlet", mvcLevel);
+             var handler = new DiagnosticCapture("org.springframework.web.method.HandlerMethod", mvcLevel);
+             var responses = new DiagnosticCapture("org.springframework.web.servlet.mvc.method.annotation.HttpEntityMethodProcessor", mvcLevel);
+             var jwt = new DiagnosticCapture("uk.gegc.quizmaker.features.auth.infra.security.JwtAuthenticationFilter", Level.WARN)) {
+            CLOCK.at(exam.close().minusSeconds(7200));
+            var granted = body(command(teacher, path, UUID.randomUUID(), accommodationGrant(exam, learner)), 200);
+            var grant = uuid(granted, "grantId").toString();
+            var grantPath = path + "/" + grant;
+            var replaced = body(command(teacher, path + "/" + grant.toUpperCase(Locale.ROOT) + "/supersede",
+                    UUID.randomUUID(), accommodationReplacement(exam)), 200);
+            assertThat(replaced.path("grantId").asText()).isEqualTo(grant);
+            var conflict = body(command(teacher, grantPath + "/revoke", UUID.randomUUID(), accommodationRevoke(1)), 409);
+            assertThat(conflict.path("instance").asText()).isEqualTo(grantPath + "/revoke");
+            var invalidBearer = "Bearer invalid-accommodation-probe";
+            var unauthorized = body(request(null, post(grantPath + "/revoke").header("Authorization", invalidBearer)
+                    .header("Idempotency-Key", UUID.randomUUID().toString()), accommodationRevoke(2)), 401);
+            assertThat(unauthorized.path("instance").asText()).isEqualTo(grantPath + "/revoke");
+            var revoked = body(command(teacher, grantPath + "/revoke", UUID.randomUUID(), accommodationRevoke(2)), 200);
+            assertThat(revoked.path("state").asText()).isEqualTo("REVOKED");
+
+            expect(request(null, get("/api/v1/auth/me").header("Authorization", invalidBearer), null), 401);
+            expect(request(null, get("/api/v1/health"), null), 200);
+            assertThat(dispatcher.text()).contains("Completed 200 OK");
+            if (mvcLevel == Level.TRACE) assertThat(handler.text()).contains("Arguments: []");
+            assertThat(responses.text()).contains("AccommodationGrantAcknowledgement[redacted]");
+            assertThat(jwt.text()).contains("Invalid access token", "/api/v1/auth/me");
+            assertThat(List.of(dispatcher, handler, responses, jwt).stream()
+                    .noneMatch(capture -> capture.text().toLowerCase(Locale.ROOT).contains(grant)))
+                    .as("The persisted grant ID stays out of DEBUG, TRACE and WARN events").isTrue();
+        } finally {
+            CLOCK.at(null);
+        }
+    }
+
+    @Test
+    void accommodationCommandsRollbackTheWrittenVersionAndAuditTogether() throws Exception {
+        var teacher = accommodationManager();
+        var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var exam = publishFormalExam(teacher, List.of(learner), 0);
+        var path = accommodationPath(exam);
+        var key = UUID.randomUUID();
+        var reached = new java.util.concurrent.atomic.AtomicBoolean();
+        try {
+            CLOCK.at(exam.close().minusSeconds(7200));
+            var input = accommodationGrant(exam, learner);
+            doAnswer(invocation -> {
+                assertThat(accommodationVersions(exam)).isOne();
+                invocation.callRealMethod();
+                assertThat(adjustmentAuditCount(key)).isOne();
+                reached.set(true);
+                throw new ExecutionAuditException(ExecutionAuditException.Reason.UNAVAILABLE);
+            }).when(executionAudit).record(argThat(fact -> fact != null && key.equals(fact.correlationId())));
+            expect(command(teacher, path, key, input), 503);
+            assertThat(reached).isTrue();
+            assertThat(fresh(() -> accommodationVersions(exam))).isZero();
+            assertThat(fresh(() -> adjustmentAuditCount(key))).isZero();
+            doCallRealMethod().when(executionAudit).record(argThat(fact -> fact != null && key.equals(fact.correlationId())));
+
+            var committed = body(command(teacher, path, key, input), 200);
+            assertThat(body(command(teacher, path, key, input), 200)).isEqualTo(committed);
+            assertThat(fresh(() -> accommodationVersions(exam))).isOne();
+            assertThat(fresh(() -> adjustmentAuditCount(key))).isOne();
+        } finally {
+            CLOCK.at(null);
+        }
+    }
+
+    @Test
+    void accommodationCommandsSerializeReplacementAgainstRevocationAndAllowPeerProgress() throws Exception {
+        var teacher = accommodationManager();
+        var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var peer = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var exam = publishFormalExam(teacher, List.of(learner, peer), 0);
+        var path = accommodationPath(exam);
+        var key = UUID.randomUUID();
+        var reached = new CountDownLatch(1);
+        var proceed = new CountDownLatch(1);
+        var holder = new AtomicLong();
+        var workers = Executors.newFixedThreadPool(4);
+        try {
+            CLOCK.at(exam.close().minusSeconds(7200));
+            var first = body(command(teacher, path, UUID.randomUUID(), accommodationGrant(exam, learner)), 200);
+            var grantPath = path + "/" + uuid(first, "grantId");
+            doAnswer(invocation -> {
+                holder.set(sql.queryForObject("SELECT CONNECTION_ID()", Long.class));
+                reached.countDown();
+                assertThat(proceed.await(35, TimeUnit.SECONDS)).isTrue();
+                return invocation.callRealMethod();
+            }).when(executionAudit).record(argThat(fact -> fact != null && key.equals(fact.correlationId())));
+            var revoke = accommodationRevoke(1);
+            var winner = workers.submit(() -> command(teacher, grantPath + "/revoke", key, revoke));
+            assertThat(reached.await(15, TimeUnit.SECONDS)).isTrue();
+            var stale = workers.submit(() -> command(teacher, grantPath + "/supersede", UUID.randomUUID(),
+                    accommodationReplacement(exam)));
+            var replay = workers.submit(() -> command(teacher, grantPath + "/revoke", key, revoke));
+            awaitDeadlineWaiters(holder.get(), "attempt_formal_assignment_allowance_guard", 2);
+            var independent = workers.submit(() -> command(teacher, path, UUID.randomUUID(), accommodationGrant(exam, peer)));
+            assertThat(body(independent.get(12, TimeUnit.SECONDS), 200).path("version").asLong()).isOne();
+            assertThat(fresh(() -> accommodationVersions(exam))).isEqualTo(2);
+
+            proceed.countDown();
+            var revoked = body(winner.get(12, TimeUnit.SECONDS), 200);
+            assertThat(body(replay.get(12, TimeUnit.SECONDS), 200)).isEqualTo(revoked);
+            expect(stale.get(12, TimeUnit.SECONDS), 409);
+            assertThat(revoked.path("state").asText()).isEqualTo("REVOKED");
+            assertThat(revoked.path("version").asLong()).isEqualTo(2);
+            assertThat(fresh(() -> accommodationVersions(exam))).isEqualTo(3);
+            assertThat(fresh(() -> adjustmentAuditCount(key))).isOne();
+        } finally {
+            proceed.countDown();
+            workers.shutdownNow();
+            try { assertThat(workers.awaitTermination(20, TimeUnit.SECONDS)).isTrue(); }
+            finally { CLOCK.at(null); }
+        }
+    }
+
+    @Test
+    void accommodationCommandsHaveOneDiscoverableOpenApiGroup() throws Exception {
+        var spec = body(request(null, get("/v3/api-docs/accommodations"), null), 200);
+        var assignments = body(request(null, get("/v3/api-docs/assignments"), null), 200);
+        var full = body(request(null, get("/v3/api-docs"), null), 200);
+        var base = "/api/v1/assignments/{assignmentId}/accommodation-grants";
+        for (var path : List.of(base, base + "/{grantId}/supersede", base + "/{grantId}/revoke")) {
+            var operation = spec.path("paths").path(path).path("post");
+            var input = operation.at("/requestBody/content/application~1json");
+            assertThat(input.path("examples").size()).as("named request example for %s", path).isOne();
+            assertThat(matchesFormSchema(spec, input.path("schema"), input.path("examples").elements().next().path("value"), 0))
+                    .isTrue();
+            assertThat(operation.at("/responses/200/content/application~1json/schema/$ref").asText())
+                    .endsWith("/AccommodationGrantAcknowledgement");
+            assertThat(operation.at("/responses/409/content/application~1problem+json/schema/$ref").asText())
+                    .endsWith("/ProblemDetail");
+            assertThat(full.path("paths").path(path).path("post").path("operationId")).isEqualTo(operation.path("operationId"));
+            assertThat(assignments.path("paths").has(path)).isFalse();
+        }
+        assertThat(spec.path("paths").size()).isEqualTo(3);
+        assertThat(body(request(null, get("/api/v1/api-summary"), null), 200).toString()).contains("/v3/api-docs/accommodations");
+    }
+
+    private Persona accommodationManager() {
+        return author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH", "ASSIGNMENT_MANAGE_ACCOMMODATIONS");
+    }
+
+    private static String accommodationPath(FormalExam exam) {
+        return "/api/v1/assignments/" + exam.assignment() + "/accommodation-grants";
+    }
+
+    private ObjectNode accommodationGrant(FormalExam exam, Persona learner) {
+        return json.createObjectNode().put("expectedVersion", exam.version()).put("learnerId", learner.id().toString())
+                .put("code", "EXTRA_TIME_50").put("effectiveFrom", exam.close().minusSeconds(5400).toString())
+                .put("expiresAt", exam.close().toString()).put("reason", "APPROVED_ADJUSTMENT");
+    }
+
+    private ObjectNode accommodationReplacement(FormalExam exam) {
+        return json.createObjectNode().put("expectedVersion", 1).put("code", "EXTRA_TIME_25")
+                .put("effectiveFrom", exam.close().minusSeconds(5400).toString())
+                .put("expiresAt", exam.close().toString()).put("reason", "ADMINISTRATIVE_CORRECTION");
+    }
+
+    private ObjectNode accommodationRevoke(long expectedVersion) {
+        return json.createObjectNode().put("expectedVersion", expectedVersion).put("reason", "NO_LONGER_APPLICABLE");
+    }
+
+    private long accommodationVersions(FormalExam exam) {
+        return sql.queryForObject("SELECT COUNT(*) FROM assignment_accommodation_grant_versions WHERE assignment_id=UUID_TO_BIN(?)",
+                Long.class, exam.assignment().toString());
+    }
+
     private UUID startFormal(Persona learner, FormalExam exam) throws Exception {
         return uuid(body(command(learner, exam.startPath(), UUID.randomUUID(), exam.launch()), 200), "attemptId");
     }
@@ -6182,12 +6496,16 @@ class QuizPublicationHttpMySqlIntegrationTest {
     }
 
     private FormalExam publishFormalExam(Persona teacher, List<Persona> roster, long releaseDelay) throws Exception {
+        return publishFormalExam(teacher, roster, releaseDelay, null);
+    }
+
+    private FormalExam publishFormalExam(Persona teacher, List<Persona> roster, long releaseDelay, Instant opens) throws Exception {
         var draft = draft(teacher, 40);
         var revision = uuid(publishBody(teacher, draft.id(), UUID.randomUUID(), 0, draft.questions()), "quizRevisionId");
         var close = Instant.now().truncatedTo(ChronoUnit.SECONDS).plusSeconds(900);
         var release = body(request(teacher, post(API + "/" + draft.id() + "/revisions/" + revision
                 + "/release-configurations"), formalSchedule(close.plusSeconds(releaseDelay))), 200);
-        return publishFormalExam(teacher, roster, revision, close, uuid(release, "id"));
+        return publishFormalExam(teacher, roster, revision, close, uuid(release, "id"), null, opens);
     }
 
     private FormalExam publishFormalExam(Persona teacher, List<Persona> roster, UUID revision, Instant close,
@@ -6197,11 +6515,17 @@ class QuizPublicationHttpMySqlIntegrationTest {
 
     private FormalExam publishFormalExam(Persona teacher, List<Persona> roster, UUID revision, Instant close,
             UUID release, UUID organization) throws Exception {
+        return publishFormalExam(teacher, roster, revision, close, release, organization, null);
+    }
+
+    private FormalExam publishFormalExam(Persona teacher, List<Persona> roster, UUID revision, Instant close,
+            UUID release, UUID organization, Instant opens) throws Exception {
         var assignment = UUID.randomUUID();
         var audience = UUID.randomUUID();
         for (var member : roster) allowScenarioAssignment(assignment, teacher.id(), member.id(), audience, revision, organization);
         var configuration = assignedScenarioDraft(assignment, revision, audience, roster.get(0).id(), close);
         var definition = (ObjectNode) configuration.path("configuration");
+        if (opens != null) ((ObjectNode) definition.path("availability")).put("opensAt", opens.toString());
         if (organization != null) {
             definition.putObject("scope").put("kind", "ORGANIZATION").put("organizationId", organization.toString());
         }

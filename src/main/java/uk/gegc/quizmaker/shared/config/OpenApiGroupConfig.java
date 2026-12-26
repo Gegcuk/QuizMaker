@@ -4,6 +4,7 @@ import org.springdoc.core.models.GroupedOpenApi;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import uk.gegc.quizmaker.features.assignment.api.AssignmentAccommodationController;
 import uk.gegc.quizmaker.features.assignment.api.AssignmentDraftController;
 import uk.gegc.quizmaker.features.recording.api.RecordingStatusController;
 import uk.gegc.quizmaker.features.recording.api.RecordingUploadController;
@@ -92,6 +93,18 @@ public class OpenApiGroupConfig {
                 .group("assignments")
                 .displayName("Assignments")
                 .pathsToMatch("/api/v1/assignments/**")
+                .pathsToExclude("/api/v1/assignments/*/accommodation-grants", "/api/v1/assignments/*/accommodation-grants/**")
+                .build();
+    }
+
+    @Bean
+    @org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(name = {AssignmentDraftController.ENABLED_PROPERTY,
+            AssignmentAccommodationController.ENABLED_PROPERTY}, havingValue = "true")
+    public GroupedOpenApi accommodationsGroup() {
+        return GroupedOpenApi.builder()
+                .group("accommodations")
+                .displayName("Exam Accommodations")
+                .pathsToMatch("/api/v1/assignments/*/accommodation-grants", "/api/v1/assignments/*/accommodation-grants/**")
                 .build();
     }
 

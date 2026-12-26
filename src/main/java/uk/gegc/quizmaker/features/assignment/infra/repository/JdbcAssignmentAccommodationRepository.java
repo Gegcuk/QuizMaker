@@ -1,0 +1,131 @@
+package uk.gegc.quizmaker.features.assignment.infra.repository;
+
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.Optional;
+import java.util.UUID;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Repository;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentAccommodation.Operation;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentAccommodation.ReasonCode;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentAccommodation.Terms;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentAccommodation.Version;
+import uk.gegc.quizmaker.features.assignment.domain.repository.AssignmentAccommodationRepository;
+import uk.gegc.quizmaker.features.attempt.domain.model.resolution.AccommodationOverlay;
+import uk.gegc.quizmaker.features.attempt.domain.model.resolution.AccommodationOverlay.Code;
+import uk.gegc.quizmaker.features.attempt.domain.model.resolution.AccommodationOverlay.Scope;
+
+import static uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException.Reason.CORRUPT;
+import static uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException.require;
+
+@Repository
+public class JdbcAssignmentAccommodationRepository implements AssignmentAccommodationRepository {
+    private static final String VERSION_COLUMNS = """
+            SELECT BIN_TO_UUID(grant_id) grant_id, grant_version, BIN_TO_UUID(publication_id) publication_id,
+                BIN_TO_UUID(quiz_revision_id) quiz_revision_id, BIN_TO_UUID(organization_id) organization_id,
+                BIN_TO_UUID(learner_id) learner_id, overlay_version, overlay_code, operation, effective_from,
+                expires_at, command_fingerprint
+            FROM assignment_accommodation_grant_versions
+            """;
+
+    private final JdbcTemplate sql;
+
+    public JdbcAssignmentAccommodationRepository(JdbcTemplate sql) { this.sql = sql; }
+
+    @Override public Optional<Version> current(UUID assignmentId, UUID grantId) {
+        return sql.query(VERSION_COLUMNS + """
+                WHERE assignment_id=UUID_TO_BIN(?) AND grant_id=UUID_TO_BIN(?)
+                ORDER BY grant_version DESC LIMIT 1
+                """, statement -> {
+            statement.setString(1, assignmentId.toString());
+            statement.setString(2, grantId.toString());
+        }, (row, index) -> version(assignmentId, row)).stream().findFirst();
+    }
+
+    @Override public Optional<Receipt> receipt(UUID assignmentId, UUID actorId, UUID commandId) {
+        return sql.query(VERSION_COLUMNS + """
+                WHERE assignment_id=UUID_TO_BIN(?) AND actor_id=UUID_TO_BIN(?) AND command_id=UUID_TO_BIN(?)
+                """, statement -> {
+            statement.setString(1, assignmentId.toString());
+            statement.setString(2, actorId.toString());
+            statement.setString(3, commandId.toString());
+        }, (row, index) -> new Receipt(version(assignmentId, row), row.getString("command_fingerprint")))
+                .stream().findFirst();
+    }
+
+    @Override public boolean containsEquivalentGrant(UUID assignmentId, Scope scope, UUID exceptGrant, Terms terms) {
+        return Boolean.TRUE.equals(sql.query("""
+                SELECT EXISTS(
+                    SELECT 1 FROM assignment_accommodation_grant_versions candidate
+                    WHERE candidate.assignment_id=UUID_TO_BIN(?) AND candidate.publication_id=UUID_TO_BIN(?)
+                      AND candidate.learner_id=UUID_TO_BIN(?) AND candidate.overlay_code=?
+                      AND candidate.grant_id<>UUID_TO_BIN(?) AND candidate.operation<>'REVOKE'
+                      AND candidate.effective_from=? AND candidate.expires_at=?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM assignment_accommodation_grant_versions newer
+                          WHERE newer.assignment_id=candidate.assignment_id AND newer.grant_id=candidate.grant_id
+                            AND newer.grant_version>candidate.grant_version
+                      )
+                )
+                """, statement -> {
+            statement.setString(1, assignmentId.toString());
+            statement.setString(2, scope.assignmentVersionId().toString());
+            statement.setString(3, scope.participantId().toString());
+            statement.setString(4, terms.code().name());
+            statement.setString(5, exceptGrant.toString());
+            statement.setObject(6, utc(terms.effectiveFrom()));
+            statement.setObject(7, utc(terms.expiresAt()));
+        }, row -> row.next() && row.getBoolean(1)));
+    }
+
+    @Override public void append(Version version, UUID actorId, UUID commandId, String fingerprint, ReasonCode reason,
+            Instant recordedAt) {
+        var scope = version.scope();
+        require(sql.update("""
+                INSERT INTO assignment_accommodation_grant_versions
+                    (grant_id, grant_version, assignment_id, publication_id, quiz_revision_id, organization_id,
+                     learner_id, actor_id, command_id, command_fingerprint, operation, overlay_version,
+                     overlay_code, effective_from, expires_at, reason_code, recorded_at)
+                VALUES (UUID_TO_BIN(?), ?, UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?),
+                        UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), ?, ?, ?, ?, ?, ?, ?, ?)
+                """, statement -> {
+            // Bind directly so JDBC framework parameter tracing does not print sensitive grant values.
+            statement.setString(1, version.grantId().toString());
+            statement.setLong(2, version.version());
+            statement.setString(3, version.assignmentId().toString());
+            statement.setString(4, scope.assignmentVersionId().toString());
+            statement.setString(5, scope.quizRevisionId().toString());
+            statement.setString(6, scope.organizationId() == null ? null : scope.organizationId().toString());
+            statement.setString(7, scope.participantId().toString());
+            statement.setString(8, actorId.toString());
+            statement.setString(9, commandId.toString());
+            statement.setString(10, fingerprint);
+            statement.setString(11, version.operation().name());
+            statement.setInt(12, version.overlayVersion());
+            statement.setString(13, version.terms().code().name());
+            statement.setObject(14, utc(version.terms().effectiveFrom()));
+            statement.setObject(15, utc(version.terms().expiresAt()));
+            statement.setString(16, reason.name());
+            statement.setObject(17, utc(recordedAt));
+        }) == 1, CORRUPT);
+    }
+
+    private static Version version(UUID assignment, ResultSet row) throws SQLException {
+        int overlayVersion = row.getInt("overlay_version");
+        require(overlayVersion == AccommodationOverlay.VERSION, CORRUPT);
+        String organization = row.getString("organization_id");
+        var scope = new Scope(organization == null ? null : UUID.fromString(organization),
+                UUID.fromString(row.getString("publication_id")), UUID.fromString(row.getString("quiz_revision_id")),
+                UUID.fromString(row.getString("learner_id")));
+        var terms = new Terms(Code.valueOf(row.getString("overlay_code")),
+                row.getObject("effective_from", LocalDateTime.class).toInstant(ZoneOffset.UTC),
+                row.getObject("expires_at", LocalDateTime.class).toInstant(ZoneOffset.UTC));
+        return new Version(UUID.fromString(row.getString("grant_id")), row.getLong("grant_version"), assignment,
+                scope, overlayVersion, Operation.valueOf(row.getString("operation")), terms);
+    }
+
+    private static LocalDateTime utc(Instant instant) { return LocalDateTime.ofInstant(instant, ZoneOffset.UTC); }
+}
