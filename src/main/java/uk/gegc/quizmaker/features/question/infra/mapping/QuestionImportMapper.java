@@ -36,8 +36,7 @@ public class QuestionImportMapper {
         question.setDifficulty(dto.difficulty());
         question.setQuestionText(dto.questionText());
 
-        JsonNode sanitized = sanitizeContent(dto.content(), dto.type());
-        question.setContent(serializeContent(sanitized));
+        question.setContent(toStoredContent(dto));
 
         question.setHint(dto.hint());
         question.setExplanation(dto.explanation());
@@ -45,6 +44,10 @@ public class QuestionImportMapper {
         applyAttachment(question, dto);
 
         return question;
+    }
+
+    public String toStoredContent(QuestionImportDto dto) {
+        return serializeContent(sanitizeContent(dto.content(), dto.type()));
     }
 
     private void applyAttachment(Question question, QuestionImportDto dto) {
