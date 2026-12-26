@@ -93,24 +93,27 @@ public class JdbcAssignmentAccommodationRepository implements AssignmentAccommod
 
     @Override public List<Version> forManagement(UUID assignmentId, UUID publicationId, UUID learnerId,
             UUID grantId, UUID after, int limit) {
+        // Seek directly into (assignment_id, grant_id) for unfiltered pages. MySQL can otherwise
+        // scan the ordered index from its beginning, including earlier assignments, to satisfy LIMIT.
+        // Drive the join from the bounded page even before InnoDB refreshes table statistics.
+        String indexHint = learnerId == null && grantId == null ? " FORCE INDEX (PRIMARY)" : "";
         String filters = (learnerId == null ? "" : " AND learner_id=UUID_TO_BIN(?)")
                 + (grantId == null ? "" : " AND grant_id=UUID_TO_BIN(?)")
                 + (after == null ? "" : " AND grant_id>UUID_TO_BIN(?)");
         return sql.query(VERIFIED_VERSION + """
                 FROM (
-                    SELECT DISTINCT assignment_id, grant_id FROM assignment_accommodation_grant_versions
-                    WHERE assignment_id=UUID_TO_BIN(?) AND publication_id=UUID_TO_BIN(?)
-                """ + filters + "\n" + """
+                    SELECT DISTINCT assignment_id, grant_id FROM assignment_accommodation_grant_versions%s
+                    WHERE assignment_id=UUID_TO_BIN(?) AND publication_id=UUID_TO_BIN(?)%s
                     ORDER BY grant_id LIMIT ?
                 ) scoped
-                JOIN assignment_accommodation_grant_versions g USING (assignment_id, grant_id)
+                STRAIGHT_JOIN assignment_accommodation_grant_versions g USING (assignment_id, grant_id)
                 WHERE NOT EXISTS (
                     SELECT 1 FROM assignment_accommodation_grant_versions newer
                     WHERE newer.assignment_id=g.assignment_id AND newer.grant_id=g.grant_id
                       AND newer.grant_version>g.grant_version
                 )
                 ORDER BY g.grant_id
-                """, statement -> {
+                """.formatted(indexHint, filters), statement -> {
             int index = 1;
             statement.setString(index++, assignmentId.toString());
             statement.setString(index++, publicationId.toString());

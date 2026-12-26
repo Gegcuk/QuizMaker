@@ -16,6 +16,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestReporter;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -76,6 +77,7 @@ import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.Sco
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Binding;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Verification;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException;
+import uk.gegc.quizmaker.features.assignment.domain.repository.AssignmentAccommodationRepository;
 import uk.gegc.quizmaker.features.attempt.application.AttemptExpiryService;
 import uk.gegc.quizmaker.features.attempt.application.impl.AssignedScenarioParticipantFlow;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.CompletionActivityNotice;
@@ -5858,6 +5860,74 @@ class QuizPublicationHttpMySqlIntegrationTest {
     }
 
     @Test
+    void accommodationPagesExamineOnlyTheRequestedRangeAcrossAssignments(TestReporter reporter) throws Exception {
+        var teacher = accommodationManager();
+        var learner = persona("ATTEMPT_CREATE");
+        var peer = persona("ATTEMPT_CREATE");
+        var roster = List.of(learner, peer);
+        var exams = new ArrayList<>(List.of(publishFormalExam(teacher, roster, 0), publishFormalExam(teacher, roster, 0)));
+        exams.sort(java.util.Comparator.comparing(exam -> exam.assignment().toString()));
+        var last = exams.get(1);
+        var publication = uuid(last.launch(), "publicationId");
+        var grants = beans.getBean(AssignmentAccommodationRepository.class);
+        var observer = admin();
+        tx.executeWithoutResult(status -> {
+            status.setRollbackOnly();
+            // Two assignments in PK order, each with 2,048 grants and two versions per grant.
+            // Only the final grant belongs to the filtered learner.
+            assertThat(sql.update("""
+                    INSERT INTO assignment_accommodation_grant_versions (
+                        assignment_id, publication_id, quiz_revision_id, learner_id, grant_id, grant_version,
+                        actor_id, command_id, command_fingerprint, operation, overlay_version, overlay_code,
+                        effective_from, expires_at, reason_code, recorded_at)
+                    WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM seq WHERE i<63),
+                        slots(n) AS (SELECT 1+a.i+64*b.i FROM seq a CROSS JOIN seq b WHERE b.i<32),
+                        versions(k) AS (SELECT 1 UNION ALL SELECT 2)
+                    SELECT v.assignment_id, v.id, v.quiz_revision_id, UUID_TO_BIN(IF(n=2048,?,?)),
+                        UNHEX(LPAD(HEX(n),32,'0')), k, v.owner_id, UNHEX(LPAD(HEX(2*n+k),32,'0')),
+                        REPEAT('a',64), IF(k=1,'GRANT','SUPERSEDE'), 1, IF(k=1,'EXTRA_TIME_50','EXTRA_TIME_25'),
+                        v.closes_at - INTERVAL (2049-n) SECOND, v.closes_at - INTERVAL (2048-n) SECOND,
+                        'APPROVED_ADJUSTMENT', v.recorded_at
+                    FROM assignment_versions v CROSS JOIN slots CROSS JOIN versions
+                    WHERE v.id IN (UUID_TO_BIN(?),UUID_TO_BIN(?))
+                    """, learner.id().toString(), peer.id().toString(), exams.get(0).launch().path("publicationId").asText(),
+                    publication.toString())).isEqualTo(8192);
+
+            long connection = sql.queryForObject("SELECT CONNECTION_ID()", Long.class);
+            for (int offset : List.of(0, 20)) {
+                UUID cursor = offset == 0 ? null : new UUID(0, offset);
+                long before = examinedRows(observer, connection);
+                var page = grants.forManagement(last.assignment(), publication, null, null, cursor, 21);
+                long examined = examinedRows(observer, connection) - before;
+                assertThat(page).hasSize(21);
+                for (int i = 0; i < page.size(); i++) {
+                    assertThat(page.get(i).grantId()).isEqualTo(new UUID(0, offset + i + 1));
+                    assertThat(page.get(i).version()).isEqualTo(2);
+                }
+                reporter.publishEntry("pageRowsExaminedAfter" + offset, Long.toString(examined));
+                // Includes history validation and derived tables. Allow plan variation but reject
+                // a scan of either assignment or a walk from the start of the index.
+                assertThat(examined).isBetween(21L, 512L);
+            }
+            long before = examinedRows(observer, connection);
+            var filtered = grants.forManagement(last.assignment(), publication, learner.id(), null, null, 21);
+            long examined = examinedRows(observer, connection) - before;
+            assertThat(filtered).singleElement().satisfies(grant -> assertThat(grant.grantId()).isEqualTo(new UUID(0, 2048)));
+            reporter.publishEntry("filteredRowsExamined", Long.toString(examined));
+            assertThat(examined).isBetween(1L, 64L);
+        });
+    }
+
+    private static long examinedRows(JdbcTemplate observer, long connection) {
+        return observer.queryForObject("""
+                SELECT e.SUM_ROWS_EXAMINED
+                FROM performance_schema.threads t
+                JOIN performance_schema.events_statements_summary_by_thread_by_event_name e USING (THREAD_ID)
+                WHERE t.PROCESSLIST_ID=? AND e.EVENT_NAME='statement/sql/select'
+                """, Long.class, connection);
+    }
+
+    @Test
     void accommodationReadsFailClosedAfterOutboxWriteAndOnBrokenVersionChain() throws Exception {
         var teacher = accommodationManager();
         var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
@@ -5916,12 +5986,13 @@ class QuizPublicationHttpMySqlIntegrationTest {
     void accommodationReadsHoldCurrentRosterAuthorityThroughAuditCommit() throws Exception {
         var teacher = accommodationManager();
         var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
-        var exam = publishFormalExam(teacher, List.of(learner), 0);
+        var peer = persona("ATTEMPT_CREATE");
+        var exam = publishFormalExam(teacher, List.of(learner, peer), 0);
         var path = accommodationPath(exam);
         var reached = new CountDownLatch(1);
         var release = new CountDownLatch(1);
         var holder = new AtomicLong();
-        var workers = Executors.newFixedThreadPool(2);
+        var workers = Executors.newFixedThreadPool(3);
         try {
             CLOCK.at(exam.close().minusSeconds(7200));
             var grant = uuid(body(command(teacher, path, UUID.randomUUID(), accommodationGrant(exam, learner)), 200), "grantId");
@@ -5938,6 +6009,12 @@ class QuizPublicationHttpMySqlIntegrationTest {
                     WHERE assignment_id=UUID_TO_BIN(?) AND member_id=UUID_TO_BIN(?)
                     """, exam.assignment().toString(), learner.id().toString())));
             awaitDeadlineWaiters(holder.get(), "fixture_scenario_assignment", 1);
+            var independent = workers.submit(() -> fresh(() -> sql.update("""
+                    UPDATE fixture_scenario_assignment SET current_access=FALSE
+                    WHERE assignment_id=UUID_TO_BIN(?) AND member_id=UUID_TO_BIN(?)
+                    """, exam.assignment().toString(), peer.id().toString())));
+            assertThat(independent.get(8, TimeUnit.SECONDS)).isOne();
+            assertThat(revoke.isDone()).isFalse();
             assertThat(readAudit(teacher, grant, "READ_ACCOMMODATION", "ACCESSED")).isZero();
             release.countDown();
             expect(inspection.get(15, TimeUnit.SECONDS), 200);
@@ -7189,18 +7266,30 @@ class QuizPublicationHttpMySqlIntegrationTest {
                 }
 
                 @Override public Set<UUID> lockEligibleUsers(Head head, Set<UUID> candidates) {
-                    var eligible = new java.util.HashSet<UUID>();
-                    var members = sql.query("""
-                            SELECT BIN_TO_UUID(member_id),current_access FROM fixture_scenario_assignment
+                    var eligible = new HashSet<UUID>();
+                    var scope = """
+                            FROM fixture_scenario_assignment
                             WHERE assignment_id=UUID_TO_BIN(?) AND teacher=UUID_TO_BIN(?)
-                              AND organization_id <=> UUID_TO_BIN(?) FOR SHARE
-                            """, (row, index) -> {
-                        if (row.getBoolean(2)) eligible.add(UUID.fromString(row.getString(1)));
-                        return true;
-                    }, head.assignmentId().toString(), head.ownerId().toString(),
-                            Objects.toString(head.scope().organizationId(), null));
-                    if (!members.isEmpty()) eligible.add(head.ownerId());
-                    eligible.retainAll(candidates);
+                              AND organization_id <=> UUID_TO_BIN(?)
+                            """;
+                    var args = new ArrayList<String>();
+                    args.add(head.assignmentId().toString());
+                    args.add(head.ownerId().toString());
+                    args.add(Objects.toString(head.scope().organizationId(), null));
+                    // The locked head supplies the owner. Check the fixture scope without taking
+                    // a shared lock on any arbitrary learner as a side effect of the owner check.
+                    if (candidates.contains(head.ownerId()) && Boolean.TRUE.equals(sql.queryForObject(
+                            "SELECT EXISTS (SELECT 1 " + scope + ")", Boolean.class, args.toArray()))) {
+                        eligible.add(head.ownerId());
+                    }
+                    var members = candidates.stream().filter(id -> !id.equals(head.ownerId())).toList();
+                    if (!members.isEmpty()) {
+                        var ids = String.join(",", Collections.nCopies(members.size(), "UUID_TO_BIN(?)"));
+                        members.forEach(id -> args.add(id.toString()));
+                        eligible.addAll(sql.query("SELECT BIN_TO_UUID(member_id) " + scope
+                                + " AND member_id IN (" + ids + ") AND current_access FOR SHARE",
+                                (row, index) -> UUID.fromString(row.getString(1)), args.toArray()));
+                    }
                     candidates.stream().filter(candidate -> !eligible.contains(candidate) && platformRestorer(head, candidate))
                             .toList().forEach(eligible::add);
                     return eligible;

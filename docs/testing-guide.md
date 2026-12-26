@@ -5701,8 +5701,14 @@ The HTTP cases compare exact response fields and exercise replacement,
 revocation, filter and cursor validation, privacy in diagnostics, wrong
 scope, membership loss and permission removal. A second MySQL connection
 measures the request's SQL statement count with one and three learners.
-The race waits for a real membership update to block before the audit
-commit. An injected fault after evidence and delivery insertion checks
+The repository regression populates two assignments with 8,192 total versions.
+It measures the change in `SUM_ROWS_EXAMINED` for the reading connection
+across the first page, a continuation and a selective learner filter.
+The bounds include version validation. They detect full scans even when the
+statement count is constant. The race verifies that the selected learner's
+membership update waits for the audit commit while another learner's update
+in the same assignment commits independently.
+An injected fault after evidence and delivery insertion checks
 rollback on both access and denial. A version gap withholds the entire
 response. The audit suite checks that a denial cannot authorize a view
 and can be read and exported through the existing worker.
