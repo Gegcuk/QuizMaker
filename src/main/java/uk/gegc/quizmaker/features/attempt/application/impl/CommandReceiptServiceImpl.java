@@ -16,10 +16,16 @@ import uk.gegc.quizmaker.features.attempt.domain.model.receipt.ReceiptException;
 import uk.gegc.quizmaker.features.attempt.domain.repository.CommandReceiptRepository;
 import uk.gegc.quizmaker.features.attempt.infra.receipt.ReceiptDatabaseFailure;
 import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
+import uk.gegc.quizmaker.shared.transaction.EnlistedJdbcConnection;
 
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.sql.Savepoint;
 import java.time.Clock;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 import static uk.gegc.quizmaker.features.attempt.domain.model.receipt.ReceiptException.Reason.*;
@@ -48,31 +54,71 @@ public class CommandReceiptServiceImpl implements CommandReceiptService {
 
     @Override
     public Result execute(Request request, Authorization authorization, Work work, ReplayCheck replayCheck) {
+        return execute(request, authorization, null, work, replayCheck).orElseThrow();
+    }
+
+    @Override
+    public Optional<Result> executeIf(Request request, Authorization authorization, BooleanSupplier ready,
+            Work work, ReplayCheck replayCheck) {
+        require(ready != null, INVALID_INPUT);
+        return execute(request, authorization, ready, work, replayCheck);
+    }
+
+    private Optional<Result> execute(Request request, Authorization authorization, BooleanSupplier ready,
+            Work work, ReplayCheck replayCheck) {
         return run("execute", write, () -> {
             require(request != null && authorization != null && work != null && replayCheck != null, INVALID_INPUT);
+            // Some authorization paths materialize a lock row. A deferred command must leave
+            // even those rows absent, without marking a participating transaction rollback-only.
+            var connection = ready == null ? null : EnlistedJdbcConnection.find(write.getTransactionManager())
+                    .orElseThrow(() -> new ReceiptException(PERSISTENCE_UNAVAILABLE)).getConnection();
+            var admission = connection == null ? null : savepoint(connection);
             // Before any protected existence, replay, conflict, expiry or version inspection.
             try { authorization.check(); }
             catch (AttemptTransactionException failure) { throw new AttemptTransactionException(failure.reason()); }
             catch (DatabaseConflictException failure) { throw databaseFailure(failure); }
             catch (RuntimeException failure) { throw new ReceiptException(ACCESS_DENIED); }
+            if (ready != null) {
+                var existing = repository.findForUpdate(request).orElse(null);
+                boolean deferred = existing == null && !ready.getAsBoolean();
+                release(connection, admission, deferred);
+                if (deferred) return Optional.empty();
+                if (existing != null) return Optional.of(replay(request, existing, replayCheck));
+            }
             var now = CommandReceipt.time(clock.instant());
             UUID candidateId = UUID.randomUUID();
             var row = repository.reserve(request, candidateId, now);
             require(row.request().equals(request), CONFLICT);
-            if (row.committed()) {
-                var stored = new Stored(row.id(), row.request(), row.acknowledgement(), row.recordedAt());
-                verify(request, stored.acknowledgement());
-                replayCheck.check(stored);
-                return new Result(stored, true);
-            }
+            if (row.committed()) return Optional.of(replay(request, row, replayCheck));
             // A persisted orphan or reentrant call never becomes an unproved execution lease.
             require(row.id().equals(candidateId), IN_PROGRESS);
             var acknowledgement = work.execute(candidateId);
             require(acknowledgement != null, COMMAND_DENIED);
             verify(request, acknowledgement);
             repository.complete(candidateId, acknowledgement);
-            return new Result(new Stored(candidateId, request, acknowledgement, row.recordedAt()), false);
+            return Optional.of(new Result(new Stored(candidateId, request, acknowledgement, row.recordedAt()), false));
         });
+    }
+
+    private static Savepoint savepoint(Connection connection) {
+        try { return connection.setSavepoint(); }
+        catch (SQLException failure) { throw new ReceiptException(PERSISTENCE_UNAVAILABLE); }
+    }
+
+    private static void release(Connection connection, Savepoint savepoint, boolean deferred) {
+        try {
+            if (deferred) connection.rollback(savepoint);
+            connection.releaseSavepoint(savepoint);
+        } catch (SQLException failure) { throw new ReceiptException(PERSISTENCE_UNAVAILABLE); }
+    }
+
+    private Result replay(Request request, CommandReceiptRepository.Row row, ReplayCheck replayCheck) {
+        require(row.request().equals(request), CONFLICT);
+        require(row.committed(), IN_PROGRESS);
+        var stored = new Stored(row.id(), row.request(), row.acknowledgement(), row.recordedAt());
+        verify(request, stored.acknowledgement());
+        replayCheck.check(stored);
+        return new Result(stored, true);
     }
 
     private void verify(Request request, Acknowledgement acknowledgement) {
@@ -120,7 +166,8 @@ public class CommandReceiptServiceImpl implements CommandReceiptService {
                     ReceiptTransactionSynchronization.protectRegistered();
                 }
             });
-            outcome = result instanceof Result r && r.replayed() ? "replay_returned" : "returned";
+            var completed = result instanceof Optional<?> optional ? optional.orElse(null) : result;
+            outcome = completed instanceof Result r && r.replayed() ? "replay_returned" : "returned";
             return result;
         } catch (RuntimeException failure) {
             if (failure == execution.failure) AttemptTransactionException.preserve(failure);

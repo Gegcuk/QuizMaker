@@ -85,12 +85,16 @@ public class PolicySnapshotServiceImpl implements PolicySnapshotService {
     }
 
     private PolicySnapshot verify(StoredSnapshot row, boolean section) {
-        if (row.schemaVersion() != PolicySnapshot.SCHEMA_VERSION || row.resolverVersion() != 1 || row.canonicalVersion() != 1) {
+        if (row.schemaVersion() != PolicySnapshot.SCHEMA_VERSION || row.resolverVersion() != 1
+                || !CanonicalPolicyFormat.supportsVersion(row.canonicalVersion())) {
             throw new PolicySnapshotException(UNSUPPORTED_VERSION);
         }
         if (!"SHA-256".equals(row.hashAlgorithm())) throw new PolicySnapshotException(UNSUPPORTED_HASH_ALGORITHM);
         var value = section ? format.decodeSection(row.canonicalJson(), row.hash()) : format.decode(row.canonicalJson(), row.hash());
-        if (!value.policy().content().quizRevisionId().equals(row.quizRevisionId())) throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
+        if (value.canonicalVersion() != row.canonicalVersion()
+                || !value.policy().content().quizRevisionId().equals(row.quizRevisionId())) {
+            throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
+        }
         return new PolicySnapshot(row.id(), value);
     }
 

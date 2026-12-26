@@ -11,8 +11,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.lang.reflect.*;
+import java.sql.SQLException;
 import java.sql.*;
 import java.time.*;
+import java.util.function.Supplier;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
@@ -51,6 +53,16 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.*;
 import org.springframework.transaction.support.TransactionTemplate;
+import uk.gegc.quizmaker.features.assignment.application.AssignmentAccommodationService;
+import uk.gegc.quizmaker.features.assignment.application.impl.AssignmentAccommodationServiceImpl;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentAccommodation.Operation;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentAccommodation.ReasonCode;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentAccommodation.Terms;
+import uk.gegc.quizmaker.features.assignment.infra.repository.JdbcAssignmentAccommodationRepository;
+import uk.gegc.quizmaker.features.attempt.application.impl.AccommodationOverlayResolverImpl;
+import uk.gegc.quizmaker.features.attempt.application.impl.FormalExamAccommodation;
+import uk.gegc.quizmaker.features.attempt.domain.model.resolution.AccommodationOverlay.Code;
+import uk.gegc.quizmaker.features.auth.config.AuthRateLimitProperties;
 import uk.gegc.quizmaker.features.assignment.application.*;
 import uk.gegc.quizmaker.features.assignment.application.impl.AssignmentAdministrationServiceImpl;
 import uk.gegc.quizmaker.features.assignment.application.impl.AssignmentEligibilityServiceImpl;
@@ -214,6 +226,8 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStart
         ExecutionTraceServiceImpl.class, JdbcExecutionTraceRepository.class,
         CommandReceiptServiceImpl.class, JdbcCommandReceiptRepository.class,
         AssignmentEligibilityServiceImpl.class, AssignmentStartContextServiceImpl.class,
+        AssignmentAccommodationServiceImpl.class, JdbcAssignmentAccommodationRepository.class,
+        AccommodationOverlayResolverImpl.class, FormalExamAccommodation.class, AuthRateLimitProperties.class,
         AssignmentPublicationServiceImpl.class, JdbcAssignmentPublicationRepository.class, JdbcAssignmentCapacityRepository.class,
         ReleaseConfigurationReaderImpl.class, JdbcReleaseConfigurationRepository.class,
         AssignmentAdministrationServiceImpl.class, JdbcAssignmentAdministrationRepository.class,
@@ -297,7 +311,8 @@ class AttemptStartMySqlIntegrationTest {
             return new AssignmentAdministrationAuthority() {
                 @Override public boolean allows(AssignmentPublication.Head head, UUID actor, PermissionName permission) {
                     return Set.of(PermissionName.ASSIGNMENT_TRANSFER, PermissionName.ASSIGNMENT_REVOKE,
-                            PermissionName.ATTEMPT_EMERGENCY_CANCEL).contains(permission)
+                            PermissionName.ATTEMPT_EMERGENCY_CANCEL, PermissionName.ASSIGNMENT_MANAGE_ACCOMMODATIONS)
+                            .contains(permission)
                             && head.ownerId().equals(actor) && authorities.lockPermissions(actor).contains(permission.name());
                 }
                 @Override public Set<UUID> lockEligibleUsers(AssignmentPublication.Head head, Set<UUID> candidates) {
@@ -427,6 +442,7 @@ class AttemptStartMySqlIntegrationTest {
     @Autowired AttemptStartService starts;
     @Autowired AssignmentPublicationService assignments;
     @Autowired AssignmentAdministrationService administration;
+    @Autowired AssignmentAccommodationService accommodationCommands;
     @Autowired AssignmentStopService assignmentStops;
     @Autowired AttemptSubmissionService submissions;
     @Autowired AttemptDeliveryService delivery;
@@ -491,7 +507,7 @@ class AttemptStartMySqlIntegrationTest {
                     "result_selection_risk", "result_selection_version", "result_selection_entry", "result_selection_scope");
         }
         if (count("assignment_versions") > 0) {
-            truncateFixtureTables("assignment_capacity_seat", "assignment_capacity_state",
+            truncateFixtureTables("assignment_accommodation_grant_versions", "assignment_capacity_seat", "assignment_capacity_state",
                     "assignment_stop_attempts", "assignment_stop_commands",
                     "attempt_formal_assignment_allowance_guard", "assignment_attempt_policy_freezes",
                     "attempt_assignment_start_binding", "assignment_publication_receipts",
@@ -2774,6 +2790,301 @@ class AttemptStartMySqlIntegrationTest {
         }
         assertThat(counts).hasSize(2).containsOnly(counts.get(0));
         reporter.publishEntry("formalStartSelectCountsWith1And3PriorStarts", counts.toString());
+    }
+
+    @Test void accommodationStartCapturesTiedWinnersAndKeepsOriginalTimingOnAuthorizedReplay() {
+        var anna = formalParticipant();
+        var peer = formalParticipant();
+        var exam = publishFormal(formalBooleanBank(), List.of(anna.id(), peer.id()), 1, 0, null);
+        var request = assignmentCommand(exam, "accommodation-tie");
+        var outsider = formalParticipant();
+        extraTime(exam, anna, Code.EXTRA_TIME_25, formalClose());
+        var first = extraTime(exam, anna, Code.EXTRA_TIME_50, formalClose());
+        var second = extraTime(exam, anna, Code.EXTRA_TIME_50, formalClose().plusSeconds(1));
+        extraTime(exam, peer, Code.EXTRA_TIME_100, formalClose());
+        clock.at(formalClose().minus(Duration.ofMinutes(25)));
+        observer().selects.clear();
+        var preview = asAccommodationActor(anna.name(), () -> starts.previewAccommodatedExam(request));
+        assertThat(observer().selects.stream().filter(query -> query.contains("previous_increase_ended"))).hasSize(1);
+        denied(() -> accommodated(randomStarts(), outsider, request, preview.reference()), ACCESS_DENIED);
+        assertThat(preview.timing()).isEqualTo(new AttemptStartService.ExamTiming(
+                Duration.ofMinutes(45), Duration.ofMinutes(25), formalClose(), true));
+        assertNoAccommodationStart();
+
+        clock.at(clock.instant().plusSeconds(1));
+        var started = accommodated(randomStarts(), anna, request, preview.reference());
+        var result = started.start();
+        assertThat(started.timing().availableAtStart()).isEqualTo(Duration.ofMinutes(25).minusSeconds(1));
+        var saved = timingRow(result.attemptId());
+        assertThat(saved.startedAt()).isEqualTo(clock.instant());
+        assertThat(saved.policy().duration()).isEqualTo(Duration.ofMinutes(45));
+        assertThat(saved.effectiveDeadline()).isEqualTo(formalClose());
+        var snapshot = snapshots.readCurrent(ownerId, saved.policySnapshotId());
+        assertThat(snapshot.resolution().canonicalVersion()).isEqualTo(2);
+        assertThat(snapshot.resolution().policy().timing()).isEqualTo(saved.policy());
+        assertThat(sql.queryForList("""
+                SELECT BIN_TO_UUID(grant_id) FROM attempt_accommodation_grant
+                WHERE attempt_id=UUID_TO_BIN(?) AND grant_version=1 AND overlay_version=1
+                """, String.class, result.attemptId().toString()))
+                .containsExactlyInAnyOrder(first.grantId().toString(), second.grantId().toString());
+        assertThat(asAccommodationActor(anna.name(), () -> delivery.read(result.attemptId())).form().id())
+                .isEqualTo(result.formId());
+
+        revokeExtraTime(exam, first);
+        revokeExtraTime(exam, second);
+        var replay = (AttemptStartService.AccommodatedExamStarted) asAccommodationActor(anna.name(),
+                () -> restarted().startAccommodatedExam(new AttemptStartService.AccommodatedExamCommand(
+                        request, preview.reference()), false));
+        assertThat(replay.start().replayed()).isTrue();
+        assertThat(replay.start().attemptId()).isEqualTo(result.attemptId());
+        assertThat(replay.timing()).isEqualTo(started.timing());
+        assertThat(count("attempt_assignment_start_binding")).isOne();
+        changeAssignmentAccess(exam, "can_start", false);
+        denied(() -> accommodated(restarted(), anna, request, preview.reference()), ACCESS_DENIED);
+        changeAssignmentAccess(exam, "can_start", true);
+        var grade = asAccommodationActor(anna.name(), () -> gradeFormal(result, 16));
+        releaseFormalGrade(exam, grade);
+        var released = asAccommodationActor(anna.name(), () -> tx.execute(status ->
+                participantResults.read(readFacts.read(result.attemptId(), AttemptReadFactsService.Purpose.PARTICIPANT_VIEW))))
+                .orElseThrow();
+        assertThat(released.totalScore()).isNotNull();
+        assertThat(released.items()).isNull();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void accommodationStartOffersThirtyMinutesAfterExpiryOrRevocationWithoutSpendingAnAttempt(boolean revoked) {
+        var anna = formalParticipant();
+        var roster = List.of(anna.id());
+        var exam = publishFormalDraft(formalDraft(formalBank(), roster, 1, 0, null, personal(),
+                new Capacity(1, CapacityEnforcement.HARD)), roster);
+        var original = assignmentCommand(exam, "accommodation-expired");
+        var expiry = StartClock.INITIAL.plusSeconds(30);
+        var grant = extraTime(exam, anna, Code.EXTRA_TIME_50, expiry);
+        var preview = asAccommodationActor(anna.name(), () -> starts.previewAccommodatedExam(original));
+        assertThat(preview.timing().nominalDuration()).isEqualTo(Duration.ofMinutes(45));
+        clock.at(revoked ? expiry.minusSeconds(1) : expiry);
+        if (revoked) revokeExtraTime(exam, grant);
+        var outcome = asAccommodationActor(anna.name(), () -> tx.execute(status ->
+                starts.startAccommodatedExam(new AttemptStartService.AccommodatedExamCommand(original, preview.reference()), true)));
+        var changed = ((AttemptStartService.ExamTimingConfirmationRequired) outcome).offer();
+        assertThat(changed.timing().nominalDuration()).isEqualTo(Duration.ofMinutes(30));
+        assertThat(changed.previousIncreaseEnded()).isTrue();
+        assertNoAccommodationStart();
+        assertThat(count("assignment_capacity_state")).isZero();
+
+        // Decline by discarding this offer. Another preview creates no attempt or receipt.
+        var later = assignmentCommand(exam, "accommodation-return-after-decline");
+        var ordinary = asAccommodationActor(anna.name(), () -> starts.previewAccommodatedExam(later));
+        assertThat(ordinary.previousIncreaseEnded()).isTrue();
+        assertNoAccommodationStart();
+        var accepted = accommodated(randomStarts(), anna, later, ordinary.reference());
+        assertThat(accepted.timing().nominalDuration()).isEqualTo(Duration.ofMinutes(30));
+        assertThat(count("attempt_accommodation_grant")).isZero();
+        var saved = timingRow(accepted.start().attemptId());
+        assertThat(snapshots.readCurrent(ownerId, saved.policySnapshotId()).resolution().canonicalVersion()).isOne();
+    }
+
+    @Test void accommodationStartSerializesConfirmationAndRejectsFurtherChangesAndClosing() throws Exception {
+        var anna = formalParticipant();
+        var peer = formalParticipant();
+        var exam = publishFormal(formalBank(), List.of(anna.id(), peer.id()), 1, 0, null);
+        var request = assignmentCommand(exam, "accommodation-confirm");
+        extraTime(exam, anna, Code.EXTRA_TIME_50, StartClock.INITIAL.plusSeconds(1));
+        var remaining = extraTime(exam, anna, Code.EXTRA_TIME_25, formalClose());
+        var preview = asAccommodationActor(anna.name(), () -> starts.previewAccommodatedExam(request));
+        clock.at(StartClock.INITIAL.plusSeconds(1));
+        var lower = revisedAccommodation(anna, request, preview.reference());
+        assertThat(lower.timing().nominalDuration()).isEqualTo(Duration.ofSeconds(2250));
+        revokeExtraTime(exam, remaining);
+        assertThat(revisedAccommodation(anna, request, lower.reference()).timing().nominalDuration())
+                .isEqualTo(Duration.ofMinutes(30));
+        assertNoAccommodationStart();
+
+        var peerRequest = assignmentCommand(exam, "accommodation-original-ordinary");
+        var foreign = revisedAccommodation(peer, peerRequest, lower.reference());
+        assertThat(foreign.previousIncreaseEnded()).isFalse();
+        assertThat(count("attempt_formal_assignment_allowance_guard")).isOne();
+        var peerStart = accommodated(randomStarts(), peer, peerRequest, null);
+        assertThat(peerStart.timing().nominalDuration()).isEqualTo(Duration.ofMinutes(30));
+
+        var current = asAccommodationActor(anna.name(), () -> starts.previewAccommodatedExam(request));
+        var reached = new CountDownLatch(1);
+        var proceed = new CountDownLatch(1);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            observer().afterSql = (statement, connection) -> {
+                if (statement.contains("INSERT INTO attempt_assignment_start_binding")) {
+                    reached.countDown();
+                    awaitAssignmentGate(proceed);
+                }
+            };
+            var first = pool.submit(() -> accommodated(randomStarts(), anna, request, current.reference()));
+            assertThat(reached.await(15, TimeUnit.SECONDS)).isTrue();
+            var second = pool.submit(() -> accommodated(randomStarts(), anna, request, current.reference()));
+            awaitAssignmentLock("attempt_formal_assignment_allowance_guard", second);
+            proceed.countDown();
+            var committed = first.get(15, TimeUnit.SECONDS);
+            var replay = second.get(15, TimeUnit.SECONDS);
+            assertThat(replay.start().attemptId()).isEqualTo(committed.start().attemptId());
+            assertThat(replay.start().replayed()).isTrue();
+            assertThat(count("attempt_assignment_start_binding")).isEqualTo(2);
+        } finally {
+            proceed.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+            observer().reset();
+        }
+
+        var separate = publishFormal(exam.captured().snapshot().definition().quizRevisionId(),
+                List.of(anna.id()), 1, 0, null);
+        var closes = assignmentCommand(separate, "accommodation-closing");
+        var extra = extraTime(separate, anna, Code.EXTRA_TIME_50, formalClose());
+        var previous = asAccommodationActor(anna.name(), () -> starts.previewAccommodatedExam(closes));
+        clock.at(clock.instant().plusSeconds(1));
+        revokeExtraTime(separate, extra);
+        var revised = revisedAccommodation(anna, closes, previous.reference());
+        clock.at(formalClose());
+        denied(() -> accommodated(randomStarts(), anna, closes, revised.reference()), ENTRY_CLOSED);
+        assertThat(count("attempt_assignment_start_binding")).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void accommodationStartAndRevocationSerializeOnTheRealLearnerGuard(boolean startFirst) throws Exception {
+        var anna = formalParticipant();
+        var exam = publishFormal(formalBank(), List.of(anna.id()), 1, 0, null);
+        var request = assignmentCommand(exam, "accommodation-revocation-race");
+        var grant = extraTime(exam, anna, Code.EXTRA_TIME_50, formalClose());
+        var preview = asAccommodationActor(anna.name(), () -> starts.previewAccommodatedExam(request));
+        clock.at(clock.instant().plusSeconds(1));
+        var reached = new CountDownLatch(1);
+        var proceed = new CountDownLatch(1);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            String checkpoint = startFirst ? "INSERT INTO attempt_accommodation_grant"
+                    : "INSERT INTO assignment_accommodation_grant_versions";
+            observer().afterSql = (statement, connection) -> {
+                if (statement.contains(checkpoint)) {
+                    reached.countDown();
+                    awaitAssignmentGate(proceed);
+                }
+            };
+            Callable<AttemptStartService.AccommodatedExamOutcome> start = () -> asAccommodationActor(anna.name(),
+                    () -> randomStarts().startAccommodatedExam(
+                            new AttemptStartService.AccommodatedExamCommand(request, preview.reference()), true));
+            Callable<AssignmentAccommodationService.Result> revoke = () -> revokeExtraTime(exam, grant);
+            var first = startFirst ? pool.submit(start) : pool.submit(revoke);
+            assertThat(reached.await(15, TimeUnit.SECONDS)).isTrue();
+            var second = startFirst ? pool.submit(revoke) : pool.submit(start);
+            awaitAssignmentLock("attempt_formal_assignment_allowance_guard", second);
+            proceed.countDown();
+            Object earlier = first.get(15, TimeUnit.SECONDS);
+            Object later = second.get(15, TimeUnit.SECONDS);
+            if (startFirst) {
+                var committed = (AttemptStartService.AccommodatedExamStarted) earlier;
+                assertThat(timingRow(committed.start().attemptId()).policy().duration()).isEqualTo(Duration.ofMinutes(45));
+                assertThat(count("attempt_accommodation_grant")).isOne();
+            } else {
+                var revised = ((AttemptStartService.ExamTimingConfirmationRequired) later).offer();
+                assertThat(revised.timing().nominalDuration()).isEqualTo(Duration.ofMinutes(30));
+                assertNoAccommodationStart();
+            }
+        } finally {
+            proceed.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+            observer().reset();
+        }
+    }
+
+    @Test void accommodationStartRollsBackLateWritesAndFailsClosedWhenGrantsAreUnavailable() {
+        var anna = formalParticipant();
+        var exam = publishFormal(formalBank(), List.of(anna.id()), 1, 0, null);
+        var request = assignmentCommand(exam, "accommodation-fault");
+        extraTime(exam, anna, Code.EXTRA_TIME_50, formalClose());
+        var preview = asAccommodationActor(anna.name(), () -> starts.previewAccommodatedExam(request));
+        var reached = new AtomicBoolean();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.contains("INSERT INTO attempt_assignment_start_binding")) {
+                reached.set(true);
+                throw new SQLException("Synthetic failure after start and grant evidence writes", "45000");
+            }
+        };
+        denied(() -> accommodated(randomStarts(), anna, request, preview.reference()), PERSISTENCE_UNAVAILABLE);
+        assertThat(reached).isTrue();
+        observer().reset();
+        assertNoAccommodationStart();
+
+        observer().beforeSql = (statement, connection) -> {
+            if (statement.contains("previous_increase_ended")) throw new SQLException("Synthetic grant read failure", "45000");
+        };
+        denied(() -> accommodated(randomStarts(), anna, request, preview.reference()), PERSISTENCE_UNAVAILABLE);
+        observer().reset();
+        assertNoAccommodationStart();
+        var written = new AtomicBoolean();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.contains("UPDATE attempt_command_receipt SET")) written.set(true);
+        };
+        observer().afterCommit = connection -> {
+            if (written.get()) throw new SQLException("Synthetic lost commit acknowledgement", "08006");
+        };
+        try {
+            denied(() -> accommodated(randomStarts(), anna, request, preview.reference()), UNKNOWN_OUTCOME);
+            assertThat(written).isTrue();
+        } finally { observer().reset(); }
+        clock.at(clock.instant().plusSeconds(60));
+        var recovered = accommodated(restarted(), anna, request, preview.reference());
+        assertThat(recovered.start().replayed()).isTrue();
+        assertThat(recovered.timing().deadline()).isEqualTo(StartClock.INITIAL.plus(Duration.ofMinutes(45)));
+        assertThat(count("attempt_accommodation_grant")).isOne();
+    }
+
+    private AssignmentAccommodationService.Result extraTime(AssignmentPublication.Result exam,
+            AssignmentParticipant learner, Code code, Instant expires) {
+        var assignment = exam.captured().snapshot().assignmentId();
+        grant(ownerId, "ASSIGNMENT_MANAGE_ACCOMMODATIONS");
+        var command = new AssignmentAccommodationService.Command(assignment, null, learner.id(), UUID.randomUUID(),
+                exam.version(), Operation.GRANT, new Terms(code, clock.instant(), expires), ReasonCode.APPROVED_ADJUSTMENT);
+        return asAccommodationActor(username, () -> accommodationCommands.change(command));
+    }
+
+    private AssignmentAccommodationService.Result revokeExtraTime(AssignmentPublication.Result exam,
+            AssignmentAccommodationService.Result grant) {
+        var command = new AssignmentAccommodationService.Command(exam.captured().snapshot().assignmentId(), grant.grantId(),
+                null, UUID.randomUUID(), grant.version(), Operation.REVOKE, null, ReasonCode.NO_LONGER_APPLICABLE);
+        return asAccommodationActor(username, () -> accommodationCommands.change(command));
+    }
+
+    private <T> T asAccommodationActor(String actor, Supplier<T> action) {
+        var previous = SecurityContextHolder.getContext();
+        SecurityContextHolder.setContext(SecurityContextHolder.createEmptyContext());
+        try {
+            authenticate(actor);
+            return action.get();
+        } finally { SecurityContextHolder.setContext(previous); }
+    }
+
+    private AttemptStartService.AccommodatedExamStarted accommodated(AttemptStartService service,
+            AssignmentParticipant participant, AttemptStartService.AssignmentCommand command, String reference) {
+        return (AttemptStartService.AccommodatedExamStarted) asAccommodationActor(participant.name(),
+                () -> service.startAccommodatedExam(new AttemptStartService.AccommodatedExamCommand(command, reference), true));
+    }
+
+    private AttemptStartService.ExamTimingOffer revisedAccommodation(AssignmentParticipant participant,
+            AttemptStartService.AssignmentCommand command, String reference) {
+        var revised = (AttemptStartService.ExamTimingConfirmationRequired) asAccommodationActor(participant.name(),
+                () -> starts.startAccommodatedExam(new AttemptStartService.AccommodatedExamCommand(command, reference), true));
+        return revised.offer();
+    }
+
+    private void assertNoAccommodationStart() {
+        for (String table : List.of("attempt_assignment_start_binding", "attempt_accommodation_grant",
+                "attempt_lifecycle_state", "attempt_form", "attempt_command_receipt", "attempt_policy_snapshot",
+                "attempt_participant_subject", "attempt_trace_stream", "attempt_timing", "attempt_expiry_work",
+                "assignment_capacity_seat")) {
+            assertThat(count(table)).as(table).isZero();
+        }
     }
 
     private static byte[] mysqlUuid(UUID id) {
@@ -5282,11 +5593,12 @@ class AttemptStartMySqlIntegrationTest {
     @Autowired org.springframework.beans.factory.ObjectProvider<uk.gegc.quizmaker.features.attempt.application.AssignedCompletionActivityService> assignedActivities;
     @Autowired org.springframework.beans.factory.ObjectProvider<uk.gegc.quizmaker.features.attempt.domain.repository.AssignedActivityNoticeRepository> assignedNotices;
     @Autowired org.springframework.beans.factory.ObjectProvider<uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService> formalOpportunities;
+    @Autowired ObjectProvider<FormalExamAccommodation> accommodations;
 
     private AttemptStartService withGate(AttemptAllowanceService gate, Clock at) {
         return new AttemptStartServiceImpl(identity, sources, presets, policies, snapshots, contracts, selector, materializer, subjects, lifecycle, trace,
                 new CommandReceiptServiceImpl(new JdbcCommandReceiptRepository(new NamedParameterJdbcTemplate(source)), manager, at, metrics),
-                metrics, new JdbcNavigationRepository(new NamedParameterJdbcTemplate(source)), gate, timing, new JdbcUngradedActivityRepository(new NamedParameterJdbcTemplate(source)), manager, practiceLanguages, assignmentStartContexts, sectionedStarts, branchStarts, scenarioFlow, assignedActivities, assignedNotices, formalOpportunities);
+                metrics, new JdbcNavigationRepository(new NamedParameterJdbcTemplate(source)), gate, timing, new JdbcUngradedActivityRepository(new NamedParameterJdbcTemplate(source)), manager, practiceLanguages, assignmentStartContexts, sectionedStarts, branchStarts, scenarioFlow, assignedActivities, assignedNotices, formalOpportunities, accommodations);
     }
 
     private AttemptStartService randomStarts() {
@@ -5296,7 +5608,7 @@ class AttemptStartMySqlIntegrationTest {
     private AttemptStartService withSelector(QuestionSelectionService configured) {
         var receipt = new CommandReceiptServiceImpl(new JdbcCommandReceiptRepository(new NamedParameterJdbcTemplate(source)), manager, clock, metrics);
         return new AttemptStartServiceImpl(identity, sources, presets, policies, snapshots, contracts, configured, materializer,
-                subjects, lifecycle, trace, receipt, metrics, new JdbcNavigationRepository(new NamedParameterJdbcTemplate(source)), allowance, timing, new JdbcUngradedActivityRepository(new NamedParameterJdbcTemplate(source)), manager, practiceLanguages, assignmentStartContexts, sectionedStarts, branchStarts, scenarioFlow, assignedActivities, assignedNotices, formalOpportunities);
+                subjects, lifecycle, trace, receipt, metrics, new JdbcNavigationRepository(new NamedParameterJdbcTemplate(source)), allowance, timing, new JdbcUngradedActivityRepository(new NamedParameterJdbcTemplate(source)), manager, practiceLanguages, assignmentStartContexts, sectionedStarts, branchStarts, scenarioFlow, assignedActivities, assignedNotices, formalOpportunities, accommodations);
     }
     private static AttemptStartService.Command selected(AttemptStartService.Command c, Configuration selection) {
         return new AttemptStartService.Command(c.version(), c.quizId(), c.content(), c.publicationVersion(), c.key(), c.preset(),
@@ -5312,7 +5624,7 @@ class AttemptStartMySqlIntegrationTest {
     private AttemptStartService restarted() {
         var receipt = new CommandReceiptServiceImpl(new JdbcCommandReceiptRepository(new NamedParameterJdbcTemplate(source)), manager, clock, metrics);
         return new AttemptStartServiceImpl(identity, sources, presets, policies, snapshots, contracts, selector, materializer,
-                subjects, lifecycle, trace, receipt, metrics, new JdbcNavigationRepository(new NamedParameterJdbcTemplate(source)), allowance, timing, new JdbcUngradedActivityRepository(new NamedParameterJdbcTemplate(source)), manager, practiceLanguages, assignmentStartContexts, sectionedStarts, branchStarts, scenarioFlow, assignedActivities, assignedNotices, formalOpportunities);
+                subjects, lifecycle, trace, receipt, metrics, new JdbcNavigationRepository(new NamedParameterJdbcTemplate(source)), allowance, timing, new JdbcUngradedActivityRepository(new NamedParameterJdbcTemplate(source)), manager, practiceLanguages, assignmentStartContexts, sectionedStarts, branchStarts, scenarioFlow, assignedActivities, assignedNotices, formalOpportunities, accommodations);
     }
     private Object raced(AttemptStartService.Command command, int isolation) {
         authenticate(username);

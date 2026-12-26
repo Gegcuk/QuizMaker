@@ -17,6 +17,7 @@ import java.sql.SQLException;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.Optional;
 import java.util.UUID;
 
 import static uk.gegc.quizmaker.features.attempt.domain.model.receipt.ReceiptException.Reason.*;
@@ -43,9 +44,15 @@ public class JdbcCommandReceiptRepository implements CommandReceiptRepository {
                 VALUES (:id,1,:user,:key,:context,:operation,:target,:expected,:input,'IN_PROGRESS',:at)
                 ON DUPLICATE KEY UPDATE id=attempt_command_receipt.id
                 """, args);
-        return jdbc.queryForObject("""
+        return findForUpdate(request).orElseThrow(() -> new ReceiptException(CORRUPT_RECEIPT));
+    }
+
+    @Override
+    public Optional<Row> findForUpdate(Request request) {
+        return jdbc.query("""
                 SELECT * FROM attempt_command_receipt WHERE user_id=:user AND key_hash=:key FOR UPDATE
-                """, args, (row, index) -> read(row));
+                """, new MapSqlParameterSource("user", bytes(request.userId())).addValue("key", request.key().digest()),
+                (row, index) -> read(row)).stream().findFirst();
     }
 
     @Override

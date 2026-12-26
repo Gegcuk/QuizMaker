@@ -402,7 +402,11 @@ class PolicySnapshotMySqlIntegrationTest {
         Object original = sql.queryForObject("SELECT " + column + " FROM attempt_policy_snapshot WHERE id=?", Object.class, bytes(value.id()));
         sql.execute("ALTER TABLE attempt_policy_snapshot ALTER CHECK " + constraint + " NOT ENFORCED");
         try {
-            Object invalid = algorithm ? "MD5" : 2;
+            Object invalid = switch (column) {
+                case "hash_algorithm" -> "MD5";
+                case "canonical_version" -> 3;
+                default -> 2;
+            };
             sql.update("UPDATE attempt_policy_snapshot SET " + column + "=? WHERE id=?", invalid, bytes(value.id()));
             var reason = algorithm ? UNSUPPORTED_HASH_ALGORITHM : UNSUPPORTED_VERSION;
             rejected(() -> service(transactions).read(OWNER, new PolicySnapshotReference.Stored(value.id())), reason);

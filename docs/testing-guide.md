@@ -5686,6 +5686,32 @@ version and has no audit effect. Successful, conflicting and invalid-token
 requests exercise a real grant ID while MVC DEBUG and TRACE and JWT WARN are
 enabled.
 
+### Accommodation timing at formal start (#565)
+
+Use the internal authenticated D38 rostered start. An accommodation offer
+contains the nominal duration, actual available time, deadline and warnings.
+It does not reserve a seat or an attempt. The reference binds the exact
+assignment, publication, participant, command key and nominal timing. A changed
+duration produces a fresh offer. Declining discards the reference. Clock
+progress under the same absolute close does not invalidate it. An exact
+committed replay returns the original timing under current start authority,
+including while new starts are paused.
+
+```sh
+./mvnw -o test '-Dtest=AccommodationOverlayResolverTest,CanonicalPolicyFormatTest,AttemptStartMySqlIntegrationTest#accommodation*'
+```
+
+The unit fixtures cover the rounding and exact validity boundaries. MySQL
+fixtures use the real grant writer and start transaction for tied maximum
+grants, two learners, bounded scoped SQL, an expired or revoked increase,
+the remaining lower increase, a second timing change and a closed exam.
+Controlled lock waits prove both start/revocation orders and concurrent
+confirmation. A fresh read checks rollback after timing and grant evidence
+were written, and a failed grant read cannot fall back to ordinary timing.
+The D38 tests and existing local Postman scenario cover the existing HTTP
+contract. #641 owns the accommodation HTTP mapping and #712 owns public
+conformance.
+
 ### Formal exam attempt adjustments (#1071)
 
 Use JDK 17, disposable MySQL and the offline test environment.

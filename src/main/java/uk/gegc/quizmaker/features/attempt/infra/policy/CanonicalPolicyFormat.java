@@ -40,6 +40,11 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.snapshot.PolicySna
  * A material representation change requires a new supported canonical version and golden vector.
  */
 public final class CanonicalPolicyFormat {
+    private static final int ACCOMMODATED_FORMAL_VERSION = 2;
+
+    public static boolean supportsVersion(int version) {
+        return version == CANONICAL_VERSION || version == ACCOMMODATED_FORMAL_VERSION;
+    }
     private final JsonMapper mapper = JsonMapper.builder()
             .addModule(NavigationPolicyJson.module())
             .addModule(SelectionPolicyJson.module())
@@ -95,7 +100,10 @@ public final class CanonicalPolicyFormat {
             JsonNode root = reader.readTree(json);
             if (root == null || !root.isObject()) throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
             version(root.get("resolverVersion"));
-            version(root.get("canonicalVersion"));
+            int canonicalVersion = readVersion(root.get("canonicalVersion"));
+            if (!supportsVersion(canonicalVersion)) {
+                throw new PolicySnapshotException(UNSUPPORTED_VERSION);
+            }
             version(root.at("/policy/schemaVersion"));
             version(root.at("/preset/version"));
             if (root.at("/policy/navigation").has("rules")) version(root.at("/policy/navigation/rules/version"));
@@ -107,7 +115,12 @@ public final class CanonicalPolicyFormat {
                 throw new PolicySnapshotException(UNSUPPORTED_VERSION);
             }
             PolicyResolution reconstructed;
-            if (FormalExamPolicy.REFERENCE.equals(envelope.preset())) {
+            if (canonicalVersion == ACCOMMODATED_FORMAL_VERSION) {
+                if (!FormalExamPolicy.REFERENCE.equals(envelope.preset())) {
+                    throw new PolicySnapshotException(UNSUPPORTED_VERSION);
+                }
+                reconstructed = encodeAccommodatedFormalAssignment(envelope.policy());
+            } else if (FormalExamPolicy.REFERENCE.equals(envelope.preset())) {
                 reconstructed = encodeFormalAssignment(envelope.policy());
             } else if (ScenarioAssignmentPolicy.REFERENCE.equals(envelope.preset())) {
                 reconstructed = encodeAssignedScenario(envelope.policy());
@@ -193,13 +206,27 @@ public final class CanonicalPolicyFormat {
 
     public PolicyResolution encodeFormalAssignment(ResolvedAttemptPolicy policy) {
         var canonical = FormalAssignmentPreset.bind(policy.content(), policy.attempts(), policy.timing().overallDeadline());
+        return encodeFormal(policy, canonical, CANONICAL_VERSION);
+    }
+
+    public PolicyResolution encodeAccommodatedFormalAssignment(ResolvedAttemptPolicy policy) {
+        var timing = policy.timing();
+        var canonical = FormalAssignmentPreset.bindAccommodation(policy.content(), policy.attempts(),
+                timing.overallDeadline(), timing.duration());
+        return encodeFormal(policy, canonical, ACCOMMODATED_FORMAL_VERSION);
+    }
+
+    private PolicyResolution encodeFormal(ResolvedAttemptPolicy policy, ResolvedAttemptPolicy canonical, int version) {
         if (!canonical.equals(policy)) throw new PolicyResolutionException(CANONICALIZATION_FAILED);
         var assignment = new ValueSource(AUTHOR, 1);
         var origins = new TreeMap<String, ValueSource>();
         defaultProvenance(policy).keySet().stream().filter(key -> key.equals("attempts.maximumAttempts")
                 || key.startsWith("attempts.cooldown") || key.startsWith("timing.overallDeadline"))
                 .forEach(key -> origins.put(key, assignment));
-        return encode(FormalExamPolicy.REFERENCE, policy, origins);
+        if (version == ACCOMMODATED_FORMAL_VERSION) {
+            origins.put("timing.durationSeconds", new ValueSource(ACCOMMODATION, 1));
+        }
+        return encode(FormalExamPolicy.REFERENCE, policy, origins, ResolvedAttemptPolicy.SectionMode.IMPLICIT_FLAT, version);
     }
 
     public PolicyResolution encodeAssignedScenario(ResolvedAttemptPolicy policy) {
@@ -215,10 +242,14 @@ public final class CanonicalPolicyFormat {
     }
 
     private static void version(JsonNode value) {
+        if (readVersion(value) != 1) throw new PolicySnapshotException(UNSUPPORTED_VERSION);
+    }
+
+    private static int readVersion(JsonNode value) {
         if (value == null || !value.isIntegralNumber() || !value.canConvertToInt()) {
             throw new PolicySnapshotException(CORRUPT_SNAPSHOT);
         }
-        if (value.intValue() != 1) throw new PolicySnapshotException(UNSUPPORTED_VERSION);
+        return value.intValue();
     }
 
     public PolicyResolution encode(PresetReference preset, ResolvedAttemptPolicy policy,
@@ -254,6 +285,12 @@ public final class CanonicalPolicyFormat {
 
     private PolicyResolution encode(PresetReference preset, ResolvedAttemptPolicy policy,
                                     Map<String, ValueSource> overriddenSources, ResolvedAttemptPolicy.SectionMode sections) {
+        return encode(preset, policy, overriddenSources, sections, CANONICAL_VERSION);
+    }
+
+    private PolicyResolution encode(PresetReference preset, ResolvedAttemptPolicy policy,
+                                    Map<String, ValueSource> overriddenSources, ResolvedAttemptPolicy.SectionMode sections,
+                                    int canonicalVersion) {
         if (preset == null || policy == null || overriddenSources == null
                 || policy.content().sections() != sections
                 || overriddenSources.entrySet().stream().anyMatch(e -> e.getKey() == null || e.getValue() == null)) {
@@ -265,11 +302,11 @@ public final class CanonicalPolicyFormat {
                 throw new PolicyResolutionException(CANONICALIZATION_FAILED);
             }
             provenance.putAll(overriddenSources);
-            var envelope = new Envelope(RESOLVER_VERSION, CANONICAL_VERSION, HASH_ALGORITHM, preset, policy, provenance);
+            var envelope = new Envelope(RESOLVER_VERSION, canonicalVersion, HASH_ALGORITHM, preset, policy, provenance);
             String json = mapper.writeValueAsString(envelope);
             String hash = HexFormat.of().formatHex(MessageDigest.getInstance(HASH_ALGORITHM)
                     .digest(json.getBytes(StandardCharsets.UTF_8)));
-            return new PolicyResolution(RESOLVER_VERSION, CANONICAL_VERSION, HASH_ALGORITHM,
+            return new PolicyResolution(RESOLVER_VERSION, canonicalVersion, HASH_ALGORITHM,
                     preset, policy, provenance, json, hash);
         } catch (JsonProcessingException | IllegalArgumentException | NoSuchAlgorithmException ex) {
             // Do not attach the exception: serializer diagnostics can include policy values.

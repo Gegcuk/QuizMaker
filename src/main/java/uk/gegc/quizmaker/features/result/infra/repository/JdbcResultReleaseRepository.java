@@ -45,7 +45,7 @@ public class JdbcResultReleaseRepository implements ResultReleaseRepository {
                     BIN_TO_UUID(q.quiz_id) quiz_id,BIN_TO_UUID(q.owner_id) owner_id,
                     BIN_TO_UUID(u.user_id) user_id,
                     r.schema_version=1 AND r.scoring_contract='binary-result/v1' AND s.schema_version=1
-                    AND i.schema_version=1 AND p.schema_version=1 AND p.resolver_version=1 AND p.canonical_version=1
+                    AND i.schema_version=1 AND p.schema_version=1 AND p.resolver_version=1 AND p.canonical_version IN (1,2)
                     AND p.hash_algorithm='SHA-256' AND q.schema_version=1 AND f.schema_version=1
                     AND t.schema_version=1 AND u.schema_version=1 AND u.subject_type='AUTHENTICATED_USER'
                     AND l.lifecycle_version=1 AND l.execution_state='SUBMITTED' AND l.answer_collection_state='COMPLETE'

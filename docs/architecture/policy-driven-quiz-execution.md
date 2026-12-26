@@ -7454,6 +7454,25 @@ Accessibility also requires:
 
 [Q16/Q17](./decision-register.md#quiz-certificate-batch-approved) choose the maximum valid EXTRA_TIME_25/50/100 increase without addition and round computed duration up to seconds. Resolve before start and retain the grant snapshot. The earliest absolute assignment close still wins: a participant nominally entitled to 45 minutes with only 25 left may start after an explicit shorter-time warning. There is no automatic assignment extension or mutation of an active captured allowance. Bounds/overflow/compatibility evidence remains preparation.
 
+[#565](https://github.com/Gegcuk/QuizMaker/issues/565) composes this timing
+with the canonical authenticated rostered D38 start. Preview reads the exact
+scope and produces a server-authenticated timing reference. Fresh admission
+holds the assignment and learner guards used by grant changes. If the offered
+duration changed, the command returns a revised offer before reserving a
+receipt, starting a clock or spending an allowance or seat. The next command
+rechecks authority, timing, the closing window and admission. Pending offers
+are stateless, so the participant may discard an offer or request fresh
+terms after a server key rotation. The original command and reference still
+recover a committed start, using its saved timing and current start access.
+
+An accommodated start writes the effective policy and its hash, timing, form,
+trace, allowance and receipt together. Canonical policy version 2 identifies
+the adjusted duration. Existing formal policy snapshots retain their version 1
+bytes and hash. Tied grant references and overlay provenance are stored
+separately so #1050 can retire grant metadata while retaining the independently
+required timing. The internal outcome supplies #641. The existing public start,
+certificate opportunity and risk-retake paths keep their current contracts.
+
 ### Overall timing overlay (#564)
 
 `AccommodationOverlayResolver` accepts a resolved policy and trusted facts for the exact

@@ -56,6 +56,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.retake.RetakeEligibility;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
 import java.util.function.BiConsumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 import java.util.stream.Collectors;
@@ -83,6 +84,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
     private final ObjectProvider<AssignedActivityNoticeRepository> assignedNotices;
     private final ObjectProvider<FormalExamOpportunityService> formalOpportunities;
     private final AttemptTimingService timing;
+    private final ObjectProvider<FormalExamAccommodation> accommodations;
     private final AuthenticatedSubjectResolver identity;
     private final QuizPracticeSourceService sources;
     private final AttemptPresetService presets;
@@ -113,7 +115,8 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                                    ObjectProvider<AssignedScenarioParticipantFlow> scenarioFlow,
                                    ObjectProvider<AssignedCompletionActivityService> assignedActivities,
                                    ObjectProvider<AssignedActivityNoticeRepository> assignedNotices,
-                                   ObjectProvider<FormalExamOpportunityService> formalOpportunities) {
+                                   ObjectProvider<FormalExamOpportunityService> formalOpportunities,
+                                   ObjectProvider<FormalExamAccommodation> accommodations) {
         this.read = AttemptTransactions.readCommitted(manager); this.read.setReadOnly(true);
         this.allowance = allowance; this.timing = timing; this.activities = activities;
         this.practiceLanguages = practiceLanguages;
@@ -124,6 +127,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         this.assignedActivities = assignedActivities;
         this.assignedNotices = assignedNotices;
         this.formalOpportunities = formalOpportunities;
+        this.accommodations = accommodations;
         this.identity = identity; this.sources = sources; this.presets = presets; this.policies = policies;
         this.snapshots = snapshots; this.contracts = contracts; this.selection = selection; this.forms = forms;
         this.subjects = subjects; this.lifecycle = lifecycle; this.trace = trace; this.receipts = receipts; this.metrics = metrics; this.navigation = navigation;
@@ -168,11 +172,59 @@ public class AttemptStartServiceImpl implements AttemptStartService {
     }
 
     private AssignedScenarioStart startAssignment(AssignmentCommand command, AssignmentChannel channel) {
+        return startAssignment(command, channel, null).start();
+    }
+
+    @Override public ExamTimingOffer previewAccommodatedExam(AssignmentCommand command) {
+        var transaction = AttemptTransactions.readCommitted(read.getTransactionManager());
+        AttemptTransactions.requireCompatible(transaction.getTransactionManager(), true);
+        validateAssignment(command);
+        var service = assignmentStarts.getIfUnique();
+        require(service != null, ELIGIBILITY_UNAVAILABLE);
+        var subject = resolveSubject();
+        try {
+            return transaction.execute(status -> {
+                try {
+                    var input = authorizeAssignment(command, AssignmentChannel.FORMAL_OPEN, service, subject, false);
+                    return prepareAccommodation(command, service, input).offer();
+                } catch (RuntimeException failure) { throw translate(failure); }
+            });
+        } catch (RuntimeException failure) { throw translate(failure); }
+    }
+
+    @Override public AccommodatedExamOutcome startAccommodatedExam(AccommodatedExamCommand launch, boolean newStartsEnabled) {
+        var accommodation = accommodationService();
+        require(launch != null && (launch.offerReference() == null || launch.offerReference().matches("[0-9a-f]{64}")),
+                INVALID_INPUT);
+        var channel = newStartsEnabled ? AssignmentChannel.FORMAL_OPEN : AssignmentChannel.FORMAL_PAUSED;
+        try {
+            var outcome = startAssignment(launch.assignment(), channel, launch);
+            if (outcome.confirmation() != null) return new ExamTimingConfirmationRequired(outcome.confirmation());
+            return new AccommodatedExamStarted(outcome.start().result(), outcome.captured());
+        } catch (AttemptStartException failure) {
+            accommodation.count(switch (failure.reason()) {
+                case UNKNOWN_OUTCOME -> "unknown_outcome";
+                case PERSISTENCE_UNAVAILABLE -> "failed";
+                default -> "denied";
+            });
+            throw failure;
+        }
+    }
+
+    private record AssignmentExecution(AssignedScenarioStart start, ExamTimingOffer confirmation, ExamTiming captured) { }
+
+    private FormalExamAccommodation accommodationService() {
+        var service = accommodations.getIfUnique();
+        require(service != null, ELIGIBILITY_UNAVAILABLE);
+        return service;
+    }
+
+    private AssignmentExecution startAssignment(AssignmentCommand command, AssignmentChannel channel,
+            AccommodatedExamCommand launch) {
         long started = System.nanoTime();
         try {
             AttemptTransactions.requireCompatible(read.getTransactionManager(), true);
-            require(command != null && command.publication() != null && command.key() != null, INVALID_INPUT);
-            require(command.version() == 1, UNSUPPORTED_VERSION);
+            validateAssignment(command);
             var service = assignmentStarts.getIfUnique();
             require(service != null, ELIGIBILITY_UNAVAILABLE);
             var subject = resolveSubject();
@@ -183,47 +235,35 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                     .put("publication", publication.snapshotId().toString())
                     .put("publicationVersion", publication.assignmentVersion());
             if (command.riskOfferId() != null) input.put("riskOfferId", command.riskOfferId().toString());
+            if (launch != null) input.put("accommodationOffer", launch.offerReference());
             var request = new CommandReceipt.Request(1, subject.userId(), publication.assignmentId(),
                     AttemptCommands.Type.START, publication.snapshotId(), publication.assignmentVersion(),
                     command.key(), CanonicalCommandInput.fingerprint(1, input));
-            var result = execute(request, () -> {
-                require(subject.equals(identity.resolveCurrent(subject.attemptId())), ACCESS_DENIED);
-                var context = service.lockAuthorizedPublication(publication, subject);
-                var definition = context.assignment().definition();
-                require(definition.policy().completionActivityPublicationId() == null, ACCESS_DENIED);
-                boolean scenario = definition.policy().scenario() != null;
-                require(channel != AssignmentChannel.SCENARIO || scenario, ACCESS_DENIED);
-                if (channel == AssignmentChannel.FORMAL_OPEN || channel == AssignmentChannel.FORMAL_PAUSED) {
-                    require(FormalExamPolicy.REFERENCE.equals(definition.policy().preset()), ACCESS_DENIED);
-                    var exam = definition.policy().formalExam();
-                    require(exam != null && exam.supportsParticipantStart()
-                            && (exam.release().rule().schedule() == null || !exam.release().rule().schedule().instant()
-                                    .isBefore(definition.availability().closesAt())),
-                            UNSUPPORTED_CAPABILITY);
-                }
-                require(command.riskOfferId() == null || channel == AssignmentChannel.FORMAL_OPEN
-                        || channel == AssignmentChannel.FORMAL_PAUSED, UNSUPPORTED_CAPABILITY);
-                var source = scenario ? sources.lockPublishedScenario(definition.quizRevisionId())
-                        : sources.lockPublishedRevision(definition.quizRevisionId());
-                RetakeEligibility.Scope allowanceScope = null;
-                if (scenario || FormalExamPolicy.REFERENCE.equals(definition.policy().preset())) {
-                    allowanceScope = new RetakeEligibility.Scope(subject.userId(), RetakeEligibility.ContextKind.ASSIGNMENT,
-                            publication.assignmentId(), RetakeEligibility.VERSION);
-                    // Queue this entrant before touching the receipt's secondary unique index.
-                    // A queued duplicate there can block inserts for other learners in its key range.
-                    allowance.lockAssignment(allowanceScope);
-                }
-                // Queue competing new entrants before reserving their receipts. Existing seats
-                // and unlimited assignments do not participate in the assignment-wide lock.
-                service.lockCapacityForStart(context);
-                return new AssignmentInput(context, source, allowanceScope);
-            }, (authorized, commandId) -> {
+            Predicate<AssignmentInput> ready = launch == null ? null : authorized -> {
                 require(channel != AssignmentChannel.FORMAL_PAUSED, STARTS_PAUSED);
-                if (channel == AssignmentChannel.FORMAL_OPEN) service.requireParticipantReadAccess(authorized.context);
-                return createAssignment(command, subject, service, authorized, commandId);
-            },
-                    (authorized, receipt) -> authorized.replayWarning =
-                            service.replayCapacityWarning(authorized.context, receipt.acknowledgement().attemptId()));
+                authorized.accommodation = prepareAccommodation(command, service, authorized);
+                authorized.admission = service.checkCapacity(authorized.context);
+                require(authorized.admission != CapacityAdmission.EXHAUSTED, CAPACITY_EXHAUSTED);
+                return accommodationService().accepts(authorized.accommodation, launch.offerReference());
+            };
+            var result = execute(request, () -> authorizeAssignment(command, channel, service, subject, true),
+                    (authorized, commandId) -> {
+                        require(channel != AssignmentChannel.FORMAL_PAUSED, STARTS_PAUSED);
+                        if (channel == AssignmentChannel.FORMAL_OPEN && launch == null) {
+                            service.requireParticipantReadAccess(authorized.context);
+                        }
+                        var acknowledgement = createAssignment(command, subject, service, authorized, commandId);
+                        if (launch != null) authorized.captured = accommodationService().captured(acknowledgement.attemptId());
+                        return acknowledgement;
+                    }, (authorized, receipt) -> {
+                        var attempt = receipt.acknowledgement().attemptId();
+                        authorized.replayWarning = service.replayCapacityWarning(authorized.context, attempt);
+                        if (launch != null) authorized.captured = accommodationService().captured(attempt);
+                    }, ready);
+            if (result.receipt() == null) {
+                accommodationService().count("confirmation_required");
+                return new AssignmentExecution(null, result.access().accommodation.offer(), null);
+            }
             var stored = result.receipt();
             var ack = stored.receipt().acknowledgement();
             var admitted = result.access();
@@ -232,7 +272,12 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                     ack.stateVersion(), stored.replayed(), overage ? Warning.ASSIGNMENT_CAPACITY_EXCEEDED : null);
             recordAssignmentStartAfterCompletion(acknowledgement.replayed() ? "replayed" : "success", started,
                     capacityOutcome(admitted, stored.replayed()));
-            return new AssignedScenarioStart(acknowledgement, admitted.context.assignment().definition().availability().closesAt());
+            if (launch != null) {
+                accommodationService().completed(stored.replayed(), admitted.accommodation);
+            }
+            var start = new AssignedScenarioStart(acknowledgement,
+                    admitted.context.assignment().definition().availability().closesAt());
+            return new AssignmentExecution(start, null, admitted.captured);
         } catch (AttemptTransactionException failure) {
             recordAssignmentStart(failure.reason().name().toLowerCase(Locale.ROOT), started);
             throw failure;
@@ -243,6 +288,61 @@ public class AttemptStartServiceImpl implements AttemptStartService {
             if (bounded.reason() == CAPACITY_UNAVAILABLE) recordCapacity("unavailable");
             throw bounded;
         }
+    }
+
+    private static void validateAssignment(AssignmentCommand command) {
+        require(command != null && command.publication() != null && command.key() != null, INVALID_INPUT);
+        require(command.version() == 1, UNSUPPORTED_VERSION);
+    }
+
+    private AssignmentInput authorizeAssignment(AssignmentCommand command, AssignmentChannel channel,
+            AssignmentStartContextService service, AttemptSubject subject, boolean start) {
+        require(subject.equals(identity.resolveCurrent(subject.attemptId())), ACCESS_DENIED);
+        var publication = command.publication();
+        var context = service.lockAuthorizedPublication(publication, subject);
+        var definition = context.assignment().definition();
+        require(definition.policy().completionActivityPublicationId() == null, ACCESS_DENIED);
+        boolean scenario = definition.policy().scenario() != null;
+        require(channel != AssignmentChannel.SCENARIO || scenario, ACCESS_DENIED);
+        if (channel == AssignmentChannel.FORMAL_OPEN || channel == AssignmentChannel.FORMAL_PAUSED) {
+            require(FormalExamPolicy.REFERENCE.equals(definition.policy().preset()), ACCESS_DENIED);
+            var exam = definition.policy().formalExam();
+            require(exam != null && exam.supportsParticipantStart()
+                    && (exam.release().rule().schedule() == null || !exam.release().rule().schedule().instant()
+                            .isBefore(definition.availability().closesAt())),
+                    UNSUPPORTED_CAPABILITY);
+        }
+        require(command.riskOfferId() == null || channel == AssignmentChannel.FORMAL_OPEN
+                || channel == AssignmentChannel.FORMAL_PAUSED, UNSUPPORTED_CAPABILITY);
+        var source = scenario ? sources.lockPublishedScenario(definition.quizRevisionId())
+                : sources.lockPublishedRevision(definition.quizRevisionId());
+        RetakeEligibility.Scope allowanceScope = null;
+        if (scenario || FormalExamPolicy.REFERENCE.equals(definition.policy().preset())) {
+            allowanceScope = new RetakeEligibility.Scope(subject.userId(), RetakeEligibility.ContextKind.ASSIGNMENT,
+                    publication.assignmentId(), RetakeEligibility.VERSION);
+            // Queue this entrant before touching the receipt's secondary unique index.
+            if (start) allowance.lockAssignment(allowanceScope);
+        }
+        // Only a start attempt prepares the capacity lock row. A preview reserves no seat.
+        if (start) service.lockCapacityForStart(context);
+        return new AssignmentInput(context, source, allowanceScope);
+    }
+
+    private FormalExamAccommodation.Plan prepareAccommodation(AssignmentCommand command,
+            AssignmentStartContextService service, AssignmentInput input) {
+        service.requireParticipantReadAccess(input.context);
+        requireFreshAssignment(command, service, input);
+        var definition = input.context.assignment().definition();
+        var exam = definition.policy().formalExam();
+        // Certificate windows and risk offers remain on their own start path.
+        require(exam != null && exam.supportsD38() && exam.certificate() == null && command.riskOfferId() == null,
+                UNSUPPORTED_CAPABILITY);
+        var terms = formalTerms(exam);
+        allowance.checkAssignment(input.allowanceScope, terms);
+        var content = new ContentPolicy(definition.quizRevisionId(), definition.contentSchemaVersion(),
+                FormMode.PRECOMPUTED, SectionMode.IMPLICIT_FLAT, CaseMode.NOT_CONFIGURED);
+        var base = policies.resolveFormalAssignment(content, terms, input.context.closesAt());
+        return accommodationService().resolve(command, input.context, base);
     }
 
     @Override public Result startAssignedCompletionActivity(AssignedActivityCommand command) {
@@ -391,6 +491,8 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         private final RetakeEligibility.Scope allowanceScope;
         private CapacityAdmission admission;
         private boolean replayWarning;
+        private FormalExamAccommodation.Plan accommodation;
+        private ExamTiming captured;
 
         private AssignmentInput(AssignmentEligibility.Context context, QuizPracticeSourceService.PublishedRevision source,
                 RetakeEligibility.Scope allowanceScope) {
@@ -419,9 +521,8 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         if (formal) {
             var exam = definition.policy().formalExam();
             require(exam != null && exam.release() != null && closesAt != null, ELIGIBILITY_UNAVAILABLE);
-            formalTerms = new AttemptLimitPolicy(AttemptLimitMode.FIXED_COUNT, exam.attemptLimit(),
-                    Duration.ofSeconds(exam.cooldownSeconds()));
-            allowance.checkAssignment(input.allowanceScope, formalTerms);
+            formalTerms = formalTerms(exam);
+            if (input.accommodation == null) allowance.checkAssignment(input.allowanceScope, formalTerms);
             if (exam.certificate() != null || command.riskOfferId() != null) {
                 opportunities = formalOpportunities.getIfUnique();
                 require(opportunities != null, ELIGIBILITY_UNAVAILABLE);
@@ -429,7 +530,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                 closesAt = opportunity.deadline();
             }
         }
-        var admission = service.checkCapacity(input.context);
+        var admission = input.accommodation == null ? service.checkCapacity(input.context) : input.admission;
         require(admission != CapacityAdmission.EXHAUSTED, CAPACITY_EXHAUSTED);
 
         var source = input.source;
@@ -441,13 +542,22 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         var content = new ContentPolicy(revision.id(), revision.schemaVersion(), FormMode.PRECOMPUTED,
                 SectionMode.IMPLICIT_FLAT, CaseMode.NOT_CONFIGURED);
 
-        var resolution = formal
-                ? policies.resolveFormalAssignment(content, formalTerms, closesAt)
-                : policies.resolve(new PolicyResolutionRequest(1, 1, PolicyResolutionRequest.HASH_ALGORITHM,
-                        preset, content, List.of()));
+        PolicyResolution resolution;
+        if (input.accommodation != null) {
+            require(content.equals(input.accommodation.base().policy().content()), ELIGIBILITY_UNAVAILABLE);
+            resolution = accommodationService().policy(input.accommodation);
+        } else {
+            resolution = formal ? policies.resolveFormalAssignment(content, formalTerms, closesAt)
+                    : policies.resolve(new PolicyResolutionRequest(1, 1, PolicyResolutionRequest.HASH_ALGORITHM,
+                            preset, content, List.of()));
+        }
+        var anchor = input.accommodation != null ? input.accommodation.at()
+                : opportunity != null && opportunity.first() ? opportunity.acceptedAt() : null;
         var acknowledgement = persistStart(subject, source.ownerId(), revision, resolution,
-                commandId, null, null, null, null, false, false, opportunity == null ? null : opportunity.retainedSelection(),
-                opportunity != null && opportunity.first() ? opportunity.acceptedAt() : null);
+                commandId, null, null, null, null, false, false, opportunity == null ? null : opportunity.retainedSelection(), anchor);
+        if (input.accommodation != null) {
+            accommodationService().capture(command.publication().assignmentId(), acknowledgement.attemptId(), input.accommodation);
+        }
         // The binding both spends the formal entrant's allowance and freezes the shared terms
         // for publication. The shared assignment head and entrant guard are held until commit.
         service.bindAttempt(command.publication(), input.context, acknowledgement.attemptId(), admission);
@@ -458,6 +568,11 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         }
         input.admission = admission;
         return acknowledgement;
+    }
+
+    private static AttemptLimitPolicy formalTerms(FormalExamPolicy exam) {
+        return new AttemptLimitPolicy(AttemptLimitMode.FIXED_COUNT, exam.attemptLimit(),
+                Duration.ofSeconds(exam.cooldownSeconds()));
     }
 
     private CommandReceipt.Acknowledgement createScenarioAssignment(AttemptSubject subject,
@@ -599,6 +714,12 @@ public class AttemptStartServiceImpl implements AttemptStartService {
 
     private <T> AuthorizedReceipt<T> execute(CommandReceipt.Request request, Supplier<T> authorize,
             BiFunction<T, UUID, CommandReceipt.Acknowledgement> write, BiConsumer<T, CommandReceipt.Stored> replay) {
+        return execute(request, authorize, write, replay, null);
+    }
+
+    private <T> AuthorizedReceipt<T> execute(CommandReceipt.Request request, Supplier<T> authorize,
+            BiFunction<T, UUID, CommandReceipt.Acknowledgement> write, BiConsumer<T, CommandReceipt.Stored> replay,
+            Predicate<T> ready) {
         // Invocation-local state: never retained across a retry, thread or process restart.
         class Invocation {
             T access;
@@ -611,11 +732,15 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         }
         var call = new Invocation();
         try {
-            var receipt = receipts.execute(request, () -> call.checked(() -> call.access = authorize.get()),
-                    id -> call.checked(() -> write.apply(call.access, id)), stored -> call.checked(() -> {
-                        replay.accept(call.access, stored);
-                        return null;
-                    }));
+            CommandReceiptService.Authorization check = () -> call.checked(() -> call.access = authorize.get());
+            CommandReceiptService.Work work = id -> call.checked(() -> write.apply(call.access, id));
+            CommandReceiptService.ReplayCheck verify = stored -> call.checked(() -> {
+                replay.accept(call.access, stored);
+                return null;
+            });
+            var receipt = ready == null ? receipts.execute(request, check, work, verify)
+                    : receipts.executeIf(request, check, () -> call.checked(() -> ready.test(call.access)), work, verify)
+                            .orElse(null);
             return new AuthorizedReceipt<>(receipt, call.access);
         } catch (ReceiptException failure) {
             // Restore bounded callback denials only when receipt execution confirms the outcome.

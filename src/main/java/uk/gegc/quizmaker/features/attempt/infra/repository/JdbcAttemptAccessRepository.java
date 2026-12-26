@@ -118,7 +118,7 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
                     WHERE l.attempt_id=UUID_TO_BIN(:attempt)
                       AND l.activity_kind=:kind
                       AND s.schema_version=1 AND s.last_sequence>=2 AND f.schema_version=1
-                      AND p.schema_version=1 AND p.resolver_version=1 AND p.canonical_version=1
+                      AND p.schema_version=1 AND p.resolver_version=1 AND p.canonical_version IN (1,2)
                       AND CAST(p.hash_algorithm AS BINARY)='SHA-256' AND %s
                       AND l.lifecycle_version=1 AND l.row_version>=1 AND l.started_at IS NOT NULL
                     FOR SHARE
