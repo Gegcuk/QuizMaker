@@ -53,6 +53,10 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import uk.gegc.quizmaker.features.assignment.application.AccommodationRetentionService;
+import uk.gegc.quizmaker.features.assignment.application.AccommodationRetentionAuthority.Control;
+import uk.gegc.quizmaker.features.assignment.application.AccommodationRetentionAuthority.Protection;
+import uk.gegc.quizmaker.features.assignment.application.AccommodationRestoreControl.Window;
 import uk.gegc.quizmaker.features.assignment.application.AssignmentAdministrationAuthority;
 import uk.gegc.quizmaker.features.assignment.application.AssignmentManagementAuthority;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentAdministration.AccessEntry;
@@ -201,6 +205,8 @@ class QuizPublicationHttpMySqlIntegrationTest {
     private static final String ADMIN_PASSWORD = System.getenv().getOrDefault("TEST_MYSQL_ADMIN_PASSWORD", "root");
     private static final String OPTIONS = "?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC";
 
+    @Autowired AccommodationRetentionService retention;
+    @Autowired AccommodationRetentionFixture installation;
     @Autowired MockMvc mvc;
     @Autowired ObjectMapper json;
     @Autowired JdbcTemplate sql;
@@ -234,6 +240,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
 
         @Override
         public void afterTestClass(TestContext ignored) {
+            admin().execute("DROP DATABASE IF EXISTS " + CATALOG + "_a31");
             admin().execute("DROP DATABASE IF EXISTS " + CATALOG);
         }
     }
@@ -245,6 +252,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
 
     @AfterEach
     void clearRequestAndFaultState() {
+        installation.reset();
         SecurityContextHolder.clearContext();
         faults.mode = null;
         faults.contenders = null;
@@ -4902,6 +4910,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
                 .path("timingDetails").has("accommodation")).isFalse();
         assertThat(seats(exam)).isEqualTo(2);
 
+        captureGrantSnapshot(exam);
         CLOCK.at(now.plusSeconds(60));
         revokeTime(teacher, exam, winner);
         var replayed = accommodationCount("replayed");
@@ -4938,7 +4947,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
         var ordinaryPolicy = snapshots.readCurrent(teacher.id(), standard.policySnapshotId()).resolution().policy();
         assertThat(grantedPolicy.timing()).isEqualTo(extended.policy());
         assertThat(grantedPolicy).usingRecursiveComparison().ignoringFields("timing").isEqualTo(ordinaryPolicy);
-        checkAccommodationViews(exam, teacher, learner, winner, attempt, captured);
+        var operator = checkAccommodationViews(exam, teacher, learner, winner, attempt, captured);
 
         // Only the peer is due at the ordinary deadline. The accommodated learner can still finish all 20 items.
         CLOCK.at(now.plusSeconds(1800));
@@ -4972,6 +4981,116 @@ class QuizPublicationHttpMySqlIntegrationTest {
         assertThat(visible.path("passed").booleanValue()).isTrue();
         assertThat(releasedAttemptIds(attempt, peerId)).containsExactlyInAnyOrder(attempt.toString(), peerId.toString());
         expect(request(learner, get(path + "/answer-key"), null), 409);
+
+        verifyGrantRecovery(exam, winner, teacher, learner, operator, path, visible, key, accepted);
+    }
+
+    private void captureGrantSnapshot(FormalExam exam) {
+        var archive = CATALOG + "_a31";
+        admin().execute("CREATE DATABASE " + archive);
+        for (var table : List.of("assignment_accommodation_grant_versions", "attempt_accommodation_grant",
+                "attempt_assignment_start_binding")) {
+            sql.execute("CREATE TABLE " + archive + "." + table + " LIKE " + table);
+            sql.update("INSERT INTO " + archive + "." + table + " SELECT * FROM " + table
+                    + " WHERE assignment_id=UUID_TO_BIN(?)", exam.assignment().toString());
+        }
+    }
+
+    private void verifyGrantRecovery(FormalExam exam, UUID winner, Persona teacher, Persona learner, Persona operator,
+                                     String path, JsonNode visible, UUID key, JsonNode accepted) throws Exception {
+        var scope = installation.scope(exam.assignment());
+        var publication = uuid(exam.launch(), "publicationId");
+        var detail = accommodationPath(exam) + "/" + winner;
+        var support = path + "/accommodation";
+        var cutoff = exam.close().plus(90, ChronoUnit.DAYS);
+        CLOCK.at(cutoff);
+        var candidates = retention.preview(scope, publication, null, 10).eligible();
+        assertThat(candidates).hasSize(2);
+        var linked = candidates.stream().filter(row -> row.grantId().equals(winner)).findFirst().orElseThrow();
+        assertThat(linked.links()).isOne();
+        assertThat(linked.version()).isEqualTo(2);
+        // A stale reference invalidates the preview, even when the version and link count are unchanged.
+        String previous = sql.queryForObject("SELECT overlay_hash FROM attempt_accommodation_grant WHERE grant_id=UUID_TO_BIN(?)",
+                String.class, winner.toString());
+        sql.update("UPDATE attempt_accommodation_grant SET overlay_hash=REPEAT('0',64) WHERE grant_id=UUID_TO_BIN(?)", winner.toString());
+        assertThat(retention.remove(new AccommodationRetentionService.Command(UUID.randomUUID(), scope, linked)).outcome())
+                .isEqualTo(AccommodationRetentionService.Outcome.PENDING);
+        sql.update("UPDATE attempt_accommodation_grant SET overlay_hash=? WHERE grant_id=UUID_TO_BIN(?)", previous, winner.toString());
+        for (var target : candidates) {
+            var removal = new AccommodationRetentionService.Command(UUID.randomUUID(), scope, target);
+            var result = retention.remove(removal);
+            assertThat(result.removedAt()).isEqualTo(cutoff);
+            assertThat(result.backupDeadline()).isEqualTo(cutoff.plus(30, ChronoUnit.DAYS));
+            assertThat(result.backup()).isEqualTo(AccommodationRetentionService.Backup.PENDING);
+        }
+        assertThat(fresh(() -> accommodationVersions(exam))).isZero();
+        CLOCK.at(exam.close());
+        expect(request(teacher, get(detail), null), 404);
+        expect(request(operator, get(support), null), 503);
+        assertThat(body(request(learner, get(path), null), 200).path("result")).isEqualTo(visible);
+
+        // Archive only committed facts on a separate connection. Restore the older, still-active grant.
+        String catalog = CATALOG + "_a31";
+        var outside = new JdbcTemplate(new DriverManagerDataSource(server() + catalog + OPTIONS, ADMIN_USER, ADMIN_PASSWORD));
+        outside.execute("CREATE TABLE accommodation_retirement LIKE " + CATALOG + ".accommodation_retirement");
+        outside.update("INSERT INTO accommodation_retirement SELECT * FROM " + CATALOG
+                + ".accommodation_retirement WHERE assignment_id=UUID_TO_BIN(?)", exam.assignment().toString());
+        tx.executeWithoutResult(status -> {
+            sql.update("DELETE FROM accommodation_retirement WHERE assignment_id=UUID_TO_BIN(?)", exam.assignment().toString());
+            for (var table : List.of("assignment_accommodation_grant_versions", "attempt_accommodation_grant"))
+                sql.update("INSERT INTO " + table + " SELECT * FROM " + catalog + "." + table);
+        });
+        assertThat(fresh(() -> accommodationVersions(exam))).isEqualTo(2);
+        installation.reset();
+        installation.unavailable = true;
+        expect(request(teacher, get(detail), null), 503);
+        var restoreId = UUID.randomUUID();
+        installation.archive = outside;
+        installation.window = new Window(scope, restoreId, UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), 2);
+        installation.unavailable = false;
+        expect(request(teacher, get(accommodationPath(exam)), null), 503);
+        expect(request(operator, get(support), null), 503);
+        expect(command(teacher, detail + "/revoke", UUID.randomUUID(), accommodationRevoke(1)), 503);
+        expect(command(learner, exam.startPath() + "/accommodation/start", key, accepted), 503);
+        var recovered = beans.createBean(uk.gegc.quizmaker.features.assignment.application.impl.AccommodationRetentionServiceImpl.class);
+        CLOCK.at(cutoff.plus(7, ChronoUnit.DAYS));
+        assertThat(recovered.replay(scope, restoreId, 1).outcome()).isEqualTo(AccommodationRetentionService.Outcome.CONFLICT);
+        var failed = new java.util.concurrent.atomic.AtomicBoolean();
+        var firstChange = installation.entry(installation.window, 1).change();
+        doAnswer(invocation -> {
+            var evidence = invocation.callRealMethod();
+            assertThat(retirementCount(exam)).isOne();
+            if (failed.compareAndSet(false, true)) throw new IllegalStateException("Reached replay write");
+            return evidence;
+        }).when(executionAudit).record(argThat(fact -> fact != null && firstChange.command().id().equals(fact.correlationId())));
+        assertThatThrownBy(() -> recovered.replay(scope, restoreId, 0)).isInstanceOf(AssignmentPublicationException.class);
+        assertThat(failed).isTrue();
+        assertThat(fresh(() -> accommodationVersions(exam))).isEqualTo(2);
+        assertThat(fresh(() -> retirementCount(exam))).isZero();
+        for (int i = 0; i < 2; i++) {
+            var replay = recovered.replay(scope, restoreId, i);
+            assertThat(replay.position()).isEqualTo(i + 1);
+            assertThat(replay.complete()).isFalse();
+            assertThat(replay.original().removedAt()).isEqualTo(cutoff);
+            assertThat(replay.original().backupDeadline()).isEqualTo(cutoff.plus(30, ChronoUnit.DAYS));
+            assertThat(recovered.replay(scope, restoreId, i)).isEqualTo(replay);
+        }
+        assertThat(recovered.replay(scope, restoreId, 2).complete()).isFalse();
+        CLOCK.at(exam.close());
+        expect(request(teacher, get(detail), null), 503);
+        installation.complete = true;
+        assertThat(recovered.replay(scope, restoreId, 2).complete()).isTrue();
+        assertThat(retention.replay(scope, restoreId, 2).complete()).isTrue();
+        expect(request(teacher, get(detail), null), 404);
+        assertThat(body(request(teacher, get(accommodationPath(exam)), null), 200).path("items")).isEmpty();
+        var retained = body(request(learner, get(path), null), 200);
+        assertThat(retained.path("result")).isEqualTo(visible);
+        assertThat(retained.at("/timingDetails/accommodation/nominalSeconds").asLong()).isEqualTo(2700);
+        assertThat(fresh(() -> accommodationVersions(exam))).isZero();
+        assertThat(readAudit(teacher, winner, "READ_ACCOMMODATION", "ACCESSED")).isOne();
+        // A successful checkpoint does not open another restore of the same database.
+        installation.window = new Window(scope, restoreId, UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), 2);
+        expect(request(teacher, get(accommodationPath(exam)), null), 503);
     }
 
     @ParameterizedTest
@@ -5108,7 +5227,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
         return offer;
     }
 
-    private void checkAccommodationViews(FormalExam exam, Persona teacher, Persona learner, UUID grant,
+    private Persona checkAccommodationViews(FormalExam exam, Persona teacher, Persona learner, UUID grant,
                                           UUID attempt, JsonNode captured) throws Exception {
         var detail = accommodationPath(exam) + "/" + grant;
         var support = "/api/v2/attempts/" + attempt + "/accommodation";
@@ -5147,6 +5266,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
                   AND f.actor_id=UUID_TO_BIN(?) AND f.installation_id=UUID_TO_BIN(?)
                 """, String.class, attempt.toString(), operator.id().toString(), SCENARIO_INSTALLATION.toString())))
                 .containsExactlyInAnyOrder("DENIED", "ACCESSED");
+        return operator;
     }
 
     private UUID grantTime(Persona teacher, FormalExam exam, Persona learner, String code, Instant expires) throws Exception {
@@ -5803,6 +5923,218 @@ class QuizPublicationHttpMySqlIntegrationTest {
             assertThat(all.path("paths").path(path).path("post").path("operationId")).isEqualTo(operation.path("operationId"));
         }
         assertThat(body(request(null, get("/api/v1/api-summary"), null), 200).toString()).contains("/v3/api-docs/assignments");
+    }
+
+    @Test
+    void accommodationRetentionUsesExactExtendedCloseAndSkipsOnlyProtectedOrUnclassifiedChains() throws Exception {
+        var teacher = author("QUIZ_UPDATE", "ASSIGNMENT_CREATE", "ASSIGNMENT_PUBLISH",
+                "ASSIGNMENT_MANAGE_ACCOMMODATIONS", "ASSIGNMENT_EXTEND_DEADLINE");
+        var roster = List.of(persona("ATTEMPT_CREATE"), persona("ATTEMPT_CREATE"), persona("ATTEMPT_CREATE"));
+        var exam = publishFormalExam(teacher, roster, 0);
+        var later = publishFormalExam(teacher, roster, 0);
+        var scope = installation.scope(exam.assignment());
+        var publication = uuid(exam.launch(), "publicationId");
+        var after = installation.scope(later.assignment());
+        var extended = uuid(later.launch(), "publicationId");
+        CLOCK.at(exam.close().minusSeconds(300));
+        var first = grantTime(teacher, exam, roster.get(0), "EXTRA_TIME_25", exam.close());
+        grantTime(teacher, later, roster.get(0), "EXTRA_TIME_50", later.close());
+        expect(command(teacher, "/api/v1/assignments/" + later.assignment() + "/deadline-extensions",
+                UUID.randomUUID(), examExtension(later)), 200);
+        var at = exam.close().plus(90, ChronoUnit.DAYS);
+        CLOCK.at(at.minus(1, ChronoUnit.MICROS));
+        assertThat(retention.preview(scope, publication, null, 5).eligible()).isEmpty();
+        CLOCK.at(at);
+        assertThat(retention.preview(after, extended, null, 5).eligible()).isEmpty();
+        var counts = new ArrayList<Long>();
+        var observer = admin();
+        var before = new AtomicLong();
+        var connection = new AtomicLong();
+        installation.observe = id -> {
+            connection.set(id);
+            before.set(statementCount(observer, id));
+        };
+        var initial = retention.preview(scope, publication, null, 5).eligible();
+        counts.add(statementCount(observer, connection.get()) - before.get());
+        assertThat(initial).hasSize(1);
+        CLOCK.at(exam.close().minusSeconds(240));
+        var second = grantTime(teacher, exam, roster.get(1), "EXTRA_TIME_50", exam.close());
+        var third = grantTime(teacher, exam, roster.get(2), "EXTRA_TIME_50", exam.close());
+        expect(command(teacher, accommodationPath(exam) + "/" + third + "/supersede",
+                UUID.randomUUID(), accommodationReplacement(exam)), 200);
+        CLOCK.at(at);
+        var page = retention.preview(scope, publication, null, 5);
+        counts.add(statementCount(observer, connection.get()) - before.get());
+        installation.observe = null;
+        assertThat(counts).hasSize(2).containsOnly(counts.get(0));
+        assertThat(counts.get(0)).isPositive();
+        assertThat(page.eligible()).hasSize(3);
+        var firstPage = retention.preview(scope, publication, null, 2);
+        assertThat(firstPage.eligible()).isEqualTo(page.eligible().subList(0, 2));
+        assertThat(retention.preview(scope, publication, firstPage.nextGrant(), 2).eligible())
+                .isEqualTo(page.eligible().subList(2, 3));
+        assertThat(fresh(() -> accommodationVersions(exam))).isEqualTo(4);
+        installation.authorized = false;
+        assertThatThrownBy(() -> retention.preview(scope, publication, null, 5)).isInstanceOf(AssignmentPublicationException.class);
+        installation.authorized = true;
+        var wrong = new AccommodationRetentionService.Scope(SCENARIO_INSTALLATION, UUID.randomUUID(), exam.assignment());
+        assertThatThrownBy(() -> retention.preview(wrong, publication, null, 5)).isInstanceOf(AssignmentPublicationException.class);
+        installation.policy = 2;
+        assertThat(retention.preview(scope, publication, null, 5).pending()).isEqualTo(3);
+        installation.policy = 1;
+        var one = new Control(2, Protection.SCHEDULING_HOLD);
+        var two = new Control(3, Protection.SCHEDULING_HOLD);
+        installation.holds.put(first, List.of(one, two));
+        installation.holds.put(second, List.of(new Control(2, Protection.PRESERVATION_CONFLICT)));
+        var stale = new AccommodationRetentionService.Command(UUID.randomUUID(), scope, initial.get(0));
+        assertThat(retention.remove(stale).outcome()).isEqualTo(AccommodationRetentionService.Outcome.PENDING);
+        installation.holds.put(first, List.of(two));
+        var partial = retention.preview(scope, publication, null, 5);
+        assertThat(partial.pending()).isEqualTo(2);
+        assertThat(partial.eligible()).singleElement().satisfies(item -> {
+            assertThat(item.grantId()).isEqualTo(third);
+            assertThat(item.version()).isEqualTo(2);
+        });
+        assertThat(retention.remove(new AccommodationRetentionService.Command(UUID.randomUUID(), scope,
+                partial.eligible().get(0))).removedAt()).isEqualTo(at);
+        assertThat(fresh(() -> accommodationVersions(exam))).isEqualTo(2);
+        installation.holds.put(first, List.of(new Control(4, Protection.CLEAR)));
+        assertThat(retention.remove(stale).outcome()).isEqualTo(AccommodationRetentionService.Outcome.PENDING);
+        assertThat(retention.preview(scope, publication, null, 5).eligible()).hasSize(1);
+        var laterCutoff = later.close().plusSeconds(1800).plus(90, ChronoUnit.DAYS);
+        CLOCK.at(laterCutoff.minus(1, ChronoUnit.MICROS));
+        assertThat(retention.preview(after, extended, null, 5).eligible()).isEmpty();
+        CLOCK.at(laterCutoff.plus(1, ChronoUnit.MICROS));
+        assertThat(retention.preview(after, extended, null, 5).eligible()).hasSize(1);
+    }
+
+    @Test
+    void accommodationRetentionBarsUnverifiedStartsEvenWithAnEmptyRestoreJournal() throws Exception {
+        var teacher = accommodationManager();
+        var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var exam = publishFormalExam(teacher, List.of(learner), 0);
+        CLOCK.at(exam.close().minusSeconds(3600));
+        var path = accommodationPath(exam);
+        var key = UUID.randomUUID();
+        var request = accommodationGrant(exam, learner);
+        var grant = body(command(teacher, path, key, request), 200);
+        var launch = UUID.randomUUID();
+        var offer = previewTime(learner, exam, launch, 2700);
+        var before = formalStartCounts(exam, learner);
+        var scope = installation.scope(exam.assignment());
+        var window = new Window(scope, UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), 0);
+        installation.window = window;
+        assertThat(retention.replay(scope, window.restoreId(), 0).complete()).isFalse();
+        expect(command(teacher, path, key, request), 503);
+        expect(command(learner, exam.startPath() + "/accommodation/preview", launch, exam.launch()), 503);
+        expect(command(learner, exam.startPath() + "/accommodation/start", launch, acceptTime(exam, offer)), 503);
+        assertNoExamAdmission(exam, learner, before);
+        assertThat(fresh(() -> accommodationVersions(exam))).isOne();
+        installation.window = null;
+        assertThat(body(command(teacher, path, key, request), 200)).isEqualTo(grant);
+        assertThat(previewTime(learner, exam, launch, 2700)).isEqualTo(offer);
+    }
+
+    @Test
+    void accommodationRetentionRollsBackAuditFailureAndRecoversAfterLostCommitAcknowledgement() throws Exception {
+        var teacher = accommodationManager();
+        var learner = persona("ATTEMPT_CREATE");
+        var exam = publishFormalExam(teacher, List.of(learner), 0);
+        var scope = installation.scope(exam.assignment());
+        var publication = uuid(exam.launch(), "publicationId");
+        grantTime(teacher, exam, learner, "EXTRA_TIME_50", exam.close());
+        var at = exam.close().plus(90, ChronoUnit.DAYS);
+        CLOCK.at(at);
+        var target = retention.preview(scope, publication, null, 1).eligible().get(0);
+        var command = new AccommodationRetentionService.Command(UUID.randomUUID(), scope, target);
+        var calls = new AtomicLong();
+        doAnswer(invocation -> {
+            invocation.callRealMethod();
+            assertThat(accommodationVersions(exam)).isZero();
+            assertThat(adjustmentAuditCount(command.id())).isOne();
+            assertThat(retirementCount(exam)).isOne();
+            if (calls.incrementAndGet() == 1) throw new IllegalStateException("sensitive driver detail");
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override public void afterCommit() { throw new IllegalStateException("lost reply"); }
+            });
+            return null;
+        }).when(executionAudit).record(argThat(fact -> fact != null && command.id().equals(fact.correlationId())));
+        assertThatThrownBy(() -> retention.remove(command)).isInstanceOf(AssignmentPublicationException.class)
+                .hasNoCause().hasMessageNotContaining("sensitive");
+        assertThat(calls.get()).isOne();
+        assertThat(fresh(() -> accommodationVersions(exam))).isOne();
+        assertThat(fresh(() -> retirementCount(exam))).isZero();
+        assertThat(fresh(() -> adjustmentAuditCount(command.id()))).isZero();
+        assertThatThrownBy(() -> retention.remove(command)).isInstanceOf(AssignmentPublicationException.class).hasNoCause();
+        assertThat(calls.get()).isEqualTo(2);
+        CLOCK.at(at.plusSeconds(50));
+        assertThat(retention.remove(command).removedAt()).isEqualTo(at);
+        assertThat(fresh(() -> retirementCount(exam))).isOne();
+        assertThat(fresh(() -> accommodationVersions(exam))).isZero();
+        assertThat(fresh(() -> adjustmentAuditCount(command.id()))).isOne();
+        var changed = new AccommodationRetentionService.Target(publication, UUID.randomUUID(), 1, exam.version(),
+                1, exam.close(), 0, target.linkDigest());
+        assertThat(retention.remove(new AccommodationRetentionService.Command(command.id(), scope, changed)).outcome())
+                .isEqualTo(AccommodationRetentionService.Outcome.CONFLICT);
+        installation.operator = UUID.randomUUID();
+        assertThat(retention.remove(command).outcome()).isEqualTo(AccommodationRetentionService.Outcome.CONFLICT);
+    }
+
+    private long retirementCount(FormalExam exam) {
+        return sql.queryForObject("SELECT COUNT(*) FROM accommodation_retirement WHERE assignment_id=UUID_TO_BIN(?)",
+                Long.class, exam.assignment().toString());
+    }
+
+    @Test
+    void accommodationRetentionSerializesWithReplacementAndAllowsIndependentProgress() throws Exception {
+        var teacher = accommodationManager();
+        var learner = persona("ATTEMPT_CREATE");
+        var exam = publishFormalExam(teacher, List.of(learner), 0);
+        var other = publishFormalExam(teacher, List.of(learner), 0);
+        var scope = installation.scope(exam.assignment());
+        var publication = uuid(exam.launch(), "publicationId");
+        var grant = grantTime(teacher, exam, learner, "EXTRA_TIME_50", exam.close());
+        grantTime(teacher, other, learner, "EXTRA_TIME_50", other.close());
+        var cutoff = other.close().plus(91, ChronoUnit.DAYS);
+        CLOCK.at(cutoff);
+        var stale = new AccommodationRetentionService.Command(UUID.randomUUID(), scope,
+                retention.preview(scope, publication, null, 1).eligible().get(0));
+        var otherScope = installation.scope(other.assignment());
+        var separate = new AccommodationRetentionService.Command(UUID.randomUUID(), otherScope,
+                retention.preview(otherScope, uuid(other.launch(), "publicationId"), null, 1).eligible().get(0));
+        var key = UUID.randomUUID();
+        var reached = new CountDownLatch(1);
+        var proceed = new CountDownLatch(1);
+        var holder = new AtomicLong();
+        var workers = Executors.newFixedThreadPool(3);
+        try {
+            doAnswer(invocation -> {
+                var evidence = invocation.callRealMethod();
+                assertThat(adjustmentAuditCount(key)).isOne();
+                holder.set(sql.queryForObject("SELECT CONNECTION_ID()", Long.class));
+                reached.countDown();
+                assertThat(proceed.await(35, TimeUnit.SECONDS)).isTrue();
+                return evidence;
+            }).when(executionAudit).record(argThat(fact -> fact != null && key.equals(fact.correlationId())));
+            // Hold a real pre-close writer open while the maintenance clock crosses the cutoff.
+            CLOCK.at(exam.close().minusSeconds(60));
+            var writer = workers.submit(() -> command(teacher, accommodationPath(exam) + "/" + grant + "/supersede",
+                    key, accommodationReplacement(exam)));
+            assertThat(reached.await(15, TimeUnit.SECONDS)).isTrue();
+            CLOCK.at(cutoff);
+            var waiting = workers.submit(() -> retention.remove(stale));
+            awaitDeadlineWaiters(holder.get(), "assignment_publication_heads", 1);
+            assertThat(workers.submit(() -> retention.remove(separate)).get(10, TimeUnit.SECONDS).removedAt()).isEqualTo(cutoff);
+            assertThat(fresh(() -> accommodationVersions(other))).isZero();
+            proceed.countDown();
+            expect(writer.get(10, TimeUnit.SECONDS), 200);
+            assertThat(waiting.get(10, TimeUnit.SECONDS).outcome()).isEqualTo(AccommodationRetentionService.Outcome.PENDING);
+            assertThat(fresh(() -> accommodationVersions(exam))).isEqualTo(2);
+        } finally {
+            proceed.countDown();
+            workers.shutdownNow();
+            assertThat(workers.awaitTermination(15, TimeUnit.SECONDS)).isTrue();
+        }
     }
 
     @Test
@@ -7682,6 +8014,10 @@ class QuizPublicationHttpMySqlIntegrationTest {
 
     @TestConfiguration(proxyBeanMethods = false)
     static class Config {
+        @Bean AccommodationRetentionFixture retentionInstallation(JdbcTemplate sql) {
+            return new AccommodationRetentionFixture(SCENARIO_INSTALLATION, CLOCK, sql);
+        }
+
         @Bean AssignmentAdministrationAuthority deadlineAuthority(JdbcTemplate sql, QuizPracticeSourceRepository permissions) {
             return new AssignmentAdministrationAuthority() {
                 @Override public boolean allows(Head head, UUID actor, PermissionName permission) {

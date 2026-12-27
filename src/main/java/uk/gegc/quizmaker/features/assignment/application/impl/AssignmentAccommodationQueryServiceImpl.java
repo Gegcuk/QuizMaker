@@ -11,6 +11,7 @@ import java.util.UUID;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import uk.gegc.quizmaker.features.assignment.application.AccommodationRecoveryGuard;
 import uk.gegc.quizmaker.features.assignment.application.AssignmentAccommodationQueryService;
 import uk.gegc.quizmaker.features.assignment.application.AssignmentAdministrationAuthority;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentAccommodation.Version;
@@ -39,6 +40,7 @@ public class AssignmentAccommodationQueryServiceImpl implements AssignmentAccomm
     private final List<AssignmentAdministrationAuthority> authorities;
     private final ExecutionAuditService audit;
     private final AccommodationGrantCursor cursors;
+    private final AccommodationRecoveryGuard recovery;
     private final Clock clock;
     private final MeterRegistry metrics;
     private final TransactionTemplate transaction;
@@ -46,13 +48,15 @@ public class AssignmentAccommodationQueryServiceImpl implements AssignmentAccomm
     public AssignmentAccommodationQueryServiceImpl(AssignmentPublicationRepository publications,
             AssignmentAccommodationRepository grants, AuthenticatedUserLookup users,
             List<AssignmentAdministrationAuthority> authorities, ExecutionAuditService audit,
-            AuthRateLimitProperties keys, Clock clock, MeterRegistry metrics, PlatformTransactionManager manager) {
+            AuthRateLimitProperties keys, Clock clock, MeterRegistry metrics, PlatformTransactionManager manager,
+            AccommodationRecoveryGuard recovery) {
         this.publications = publications;
         this.grants = grants;
         this.users = users;
         this.authorities = List.copyOf(authorities);
         this.audit = audit;
         this.cursors = new AccommodationGrantCursor(keys);
+        this.recovery = recovery;
         this.clock = clock;
         this.metrics = metrics;
         this.transaction = AttemptTransactions.readCommitted(manager);
@@ -124,6 +128,7 @@ public class AssignmentAccommodationQueryServiceImpl implements AssignmentAccomm
                 || !authority.lockEligibleUsers(head, Set.of(actor)).contains(actor)
                 || head.publicationId() == null) return deny(context, UNAVAILABLE);
 
+        recovery.requireAccess(head);
         var snapshot = publications.snapshot(head.assignmentId(), head.publicationId(), Status.PUBLISHED)
                 .orElseThrow(() -> new AssignmentPublicationException(CORRUPT)).snapshot();
         require(snapshot.scope().equals(head.scope()), CORRUPT);

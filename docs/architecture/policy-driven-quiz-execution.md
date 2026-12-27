@@ -7611,6 +7611,62 @@ audit readers and client consent handling are required for rollout. Grant
 metadata retirement and restore reconciliation remain with #1050 under A31.
 An authorized change to a running timer remains with #1068.
 
+### Accommodation retirement and restore (#1050)
+
+[Rule A31](retention-and-erasure.md) applies to the recorded grant chain.
+`AccommodationRetentionService.preview` pages one exact published assignment
+version by grant ID (up to 50 per request). The cutoff is the publication's
+effective formal close, including assignment extensions, plus 90 days in UTC.
+Personal time extensions, grant expiry and revocation do not start this clock.
+A grant with three versions contributes one target and three command receipts.
+An unknown owner, unsupported policy, damaged chain, uncertain link or unresolved
+protection stays pending. A scheduling hold blocks working removal until every
+applicable hold has ended. Recheck protection even when the preview was clear.
+
+A working command names a stable operation ID and the preview target. The
+installation supplies current scoped authority and versions for the applicable
+protections. The assignment head serializes removal against grant changes,
+admission and deadline extensions. Recheck the captured owner, publication,
+roster, close, versions and precise attempt link set. Remove only this grant's
+V223 references and V222 versions (including their embedded receipts). Commit
+the V225 receipt and #698 audit in the same transaction. Retry an uncertain
+outcome in a fresh transaction with the original command and operator. The
+receipt returns the original removal time and backup deadline. A conflicting
+request cannot reuse the receipt. Re-preview pending work separately.
+
+Keep the actual attempt duration, deadlines, score and independent audit.
+For example, a learner who used 45 minutes on a 30-minute exam and earned
+14/20 keeps those facts. The grant no longer appears in management reads.
+Inspection requiring the retired evidence remains unavailable. Do not
+reconstruct the reason or assume ordinary timing from an absent reference.
+
+Before managed operation, supply exactly one trusted
+`AccommodationRetentionAuthority` and `AccommodationRestoreControl` and set
+`quizmaker.assignments.accommodation-retention-managed=true` on every reader
+and writer. Both integrations must use local, transaction-pinned evidence.
+Preserve committed receipts independently of the working store and authenticate
+the exact installation, assignment, restore, snapshot, lineage and complete
+ordered journal. Only confirmed live or unaffected scopes may bypass replay.
+Require positive proof even for an empty history. Verify each restored grant
+prefix or its proven absence, and reconcile still-retained revocations and
+supersessions before certifying the remaining inventory. Missing or stale
+evidence blocks the affected grant operations, protected inspection and
+accommodated starts, including acknowledgement replay.
+
+Start replay at position zero. Each step processes at most one original
+removal. Retry the same position after an uncertain reply. The final check
+can remain pending after all changes have been applied. Resume access only
+with a verified checkpoint bound to that exact window. A scheduling hold
+cannot undo a committed removal. An unresolved preservation conflict blocks
+reconciliation. A restore keeps the original working removal time and the
+Q65 deadline of 30 days from that time. Backup completion stays pending for
+#1058. Deployment-specific independent durability remains subject to #845.
+
+The default application supplies no production adapter or cleanup scheduler.
+Keep managed access closed on rollback until all nodes enforce the same
+guard. Preserve V225 and its independent evidence and repair forward after
+writes. See the [verification scenarios](../testing-guide.md#accommodation-retirement-and-restore-1050).
+
 ### Overall timing overlay (#564)
 
 `AccommodationOverlayResolver` accepts a resolved policy and trusted facts for the exact

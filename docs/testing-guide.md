@@ -5809,6 +5809,46 @@ for ordinary attempts. These are server contract checks for web and mobile.
 Client UI behavior and production activation require separate evidence.
 See the [operational checks](runbooks/attempt-expiry.md#exam-extra-time-712).
 
+### Accommodation retirement and restore (#1050)
+
+Use JDK 17, the offline test environment and disposable MySQL 8.4.13.
+Run the focused cases, the complete verification gate, then the existing
+[local recovery folders](../postman/README.md#formal-exam-extra-time-712)
+with the verified JAR.
+
+```sh
+./mvnw -o test '-Dtest=AccommodationRecoveryGuardTest,QuizPublicationHttpMySqlIntegrationTest#accommodation*+formalD38*,AttemptStartMySqlIntegrationTest#accommodation*,ExecutionAuditMySqlIntegrationTest#accommodation*,AccommodationOverlayResolverTest,CanonicalPolicyFormatTest,FormalExamStartActivationTest,ResponseAcceptanceOpenApiTest,ParticipantAttemptViewOpenApiContractTest,LegacyCompatibilityHttpIntegrationTest'
+python3 -B tools/agent/verify.py verify
+python3 -B postman/fixtures/suite.py recovery --folder 60 --folder 69
+```
+
+The `accommodationRetention*` tests use the real grant commands and an
+installation fixture for scoped decisions. Compare one and three learners
+using MySQL statement counts on the same request connection. Page by grant
+ID. Exercise an extended second assignment, the microsecond before cutoff,
+the exact boundary, overlapping holds, a preservation conflict, changed
+protection and an unsupported policy. Only the independent clear chain
+is removed. Observe an actual wait on `assignment_publication_heads` while
+a replacement is uncommitted and confirm another assignment can progress.
+Fail after the receipt and required audit writes, check rollback from a
+fresh transaction and retry after losing the commit acknowledgement.
+
+The D38 case snapshots grant versions and links before revocation. It
+compares a changed link with the original preview, retires the two chains,
+archives committed receipts in another catalog and restores the older rows.
+A fresh service reads the archive. Verify rollback at a replay write,
+duplicate replay, the original Q65 deadline, an incomplete final inventory
+and a mismatched snapshot. A separate pending restore with zero journal
+entries denies grant command replay, preview and a fresh start without
+spending a seat. Check the 45-minute timing and 14/20 result through the
+participant route after recovery. Grant inspection cannot recreate the
+removed evidence.
+
+The local archive proves replay behavior. Before managed activation, verify
+independent durability, complete current grant and revocation coverage,
+installation authority and backup expiry separately. See the
+[operating boundaries](architecture/policy-driven-quiz-execution.md#accommodation-retirement-and-restore-1050).
+
 ### Formal exam attempt adjustments (#1071)
 
 Use JDK 17, disposable MySQL and the offline test environment.
