@@ -195,6 +195,8 @@ uk/gegc/quizmaker/features/attempt/form/FormOptionOrderMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/attempt/form/FormOptionOrderMySqlIntegrationTest$*.java
 uk/gegc/quizmaker/features/attempt/form/StructuredFormMaterializerMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/attempt/form/StructuredFormMaterializerMySqlIntegrationTest$*.java
+uk/gegc/quizmaker/features/attempt/guest/GuestCapabilityMySqlIntegrationTest.java
+uk/gegc/quizmaker/features/attempt/guest/GuestCapabilityMySqlIntegrationTest$*.java
 uk/gegc/quizmaker/features/attempt/lifecycle/AttemptLifecycleMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/attempt/lifecycle/AttemptLifecycleMySqlIntegrationTest$*.java
 uk/gegc/quizmaker/features/attempt/lifecycle/LegacyLifecycleIsolationIntegrationTest.java

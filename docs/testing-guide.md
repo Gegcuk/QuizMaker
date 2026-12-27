@@ -1,5 +1,25 @@
 # QuizMaker Testing Guide
 
+## Scoped guest access (#611)
+
+Use disposable MySQL 8.4 with the test administrator configured according to the local verification
+guide. The focused test uses its own catalog with a pre-V226 legacy link fixture and applies the
+actual V226 migration.
+
+```sh
+python3 -B tools/agent/verify.py test GuestCredentialTest GuestCapabilityMySqlIntegrationTest
+```
+
+The tests exercise current authority on both dedicated transports, malformed and conflicting inputs,
+scope/publication boundaries, exact expiry, historical exchange and rotation receipts, and legacy
+link withdrawal. The MySQL tests check the fingerprint index, separately committed guests, real
+entry row-lock waits in both use/withdrawal orders, and an independent exchange while a contender
+waits. A synthetic trigger reaches a write between the new credential and personal invitation
+consumption. A fresh connection checks rollback before exact retry. First use commits with the
+protected caller effect. The production repository uses scalar JDBC projections, so there is no
+JPA relationship loading to measure. Existing shared-link HTTP tests still cover the legacy success
+contract. Public guest HTTP and Postman checks belong to the integration issues.
+
 ## Formal exam opportunity and early score (#836)
 
 An omitted or false `formalExam.earlyScore` leaves the current total private until the official

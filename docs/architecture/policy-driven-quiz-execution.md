@@ -3326,6 +3326,50 @@ Display identity:
 
 The server resolves the subject. A client-supplied `userId`, `participantId`, team ID, or subject type cannot establish ownership.
 
+### Scoped guest access (#611)
+
+V226 stores opaque entry and access credential fingerprints, exact resource/publication references,
+and pseudonymous guest bindings. The credential never identifies a registered user. Practice
+uses a quiz and its authorized revision. Exams use an assignment and its immutable publication.
+A guest access credential names exactly one target and one operation. Starting, working on an
+attempt, reading a result, and reading detailed review have separate scope.
+
+The internal issuer prepares random credentials before writing. Exchange binds a caller-supplied
+internal command ID and the prepared credential's fingerprint to one committed guest grant. After
+an uncertain commit, the trusted adapter reconciles with the same entry, command ID and prepared
+credential. A historical acknowledgement carries immutable identifiers and expiry. Using it still
+requires current credential authorization. Rotation uses the same pattern with the previous
+credential and the prepared replacement, preserves target and expiry, and disables the previous
+credential. Withdrawing the logical grant closes all rotations, including when addressed by an
+earlier credential's identifier.
+
+A personal exam invitation supports one committed exchange. A shared exam link can admit distinct
+guests through distinct exchanges. Personal invitations expire within 30 days and exam entries
+respect the earlier assignment deadline. A downstream issuer supplies the applicable execution
+or disclosure deadline after verifying the specific admission, attempt or released result.
+Untimed practice execution cannot extend beyond seven days from the start grant's first use.
+An exchange only issues start rights. Closing the entry blocks new admission, while existing
+execution and result grants have their own lifetime and withdrawal checks.
+
+Resource owners establish current authority for issue and withdrawal. The transport port accepts
+one dedicated guest cookie or header from a trusted adapter. Mixed authenticated and guest inputs
+are denied. Use the transactional service boundary for operations whose authority must hold
+through commit. It locks the entry for admission, then the original credential row for the logical
+grant, then the current credential when rotated. A competing entry withdrawal either commits
+before admission and denies it or follows a committed admission. A one-time exchange, its
+credential insert, and the consumption marker commit together. A failure rolls them back together.
+First successful use is bounded evidence and writes in the same transaction as the caller's effect.
+The owning operation still reconciles its own command identity.
+
+The internal legacy adapter locks the exact existing link and accepts its documented practice
+scopes, preserving one-time versus reusable mode and any earlier expiry. The new entry remembers
+the legacy link and checks it again before admission. Historical attempts that use the anonymous
+sentinel stay in the legacy inventory. Route ownership remains with #623. Public exchange and
+throttling belong to #801, typed attempt subject persistence to #624, and participant access to
+#625/#626. The dedicated expiry indices and original timestamps support the two A30 retention
+purposes. Recovery and cleanup before guest activation belong to #1049. This feature runs only on
+the server and adds no HTTP routes or offline grants.
+
 ### Authenticated subject resolution (#536)
 
 `AuthenticatedSubjectResolver` is an internal application interface returning the existing
