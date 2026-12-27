@@ -32,8 +32,13 @@ public class JdbcAccommodationRetentionRepository implements AccommodationRetent
 
     public JdbcAccommodationRetentionRepository(JdbcTemplate sql) { this.sql = sql; }
 
-    // The assignment head pins both reads. Stream versions and links separately to avoid
-    // multiplying a long grant history by its attempt count.
+    private static final class History {
+        private final MessageDigest digest = sha256();
+        private long latestVersion;
+    }
+
+    // Stream versions and links separately to avoid multiplying history by attempt count.
+    // Preview shares the assignment lock with grant writers, so the two reads can see different versions.
     @Override public List<Chain> chains(UUID assignment, UUID publication, UUID after, UUID exact, int limit) {
         var histories = histories(assignment, publication, after, exact, limit);
         if (histories.isEmpty()) return List.of();
@@ -67,9 +72,11 @@ public class JdbcAccommodationRetentionRepository implements AccommodationRetent
                 UUID organization = id(rows, "organization_id");
                 UUID learner = id(rows, "learner_id");
                 long version = rows.getLong("grant_version");
-                boolean supported = rows.getBoolean("valid_history") && publication.equals(id(rows, "publication_id"))
+                var history = histories.get(grant);
+                boolean supported = version == history.latestVersion && rows.getBoolean("valid_history")
+                        && publication.equals(id(rows, "publication_id"))
                         && rows.getInt("overlay_version") == AccommodationOverlay.VERSION;
-                var digest = histories.get(grant);
+                var digest = history.digest;
                 digest.update((byte) 0); // End of versions. Links have fixed-width fields.
                 long links = 0;
                 do {
@@ -95,10 +102,11 @@ public class JdbcAccommodationRetentionRepository implements AccommodationRetent
     // V225 stores one digest for the linked evidence, including grants with zero attempts.
     // Frame every V222 field by byte length (-1 for SQL NULL). Binary casts keep numbers
     // and microsecond timestamps independent of JDBC protocol and JVM time zone.
-    private Map<UUID, MessageDigest> histories(UUID assignment, UUID publication, UUID after, UUID exact, int limit) {
+    private Map<UUID, History> histories(UUID assignment, UUID publication, UUID after, UUID exact, int limit) {
         String filter = exact != null ? " AND grant_id=UUID_TO_BIN(?)" : after != null ? " AND grant_id>UUID_TO_BIN(?)" : "";
         return sql.query("""
-                SELECT BIN_TO_UUID(v.grant_id) id, v.assignment_id, v.grant_id, CAST(v.grant_version AS BINARY),
+                SELECT BIN_TO_UUID(v.grant_id) id, v.grant_version,
+                       v.assignment_id, v.grant_id, CAST(v.grant_version AS BINARY),
                        v.publication_id, v.quiz_revision_id, v.organization_id, v.learner_id, v.actor_id, v.command_id,
                        v.command_fingerprint, v.operation, CAST(v.overlay_version AS BINARY), v.overlay_code,
                        CAST(v.effective_from AS BINARY), CAST(v.expires_at AS BINARY), v.reason_code,
@@ -118,19 +126,22 @@ public class JdbcAccommodationRetentionRepository implements AccommodationRetent
             ps.setInt(filter.isEmpty() ? 3 : 4, limit);
             ps.setFetchSize(Integer.MIN_VALUE);
         }, rows -> {
-            var digests = new LinkedHashMap<UUID, MessageDigest>();
+            var histories = new LinkedHashMap<UUID, History>();
             int columns = rows.getMetaData().getColumnCount();
             var size = ByteBuffer.allocate(Integer.BYTES);
             while (rows.next()) {
-                var digest = digests.computeIfAbsent(id(rows, "id"), ignored -> sha256());
+                var history = histories.computeIfAbsent(id(rows, "id"), ignored -> new History());
+                history.latestVersion = rows.getLong("grant_version"); // Ascending within each grant.
+                var digest = history.digest;
                 digest.update((byte) 1);
-                for (int column = 2; column <= columns; column++) {
+                // Skip both lookup columns. The canonical grant ID and version are already in the digest input.
+                for (int column = 3; column <= columns; column++) {
                     byte[] value = rows.getBytes(column);
                     digest.update(size.clear().putInt(value == null ? -1 : value.length).array());
                     if (value != null) digest.update(value);
                 }
             }
-            return digests;
+            return histories;
         });
     }
 

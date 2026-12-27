@@ -7619,6 +7619,9 @@ version by grant ID (up to 50 per request). The cutoff is the publication's
 effective formal close, including assignment extensions, plus 90 days in UTC.
 Personal time extensions, grant expiry and revocation do not start this clock.
 A grant with three versions contributes one target and three command receipts.
+Preview reads history and attempt links in two batches. If a revocation or
+replacement commits between those reads, only the changed grant stays
+pending. A fresh preview can evaluate its new version.
 An unknown owner, unsupported policy, damaged chain, uncertain link or unresolved
 protection stays pending. A scheduling hold blocks working removal until every
 applicable hold has ended. Recheck protection even when the preview was clear.

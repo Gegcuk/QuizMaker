@@ -5830,6 +5830,9 @@ the exact boundary, overlapping holds, a preservation conflict, changed
 protection and an unsupported policy. Only the independent clear chain
 is removed. Observe an actual wait on `assignment_publication_heads` while
 a replacement is uncommitted and confirm another assignment can progress.
+Commit a revocation between the two preview queries. Check that only the
+changed grant is pending, the other grant can be removed immediately and
+the next preview returns the committed version for removal.
 Fail after the receipt and required audit writes, check rollback from a
 fresh transaction and retry after losing the commit acknowledgement.
 

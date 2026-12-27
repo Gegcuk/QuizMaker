@@ -31,6 +31,8 @@ import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.dao.TransientDataAccessResourceException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.PreparedStatementSetter;
+import org.springframework.jdbc.core.ResultSetExtractor;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
@@ -53,9 +55,12 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import uk.gegc.quizmaker.features.assignment.application.AccommodationRecoveryGuard;
 import uk.gegc.quizmaker.features.assignment.application.AccommodationRetentionService;
 import uk.gegc.quizmaker.features.assignment.application.impl.AccommodationRetentionServiceImpl;
 import uk.gegc.quizmaker.features.assignment.domain.repository.AccommodationRetentionRepository;
+import uk.gegc.quizmaker.features.assignment.domain.repository.AssignmentPublicationRepository;
+import uk.gegc.quizmaker.features.assignment.infra.repository.JdbcAccommodationRetentionRepository;
 import uk.gegc.quizmaker.features.assignment.application.AccommodationRetentionAuthority.Control;
 import uk.gegc.quizmaker.features.assignment.application.AccommodationRetentionAuthority.Protection;
 import uk.gegc.quizmaker.features.assignment.application.AccommodationRestoreControl.Window;
@@ -6229,6 +6234,76 @@ class QuizPublicationHttpMySqlIntegrationTest {
     private long retirementCount(FormalExam exam) {
         return sql.queryForObject("SELECT COUNT(*) FROM accommodation_retirement WHERE assignment_id=UUID_TO_BIN(?)",
                 Long.class, exam.assignment().toString());
+    }
+
+    @Test
+    void accommodationRetentionPreviewDefersOnlyTheGrantRevokedBetweenReads() throws Exception {
+        var teacher = accommodationManager();
+        var learner = persona("ATTEMPT_CREATE");
+        var peer = persona("ATTEMPT_CREATE");
+        var exam = publishFormalExam(teacher, List.of(learner, peer), 0);
+        var scope = installation.scope(exam.assignment());
+        var publication = uuid(exam.launch(), "publicationId");
+        CLOCK.at(exam.close().minusSeconds(300));
+        var grant = grantTime(teacher, exam, learner, "EXTRA_TIME_50", exam.close());
+        var stable = grantTime(teacher, exam, peer, "EXTRA_TIME_25", exam.close());
+        var key = UUID.randomUUID();
+        var written = new CountDownLatch(1);
+        var historyRead = new CountDownLatch(1);
+        var worker = Executors.newSingleThreadExecutor();
+        try {
+            doAnswer(invocation -> {
+                var evidence = invocation.callRealMethod();
+                written.countDown();
+                assertThat(historyRead.await(30, TimeUnit.SECONDS)).isTrue();
+                return evidence;
+            }).when(executionAudit).record(argThat(fact -> fact != null && key.equals(fact.correlationId())));
+            var writer = worker.submit(() -> command(teacher, accommodationPath(exam) + "/" + grant + "/revoke",
+                    key, accommodationRevoke(1)));
+            assertThat(written.await(15, TimeUnit.SECONDS)).isTrue();
+            CLOCK.at(exam.close().plus(90, ChronoUnit.DAYS));
+            var before = retention.preview(scope, publication, null, 2);
+            assertThat(before.eligible()).hasSize(2).allSatisfy(target -> assertThat(target.version()).isOne());
+
+            // Finish the real revocation after reading history and before querying the latest versions and links.
+            var observed = new JdbcTemplate(sql.getDataSource()) {
+                int reads;
+                @Override public <T> T query(String query, PreparedStatementSetter params, ResultSetExtractor<T> extractor) {
+                    T result = super.query(query, params, extractor);
+                    if (++reads == 1) {
+                        historyRead.countDown();
+                        try { expect(writer.get(10, TimeUnit.SECONDS), 200); }
+                        catch (Exception failure) { throw new AssertionError("Revocation did not commit between reads", failure); }
+                    }
+                    return result;
+                }
+            };
+            var service = new AccommodationRetentionServiceImpl(beans.getBean(AssignmentPublicationRepository.class),
+                    new JdbcAccommodationRetentionRepository(observed), List.of(installation), List.of(installation),
+                    beans.getBean(AccommodationRecoveryGuard.class), executionAudit, applicationClock, metrics, transactions);
+            var concurrent = service.preview(scope, publication, null, 2);
+            assertThat(observed.reads).isEqualTo(2);
+            assertThat(concurrent.pending()).isOne();
+            assertThat(concurrent.eligible()).singleElement().satisfies(target -> {
+                assertThat(target.grantId()).isEqualTo(stable);
+                assertThat(before.eligible()).contains(target);
+            });
+            var unaffected = new AccommodationRetentionService.Command(UUID.randomUUID(), scope, concurrent.eligible().get(0));
+            assertThat(retention.remove(unaffected).outcome()).isEqualTo(AccommodationRetentionService.Outcome.APPLIED);
+            var retry = retention.preview(scope, publication, null, 2);
+            assertThat(retry.pending()).isZero();
+            assertThat(retry.eligible()).singleElement().satisfies(target -> {
+                assertThat(target.grantId()).isEqualTo(grant);
+                assertThat(target.version()).isEqualTo(2);
+            });
+            var updated = new AccommodationRetentionService.Command(UUID.randomUUID(), scope, retry.eligible().get(0));
+            assertThat(retention.remove(updated).outcome()).isEqualTo(AccommodationRetentionService.Outcome.APPLIED);
+            assertThat(fresh(() -> accommodationVersions(exam))).isZero();
+        } finally {
+            historyRead.countDown();
+            worker.shutdownNow();
+            assertThat(worker.awaitTermination(15, TimeUnit.SECONDS)).isTrue();
+        }
     }
 
     @Test
