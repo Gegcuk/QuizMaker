@@ -52,6 +52,8 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.*;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.assignment.application.AssignmentAccommodationService;
 import uk.gegc.quizmaker.features.assignment.application.impl.AssignmentAccommodationServiceImpl;
@@ -2976,6 +2978,49 @@ class AttemptStartMySqlIntegrationTest {
         authenticate(learner.name());
         mvc.perform(get(EXAM_DETAILS, id)).andExpect(status().isNotFound());
         requestTime(mvc, reference, key, offer).andExpect(status().isNotFound());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"target,FROM attempt_assignment_start_binding b", "captured,FROM attempt_accommodation_grant c"})
+    void accommodationInspectionSanitizesJdbcFailuresBeforeTransactionTrace(String method, String query) throws Exception {
+        var learner = formalParticipant();
+        var exam = publishFormal(formalBooleanBank(), List.of(learner.id()), 1, 0, null);
+        var command = assignmentCommand(exam, "inspection-read-failure");
+        extraTime(exam, learner, Code.EXTRA_TIME_50, formalClose());
+        var offer = asAccommodationActor(learner.name(), () -> starts.previewAccommodatedExam(command));
+        var id = accommodated(randomStarts(), learner, command, offer.reference()).start().attemptId();
+        permitInspection(id, learner.id(), command.publication());
+        var mvc = accommodationMvc(true);
+        var deliveries = count("execution_audit_delivery");
+        var completion = new AtomicInteger(-1);
+        var marker = "synthetic-inspection-driver-diagnostic";
+        observer().afterSql = (statement, connection) -> {
+            if (!statement.contains(query)) return;
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override public void afterCompletion(int status) { completion.set(status); }
+            });
+            var failure = assignmentDatabaseFailure(0, marker);
+            failure.initCause(new IllegalStateException(marker + "-cause"));
+            failure.addSuppressed(new IllegalArgumentException(marker + "-suppressed"));
+            failure.setNextException(new SQLException(marker + "-next"));
+            throw failure;
+        };
+        try (var spring = new RequestLogs(org.springframework.transaction.interceptor.TransactionInterceptor.class, Level.TRACE)) {
+            var response = mvc.perform(get(INSPECT, id)).andExpect(status().isServiceUnavailable()).andReturn().getResponse();
+            assertThat(response.getContentAsString()).doesNotContain(marker, query, "nominalSeconds", "overlayVersion");
+            assertThat(completion.get()).isEqualTo(TransactionSynchronization.STATUS_ROLLED_BACK);
+            assertThat(spring.events.list).anySatisfy(event -> assertThat(event.getFormattedMessage())
+                    .contains("JdbcAccommodationInspectionRepository." + method, "after exception:"));
+            spring.assertNoDiagnostics(marker, query, "PreparedStatementCallback");
+        } finally {
+            observer().reset();
+        }
+        assertThat(stopAudits(id, "PROTECTED_INVESTIGATION")).isZero();
+        assertThat(count("execution_audit_delivery")).isEqualTo(deliveries);
+        var retry = okBody(mvc.perform(get(INSPECT, id)));
+        assertThat(retry.path("nominalSeconds").asInt()).isEqualTo(2700);
+        assertThat(stopAudits(id, "PROTECTED_INVESTIGATION")).isOne();
+        assertThat(count("execution_audit_delivery")).isEqualTo(deliveries + 1);
     }
 
     @Test void accommodationInspectionChecksAllCapturedWinnersWithBoundedReadsAndFailsClosedOnDrift() throws Exception {

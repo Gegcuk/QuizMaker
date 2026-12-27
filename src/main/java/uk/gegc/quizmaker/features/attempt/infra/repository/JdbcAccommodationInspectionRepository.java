@@ -7,6 +7,8 @@ import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Supplier;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Propagation;
@@ -15,6 +17,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryExcep
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.AccommodationOverlay;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.AccommodationOverlay.*;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AccommodationInspectionRepository;
+import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 
 @Repository
 @Transactional(propagation = Propagation.MANDATORY)
@@ -24,7 +27,7 @@ public class JdbcAccommodationInspectionRepository implements AccommodationInspe
     public JdbcAccommodationInspectionRepository(JdbcTemplate sql) { this.sql = sql; }
 
     @Override public Optional<Target> target(UUID attempt) {
-        return sql.query("""
+        return safe(() -> sql.query("""
                 SELECT BIN_TO_UUID(b.assignment_id) assignment_id, BIN_TO_UUID(v.id) publication_id,
                        BIN_TO_UUID(v.organization_id) organization_id, BIN_TO_UUID(v.quiz_revision_id) revision_id,
                        BIN_TO_UUID(b.formal_participant_id) learner_id
@@ -34,12 +37,12 @@ public class JdbcAccommodationInspectionRepository implements AccommodationInspe
                   AND BINARY v.preset_id='FORMAL_EXAM' AND BINARY v.status='PUBLISHED'
                 """, ps -> ps.setString(1, attempt.toString()), (row, index) ->
                 new Target(attempt, id(row, "assignment_id"), id(row, "publication_id"), id(row, "organization_id"),
-                        id(row, "revision_id"), id(row, "learner_id"))).stream().findFirst();
+                        id(row, "revision_id"), id(row, "learner_id"))).stream().findFirst());
     }
 
     @Override public List<Capture> captured(UUID attempt) {
         // Only the original versions, including tied winners. A missing version must not disappear in the join.
-        return sql.query("""
+        return safe(() -> sql.query("""
                 SELECT BIN_TO_UUID(c.assignment_id) assignment_id, BIN_TO_UUID(c.grant_id) grant_id,
                        c.grant_version, c.overlay_version, c.overlay_hash, BIN_TO_UUID(g.publication_id) publication_id,
                        BIN_TO_UUID(g.quiz_revision_id) revision_id, BIN_TO_UUID(g.organization_id) organization_id,
@@ -61,7 +64,13 @@ public class JdbcAccommodationInspectionRepository implements AccommodationInspe
                     row.getObject("effective_from", LocalDateTime.class).toInstant(ZoneOffset.UTC),
                     row.getObject("expires_at", LocalDateTime.class).toInstant(ZoneOffset.UTC));
             return new Capture(id(row, "assignment_id"), grant, row.getString("overlay_hash"));
-        });
+        }));
+    }
+
+    // The MANDATORY interceptor can trace exceptions before the application service handles them.
+    private static <T> T safe(Supplier<T> query) {
+        try { return query.get(); }
+        catch (DataAccessException failure) { throw SafeDataAccess.sanitize(failure); }
     }
 
     private static UUID id(ResultSet row, String column) throws SQLException {
