@@ -112,6 +112,17 @@ def example(operation, name=None):
     return json.loads(value) if isinstance(value, str) else copy.deepcopy(value)
 
 
+def scenario_scope_sql(assignment, author, revision, roster, members):
+    """Any of the shared assignment folders may be the first to create the local roster."""
+    rows = [','.join(map(local.identifier, (assignment, author, revision, member, roster))) for member in members]
+    return f"""
+        CREATE TABLE IF NOT EXISTS fixture_scenario_scope (
+            assignment_id BINARY(16) NOT NULL, author_id BINARY(16) NOT NULL, revision_id BINARY(16) NOT NULL,
+            member_id BINARY(16) NOT NULL, roster_id BINARY(16) NOT NULL, PRIMARY KEY (assignment_id, member_id));
+        INSERT INTO fixture_scenario_scope VALUES ({'),('.join(rows)});
+        """
+
+
 def seed(root, catalog, *, shared=False):
     # All fixture setup targets the isolated catalog and the same localhost application as Postman.
     local.sql = lambda statement: database(statement, catalog)
@@ -166,13 +177,15 @@ def seed(root, catalog, *, shared=False):
         manual_id = local.api('POST', route, manual, token)['id']
     finally:
         local.api('POST', '/api/v1/auth/logout', token=token, expected=204)
-    keys = ','.join(map(local.identifier, (assignment, author['id'], revision, learner['id'], roster)))
-    table, audience = ('fixture_scenario_scope', 'roster_id') if shared else ('fixture_formal_scope', 'audience_id')
-    database(f"""
-        CREATE TABLE IF NOT EXISTS {table} (assignment_id BINARY(16) PRIMARY KEY, author_id BINARY(16) NOT NULL,
-            revision_id BINARY(16) NOT NULL, member_id BINARY(16) NOT NULL, {audience} BINARY(16) NOT NULL);
-        INSERT INTO {table} VALUES({keys});
-        """, catalog)
+    if shared:
+        database(scenario_scope_sql(assignment, author['id'], revision, roster, [learner['id']]), catalog)
+    else:
+        keys = ','.join(map(local.identifier, (assignment, author['id'], revision, learner['id'], roster)))
+        database(f"""
+            CREATE TABLE IF NOT EXISTS fixture_formal_scope (assignment_id BINARY(16) PRIMARY KEY, author_id BINARY(16) NOT NULL,
+                revision_id BINARY(16) NOT NULL, member_id BINARY(16) NOT NULL, audience_id BINARY(16) NOT NULL);
+            INSERT INTO fixture_formal_scope VALUES({keys});
+            """, catalog)
     data = {'baseUrl': local.BASE_URL, 'assignmentId': assignment, 'quizRevisionId': revision,
             'sourceVersionId': roster, 'memberId': learner['id'], 'earlyConfig': release_ids[0],
             'exactConfig': release_ids[1], 'manualConfig': manual_id}

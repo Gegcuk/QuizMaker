@@ -14,7 +14,7 @@ import zipfile
 from urllib.error import HTTPError
 from urllib.request import Request
 
-from formal_assignment import CONFIG, FIXTURES, example, execute, local, switch_app
+from formal_assignment import CONFIG, FIXTURES, example, execute, local, scenario_scope_sql, switch_app
 from scenario_authoring import PUBLICATIONS, SCENARIOS
 
 
@@ -149,11 +149,8 @@ def seed(root, catalog, spec):
         local.api('POST', '/api/v1/auth/logout', token=token, expected=204)
 
     assignment, roster = str(uuid.uuid4()), str(uuid.uuid4())
-    keys = ','.join(map(local.identifier, (assignment, author['id'], revision, learner['id'], roster)))
     database(f"""
-        CREATE TABLE IF NOT EXISTS fixture_scenario_scope (assignment_id BINARY(16) PRIMARY KEY, author_id BINARY(16) NOT NULL,
-            revision_id BINARY(16) NOT NULL, member_id BINARY(16) NOT NULL, roster_id BINARY(16) NOT NULL);
-        INSERT INTO fixture_scenario_scope VALUES ({keys});
+        {scenario_scope_sql(assignment, author['id'], revision, roster, [learner['id']])}
         CREATE TABLE IF NOT EXISTS fixture_scenario_history_grant (assignment_id BINARY(16) PRIMARY KEY, actor_id BINARY(16) NOT NULL);
         INSERT INTO fixture_scenario_history_grant VALUES ({local.identifier(assignment)}, {local.identifier(author['id'])});
         """, catalog)
@@ -182,8 +179,7 @@ def post_command(path, body, token, key=None):
 
 def prepare_answered_attempt(catalog, specs, teacher, learner, revision, deadline):
     assignment, roster = str(uuid.uuid4()), str(uuid.uuid4())
-    keys = ','.join(map(local.identifier, (assignment, teacher['id'], revision, learner['id'], roster)))
-    database(f'INSERT INTO fixture_scenario_scope VALUES ({keys});', catalog)
+    database(scenario_scope_sql(assignment, teacher['id'], revision, roster, [learner['id']]), catalog)
     assignments = specs['assignments']['paths']
     attempts = specs['attempts-v2']['paths']
     draft = example(assignments['/api/v1/assignments/drafts']['post'], 'Assigned scenario')

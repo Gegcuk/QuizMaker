@@ -254,10 +254,11 @@ def recovery(root, case, number, users, run, report, classic):
             require(any(group['group'] == 'accommodations' for group in specs['discovery']['groups']),
                     'Expected the enabled accommodations group in discovery.')
             specs['accommodations'] = local.api('GET', '/v3/api-docs/accommodations')
-            assignment, learner, *_ = exam.seed(case, catalog, specs, accommodations=True)
+            peer = users['users']['author_b']
+            assignment, learner, *_ = exam.seed(case, catalog, specs, accommodation_peer=peer)
             ok = run()
             require(ok, 'The extra-time requests must pass before restart.')
-            exam.verify_accommodation_restart(case, catalog, assignment, learner, switch)
+            exam.verify_accommodation_restart(case, catalog, assignment, learner, peer, switch)
         elif number == '61':
             difficulty.read_contract(case)
             difficulty.seed(case, catalog)

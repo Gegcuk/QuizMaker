@@ -2061,9 +2061,12 @@ manager's record and the manager cannot inspect protected support data.
 The positive support case runs in the MySQL HTTP suite with a separate
 scoped authority.
 
-The CLI then restarts the application without the optional routes, checks
-ordinary D38 availability and resumes the same timer. It restores the
-routes with new formal starts paused and replays the original confirmation.
+The CLI then restarts the application without the optional routes and
+resumes the original timer. A second learner on the same published roster
+uses `startFormalExamAttempt` with a fresh key. Check HTTP 200, a new
+attempt and exactly 1,800 seconds in the participant view and MySQL,
+without a captured grant. The CLI restores the routes with new formal
+starts paused, replays the first confirmation and checks both timers.
 Check the private summary for complete requests, successful recovery and
 no active sessions. The suite restores its starting configuration on exit.
 

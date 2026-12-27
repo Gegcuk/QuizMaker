@@ -4861,7 +4861,8 @@ class QuizPublicationHttpMySqlIntegrationTest {
         var close = now.plusSeconds(3600);
         var release = body(request(teacher, post(API + "/" + draft.id() + "/revisions/" + revision
                 + "/release-configurations"), formalSchedule(close)), 200);
-        var exam = publishFormalExam(teacher, List.of(learner, peer), revision, close, uuid(release, "id"), null, null, 2);
+        // Keep a spare seat so capacity cannot mask either personal admission rule.
+        var exam = publishFormalExam(teacher, List.of(learner, peer), revision, close, uuid(release, "id"), null, null, 3);
         grantTime(teacher, exam, learner, "EXTRA_TIME_25", close);
         var winner = grantTime(teacher, exam, learner, "EXTRA_TIME_50", close);
         var key = UUID.randomUUID();
@@ -4875,6 +4876,9 @@ class QuizPublicationHttpMySqlIntegrationTest {
         }
         assertThat(offer.at("/timing/availableSeconds").asInt()).isEqualTo(2700);
         assertThat(offer.at("/timing/cappedByClose").booleanValue()).isFalse();
+        // A second tab may still hold an unconfirmed offer when the first tab finishes.
+        var otherKey = UUID.randomUUID();
+        var otherOffer = previewTime(learner, exam, otherKey, 2700);
         assertNoExamAdmission(exam, learner, before);
         var accepted = acceptTime(exam, offer);
         var applied = accommodationCount("applied");
@@ -4907,7 +4911,8 @@ class QuizPublicationHttpMySqlIntegrationTest {
         assertThat(uuid(retry.path("start"), "attemptId")).isEqualTo(attempt);
         assertThat(retry.path("timing")).isEqualTo(captured);
         assertThat(formalLearnerBindings(exam, learner)).isOne();
-        expect(command(learner, exam.startPath(), UUID.randomUUID(), exam.launch()), 409);
+        assertThat(body(command(learner, exam.startPath(), UUID.randomUUID(), exam.launch()), 409)
+                .path("code").asText()).isEqualTo("START_ACTIVE_ATTEMPT");
         var resume = body(request(learner, get(path), null), 200);
         assertThat(resume.at("/timingDetails/accommodation")).isEqualTo(captured);
         assertThat(resume.at("/timingDetails/effectiveDeadline").asText()).isEqualTo(now.plusSeconds(2700).toString());
@@ -4941,6 +4946,16 @@ class QuizPublicationHttpMySqlIntegrationTest {
         assertThat(expiry.expire(peerId).outcome()).isEqualTo(AttemptExpiryService.Outcome.EXPIRED);
         assertThat(expiry.expire(attempt).outcome()).isEqualTo(AttemptExpiryService.Outcome.NOT_DUE);
         var submission = completeD38(learner, path);
+        var afterSubmission = formalStartCounts(exam, learner);
+        assertThat(afterSubmission).containsEntry("receipts", 1L).containsEntry("bindings", 2L);
+        assertThat(body(command(learner, exam.startPath(), UUID.randomUUID(), exam.launch()), 409)
+                .path("code").asText()).isEqualTo("START_LIMIT_EXHAUSTED");
+        assertThat(body(command(learner, exam.startPath() + "/accommodation/start", otherKey,
+                acceptTime(exam, otherOffer)), 409).path("code").asText()).isEqualTo("START_LIMIT_EXHAUSTED");
+        assertThat(formalStartCounts(exam, learner)).isEqualTo(afterSubmission);
+        assertThat(formalLearnerBindings(exam, learner)).isOne();
+        assertThat(seats(exam)).isEqualTo(2);
+
         beans.getBean(FormalExamResultWork.class).prepareBatch(100, null);
         var worker = beans.getBean(ScheduledResultReleaseService.class);
         CLOCK.at(close.minus(1, ChronoUnit.MICROS));
