@@ -89,7 +89,7 @@ public class AccommodatedExamController {
     @Parameter(name = "Idempotency-Key", in = ParameterIn.HEADER, required = true, schema = @Schema(type = "string", format = "uuid"))
     @PostMapping(value = "/start", consumes = "application/json", produces = "application/json")
     @ApiResponse(responseCode = "200", description = "Committed attempt or revised offer requiring confirmation",
-            content = @Content(schema = @Schema(oneOf = {Started.class, Revised.class}), examples = {
+            content = @Content(schema = @Schema(type = "object", oneOf = {Started.class, Revised.class}), examples = {
                 @ExampleObject(name = "revised", value = """
                         {"status":"CONFIRMATION_REQUIRED","offer":{"timing":{"version":1,"nominalSeconds":1800,
                         "availableSeconds":1800,"deadline":"2026-11-06T17:30:00Z","cappedByClose":false},

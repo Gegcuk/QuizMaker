@@ -112,6 +112,17 @@ class ResponseAcceptanceOpenApiTest {
             assertThat(start.at("/requestBody/content/application~1json/schema/$ref").asText()).endsWith("/ExamTimeConfirmation");
             assertThat(start.at("/responses/200/content/application~1json/schema/oneOf").toString())
                     .contains("/AccommodatedExamStarted", "/ExamTimingConfirmationRequired");
+            var outcome = start.at("/responses/200/content/application~1json");
+            assertThat(outcome.at("/schema/type").asText()).isEqualTo("object");
+            for (var name : List.of("started", "revised")) {
+                var example = outcome.at("/examples/" + name + "/value");
+                assertThat(matchesFormSchema(spec, outcome.path("schema"), example, 0)).as(name).isTrue();
+            }
+            for (var media : List.of(preview.at("/requestBody/content/application~1json"),
+                    preview.at("/responses/200/content/application~1json"), start.at("/requestBody/content/application~1json"),
+                    inspection.at("/responses/200/content/application~1json"))) {
+                assertThat(matchesFormSchema(spec, media.path("schema"), media.path("example"), 0)).isTrue();
+            }
             assertThat(inspection.at("/responses/200/content/application~1json/schema/$ref").asText()).endsWith("/ExamAccommodationInspection");
             assertThat(inspection.path("description").asText()).contains("ATTEMPT_ACCOMMODATION_READ");
             for (var operation : List.of(preview, start, inspection)) {
@@ -736,6 +747,7 @@ class ResponseAcceptanceOpenApiTest {
             case "array" -> value.isArray();
             case "string" -> value.isTextual();
             case "integer" -> value.isIntegralNumber();
+            case "number" -> value.isNumber();
             case "boolean" -> value.isBoolean();
             default -> throw new AssertionError("Add validation for the new response schema type");
         }) return false;
