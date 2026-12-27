@@ -10,7 +10,7 @@ from urllib.request import Request
 import uuid
 
 import assigned_scenario as stack
-from formal_assignment import CONFIG, example, execute, local, switch_app
+from formal_assignment import CONFIG, example, execute, local, scenario_scope_sql, switch_app
 from scenario_authoring import PUBLICATIONS
 
 
@@ -69,12 +69,7 @@ def seed(root, catalog, documents):
         local.api('POST', '/api/v1/auth/logout', token=token, expected=204)
 
     assignment, roster, key = (str(uuid.uuid4()) for _ in range(3))
-    identifiers = ','.join(map(local.identifier, (assignment, teacher['id'], revision['quizRevisionId'], learner['id'], roster)))
-    local.sql(f"""
-        CREATE TABLE IF NOT EXISTS fixture_scenario_scope (assignment_id BINARY(16) PRIMARY KEY, author_id BINARY(16) NOT NULL,
-            revision_id BINARY(16) NOT NULL, member_id BINARY(16) NOT NULL, roster_id BINARY(16) NOT NULL);
-        INSERT INTO fixture_scenario_scope VALUES ({identifiers});
-        """)
+    local.sql(scenario_scope_sql(assignment, teacher['id'], revision['quizRevisionId'], roster, [learner['id']]))
     drafts = documents['assignments']['paths']['/api/v1/assignments/drafts']['post']
     draft = example(drafts, 'Assigned completion activity')
     draft.update(assignmentId=assignment, commandId=str(uuid.uuid4()))

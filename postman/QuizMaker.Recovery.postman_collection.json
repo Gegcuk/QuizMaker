@@ -10419,6 +10419,734 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "69 Formal exam extra time",
+      "description": "Issue #712. Local recovery runner only. Use accommodations grantAssignmentAccommodation, revokeAssignmentAccommodation and getAssignmentAccommodation with attempts-v2 previewAccommodatedExam, startAccommodatedExam, readParticipantAttempt and inspectExamAccommodation. The runner checks the same attempt after rollback and restart.",
+      "item": [
+        {
+          "name": "Sign in as the learner",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "auth": {
+              "type": "noauth"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/login",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "login"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"username\":\"{{d38LearnerUsername}}\",\"password\":\"{{d38LearnerPassword}}\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The synthetic learner has a session', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.json().accessToken).to.be.a('string').and.not.be.empty;",
+                  "});",
+                  "if (pm.response.code === 200) pm.variables.set('d38LearnerToken', pm.response.json().accessToken);"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Sign in as the teacher",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "auth": {
+              "type": "noauth"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/login",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "login"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"username\":\"{{d38TeacherUsername}}\",\"password\":\"{{d38TeacherPassword}}\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The synthetic teacher has a session', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.json().accessToken).to.be.a('string').and.not.be.empty;",
+                  "});",
+                  "if (pm.response.code === 200) pm.variables.set('d38TeacherToken', pm.response.json().accessToken);"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Show the full 45 minutes before consent",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{d38StartKey}}"
+              }
+            ],
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{d38LearnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v2/attempts/assignments/{{d38Assignment}}/formal/accommodation/preview",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v2",
+                "attempts",
+                "assignments",
+                "{{d38Assignment}}",
+                "formal",
+                "accommodation",
+                "preview"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{d38StartBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Show the full 45 minutes before consent', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    const data = pm.response.json();",
+                  "    pm.expect(pm.response.headers.get('Cache-Control')).to.include('no-store');",
+                  "    pm.expect(data.timing.nominalSeconds).to.equal(2700);",
+                  "    pm.expect(data.timing.availableSeconds).to.equal(2700);",
+                  "    pm.expect(data.timing.cappedByClose).to.equal(false);",
+                  "    pm.expect(data.previousIncreaseEnded).to.equal(false);",
+                  "    pm.expect(data.offerReference === JSON.parse(pm.environment.get('timeConfirmation')).offerReference).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Accept once for the exact publication",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{d38StartKey}}"
+              }
+            ],
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{d38LearnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v2/attempts/assignments/{{d38Assignment}}/formal/accommodation/start",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v2",
+                "attempts",
+                "assignments",
+                "{{d38Assignment}}",
+                "formal",
+                "accommodation",
+                "start"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{timeConfirmation}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Accept once for the exact publication', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    const data = pm.response.json();",
+                  "    pm.expect(pm.response.headers.get('Cache-Control')).to.include('no-store');",
+                  "    pm.expect(data.status).to.equal('STARTED');",
+                  "    pm.expect(data.start.replayed).to.equal(false);",
+                  "    pm.expect(data.start.quizRevisionId).to.equal(pm.environment.get('d38Revision'));",
+                  "    pm.expect(data.timing.nominalSeconds).to.equal(2700);",
+                  "    pm.expect(data.timing.availableSeconds).to.equal(2700);",
+                  "    pm.expect(data.timing).to.have.all.keys('version','nominalSeconds','availableSeconds','deadline','cappedByClose');",
+                  "    pm.variables.set('timeAttempt', data.start.attemptId);",
+                  "    pm.variables.set('timeDeadline', data.timing.deadline);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Withdraw only the current grant version",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{timeRevokeKey}}"
+              }
+            ],
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{d38TeacherToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/assignments/{{d38Assignment}}/accommodation-grants/{{timeGrant}}/revoke",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "assignments",
+                "{{d38Assignment}}",
+                "accommodation-grants",
+                "{{timeGrant}}",
+                "revoke"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{timeRevokeBody}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Withdraw only the current grant version', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    const data = pm.response.json();",
+                  "    pm.expect(data.state).to.equal('REVOKED');",
+                  "    pm.expect(data.version).to.equal(2);",
+                  "    pm.expect(data.grantId === pm.environment.get('timeGrant')).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Read the revoked grant as its manager",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{d38TeacherToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/assignments/{{d38Assignment}}/accommodation-grants/{{timeGrant}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "assignments",
+                "{{d38Assignment}}",
+                "accommodation-grants",
+                "{{timeGrant}}"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Read the revoked grant as its manager', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    const data = pm.response.json();",
+                  "    pm.expect(pm.response.headers.get('Cache-Control')).to.include('no-store');",
+                  "    pm.expect(data.state).to.equal('REVOKED');",
+                  "    pm.expect(data.version).to.equal(2);",
+                  "    pm.expect(data).not.to.have.property('reason');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Withhold the grant record from the learner",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{d38LearnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/assignments/{{d38Assignment}}/accommodation-grants/{{timeGrant}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "assignments",
+                "{{d38Assignment}}",
+                "accommodation-grants",
+                "{{timeGrant}}"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Withhold the grant record from the learner', function () {",
+                  "    pm.response.to.have.status(404);",
+                  "    const data = pm.response.json();",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    pm.expect(data).not.to.have.property('learnerId');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Recover the original start after revocation",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{d38StartKey}}"
+              }
+            ],
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{d38LearnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v2/attempts/assignments/{{d38Assignment}}/formal/accommodation/start",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v2",
+                "attempts",
+                "assignments",
+                "{{d38Assignment}}",
+                "formal",
+                "accommodation",
+                "start"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{timeConfirmation}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Recover the original start after revocation', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    const data = pm.response.json();",
+                  "    pm.expect(pm.response.headers.get('Cache-Control')).to.include('no-store');",
+                  "    pm.expect(data.status).to.equal('STARTED');",
+                  "    pm.expect(data.start.replayed).to.equal(true);",
+                  "    pm.expect(data.start.attemptId).to.equal(pm.variables.get('timeAttempt'));",
+                  "    pm.expect(data.timing.deadline).to.equal(pm.variables.get('timeDeadline'));",
+                  "    pm.expect(data.timing.nominalSeconds).to.equal(2700);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Resume with captured timing and no grant details",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{d38LearnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v2/attempts/{{timeAttempt}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v2",
+                "attempts",
+                "{{timeAttempt}}"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Resume with captured timing and no grant details', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    const data = pm.response.json();",
+                  "    pm.expect(data.execution).to.equal('IN_PROGRESS');",
+                  "    pm.expect(data.timingDetails.effectiveDeadline).to.equal(pm.variables.get('timeDeadline'));",
+                  "    const original = data.timingDetails.accommodation;",
+                  "    pm.expect(original).to.have.all.keys('version','nominalSeconds','availableSeconds','deadline','cappedByClose');",
+                  "    pm.expect(original.nominalSeconds).to.equal(2700);",
+                  "    pm.expect(original.deadline).to.equal(pm.variables.get('timeDeadline'));",
+                  "    pm.expect(pm.response.text().includes(pm.environment.get('timeGrant'))).to.equal(false);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Deny support inspection to the grant manager",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{d38TeacherToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v2/attempts/{{timeAttempt}}/accommodation",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v2",
+                "attempts",
+                "{{timeAttempt}}",
+                "accommodation"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Deny support inspection to the grant manager', function () {",
+                  "    pm.response.to.have.status(404);",
+                  "    const data = pm.response.json();",
+                  "    pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "    pm.expect(data).not.to.have.property('source');",
+                  "    pm.expect(data).not.to.have.property('nominalSeconds');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Sign out the teacher",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{d38TeacherToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/logout",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "logout"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The teacher session was revoked', function () { pm.response.to.have.status(204); });",
+                  "pm.variables.unset('d38TeacherToken');"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        },
+        {
+          "name": "Sign out the learner",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{d38LearnerToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/logout",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "logout"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('The learner session was revoked', function () { pm.response.to.have.status(204); });",
+                  "pm.variables.unset('d38LearnerToken');",
+                  "pm.variables.unset('timeAttempt');",
+                  "pm.variables.unset('timeDeadline');"
+                ]
+              }
+            }
+          ],
+          "response": [],
+          "protocolProfileBehavior": {
+            "followRedirects": false,
+            "disableCookies": true
+          }
+        }
+      ]
     }
   ]
 }

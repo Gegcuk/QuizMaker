@@ -34,7 +34,7 @@ ADMISSION = {'28', '29', '34'}
 BASIC = '00 10 11 20 21 22 23 24 25 26 27 33 35 36 37 45 47 49'.split()
 # Keep the exact usernames checked by legacy folders. Other scenarios use disjoint copies of the same roles.
 POOLS = {
-    **dict.fromkeys('28 31 38 41 44 48 54 56 58 61 64 65'.split(), 1),
+    **dict.fromkeys('28 31 38 41 44 48 54 56 58 61 64 65 69'.split(), 1),
     **dict.fromkeys('29 32 39 42 45 50 52 55 59 62 66'.split(), 2),
     **dict.fromkeys('30 34 40 43 46 51 53 57 60 63 67 68'.split(), 3),
 }
@@ -188,7 +188,7 @@ def classic(case, number, users, run, resume=None):
 # Interleave identical legacy usernames with independent Live and publication owners.
 ORDER = ('00 10 11 20 28 29 30 21 31 32 34 22 35 38 39 40 41 23 24 45 43 25 44 46 26 '
          '53 27 50 33 48 36 51 37 52 47 56 49 58 59 65 66 67 68 '
-         '64 61 62 63 54 55 57 60 42').split()
+         '64 61 62 63 54 55 57 60 42 69').split()
 
 
 def login_budget(catalog, users, number):
@@ -199,7 +199,7 @@ def login_budget(catalog, users, number):
         slots = 2
     if number in ('67', '68'):
         slots = 3
-    if number in ('42', '54', '55', '57', '60', '61', '62', '63', '64'):
+    if number in ('42', '54', '55', '57', '60', '61', '62', '63', '64', '69'):
         slots = 5
     keys = ','.join(local.identifier(account['id']) for account in users['users'].values())
     # Include revoked sessions: logout does not reset admission quotas.

@@ -16,7 +16,7 @@ from urllib.error import HTTPError
 from urllib.request import Request
 
 from assigned_scenario import label
-from formal_assignment import CONFIG, FIXTURES, example, execute, local, switch_app
+from formal_assignment import CONFIG, FIXTURES, example, execute, local, scenario_scope_sql, switch_app
 
 
 PREFIX = 'quizmaker-668-postman-'
@@ -28,6 +28,9 @@ ADJUSTMENT_FOLDER = '66 Formal exam attempt adjustments'
 GRANT = '/api/v1/assignments/{assignmentId}/extra-attempt-grants'
 RESTORE = '/api/v1/assignments/{assignmentId}/attempt-restorations'
 START = '/api/v2/attempts/assignments/{assignmentId}/formal'
+EXTRA_TIME = '/api/v1/assignments/{assignmentId}/accommodation-grants'
+OFFER = START + '/accommodation/preview'
+ACCEPT = START + '/accommodation/start'
 PARTICIPANT = '/api/v2/attempts/{attemptId}'
 QUIZ_PUBLICATION = '/api/v1/quizzes/{quizId}/publications'
 RELEASE_CONFIGURATION = '/api/v1/quizzes/{quizId}/revisions/{revisionId}/release-configurations'
@@ -202,7 +205,8 @@ def prepare_active_restart(root, catalog, paths, learner, assignment, launch, st
             'd38MoveKey': move_key, 'd38MoveBody': json.dumps(next_item), 'd38MoveAck': json.dumps(moved)}
 
 
-def seed(root, catalog, specs, deadlines=False, adjustments=False):
+def seed(root, catalog, specs, deadlines=False, adjustments=False, *, accommodation_peer=None):
+    accommodations = accommodation_peer is not None
     local.sql = lambda statement: database(statement, catalog)
     local.STATE_PATH = root / 'users.private.json'
     personas, groups = local.load_definitions()
@@ -210,15 +214,18 @@ def seed(root, catalog, specs, deadlines=False, adjustments=False):
     for persona in personas:
         if persona['key'] in ('author_a', 'author_b', 'reader'):
             local.seed_user(persona, state)
-    teacher, learner, outsider = (state['users'][name] for name in ('author_a', 'reader', 'author_b'))
+    teacher, learner = (state['users'][name] for name in ('author_a', 'reader'))
+    other = accommodation_peer if accommodations else state['users']['author_b']
     roles = [
             ('d38-teacher', (teacher,), ('QUIZ_UPDATE', 'ASSIGNMENT_CREATE', 'ASSIGNMENT_PUBLISH')),
-            ('d38-participant', (learner, outsider), ('ATTEMPT_CREATE', 'ATTEMPT_READ'))]
+            ('d38-participant', (learner, other), ('ATTEMPT_CREATE', 'ATTEMPT_READ'))]
     if deadlines:
         roles += [('deadline-teacher', (teacher,), ('ASSIGNMENT_EXTEND_DEADLINE', 'ATTEMPT_EXTEND_TIME')),
-                  ('deadline-foreign', (outsider,), ('ASSIGNMENT_EXTEND_DEADLINE',))]
+                  ('deadline-foreign', (other,), ('ASSIGNMENT_EXTEND_DEADLINE',))]
     if adjustments:
-        roles += [('adjustment-authority', (teacher, outsider), ('ASSIGNMENT_MANAGE_ATTEMPTS',))]
+        roles += [('adjustment-authority', (teacher, other), ('ASSIGNMENT_MANAGE_ATTEMPTS',))]
+    if accommodations:
+        roles += [('time-manager', (teacher,), ('ASSIGNMENT_MANAGE_ACCOMMODATIONS',))]
     for name, accounts, permissions in roles:
         permissions_sql = ','.join(map(local.text_literal, permissions))
         assignments_sql = ','.join(f'({local.identifier(account["id"])}, @role)' for account in accounts)
@@ -250,14 +257,11 @@ def seed(root, catalog, specs, deadlines=False, adjustments=False):
         flat = example(quiz_paths[QUIZ_PUBLICATION]['post'])
         flat.update(commandId=str(uuid.uuid4()), questionOrder=list(saved['questions'].values()))
         revision = local.api('POST', QUIZ_PUBLICATION.format(quizId=quiz_id), flat, token)['quizRevisionId']
-        keys = ','.join(map(local.identifier, (assignment, teacher['id'], revision, learner['id'], roster)))
-        database(f"""
-            CREATE TABLE IF NOT EXISTS fixture_scenario_scope (assignment_id BINARY(16) PRIMARY KEY, author_id BINARY(16) NOT NULL,
-                revision_id BINARY(16) NOT NULL, member_id BINARY(16) NOT NULL, roster_id BINARY(16) NOT NULL);
-            INSERT INTO fixture_scenario_scope VALUES ({keys});
-            """, catalog)
+        members = [learner['id'], other['id']] if accommodations else [learner['id']]
+        database(scenario_scope_sql(assignment, teacher['id'], revision, roster, members), catalog)
         now = datetime.now(timezone.utc).replace(microsecond=0)
-        close = now + timedelta(seconds=300 if deadlines or adjustments else 120)
+        window = 3600 if accommodations else (300 if deadlines or adjustments else 120)
+        close = now + timedelta(seconds=window)
         closes_at = close.isoformat().replace('+00:00', 'Z')
         scheduled = example(quiz_paths[RELEASE_CONFIGURATION + '/preview']['post'])
         scheduled['schedule'].update(localTime=close.replace(tzinfo=None).isoformat(), zoneId='UTC', offset='Z')
@@ -269,7 +273,7 @@ def seed(root, catalog, specs, deadlines=False, adjustments=False):
         draft.update(assignmentId=assignment, commandId=str(uuid.uuid4()))
         definition = draft['configuration']
         definition.update(quizRevisionId=revision, availability={'closesAt': closes_at})
-        definition['audience'].update(sourceVersionId=roster, memberIds=[learner['id']])
+        definition['audience'].update(sourceVersionId=roster, memberIds=members)
         definition['policy']['formalExam'].update(examTimeZone='UTC', policyReleaseConfigurationId=release_id)
         draft_version = local.api('POST', '/api/v1/assignments/drafts', draft, token, expected=201)['version']
         publish = example(assignment_paths[ASSIGNMENT_PUBLICATION]['post'])
@@ -287,15 +291,140 @@ def seed(root, catalog, specs, deadlines=False, adjustments=False):
         values.update(deadline_values(specs, published['version'], close))
     elif adjustments:
         values.update(adjustment_values(specs, published['version'], learner['id']))
+    elif accommodations:
+        values.update(accommodation_values(specs, teacher, learner, assignment, published['version'],
+                                           launch, start_key, now, close))
     else:
         values.update(prepare_active_restart(root, catalog, attempt_paths, learner, assignment, launch, start_key, closes_at))
-    for prefix, account in [('d38Learner', learner), ('d38Outsider', outsider), ('d38Teacher', teacher)]:
-        if not (deadlines or adjustments) and account == teacher:
+    for prefix, account in [('d38Learner', learner), ('d38Outsider', other), ('d38Teacher', teacher)]:
+        if not (deadlines or adjustments or accommodations) and account == teacher:
+            continue
+        if accommodations and account == other:
             continue
         values.update({prefix + field.capitalize(): account[field] for field in ('username', 'password')})
     local.save_private(root / 'runner.private.json', {'name': 'Disposable D38 fixture', '_postman_variable_scope': 'environment',
         'values': [{'key': key, 'value': value, 'enabled': True, 'type': 'secret'} for key, value in values.items()]})
     return assignment, learner, launch, start_key, release_id
+
+
+def accommodation_values(specs, teacher, learner, assignment, version, launch, key, now, close):
+    paths = specs['attempts-v2']['paths']
+    grants = specs['accommodations']['paths']
+    create = grants[EXTRA_TIME]['post']
+    revoke = grants[EXTRA_TIME + '/{grantId}/revoke']['post']
+    local.require(create['operationId'] == 'grantAssignmentAccommodation'
+                  and revoke['operationId'] == 'revokeAssignmentAccommodation'
+                  and paths[OFFER]['post']['operationId'] == 'previewAccommodatedExam'
+                  and paths[ACCEPT]['post']['operationId'] == 'startAccommodatedExam',
+                  'Expected the grant, revoke, preview and confirmation contracts.')
+    grant = example(create)
+    grant.update(expectedVersion=version, learnerId=learner['id'], effectiveFrom=now.isoformat().replace('+00:00', 'Z'),
+                 expiresAt=close.isoformat().replace('+00:00', 'Z'))
+    local.require(grant['code'] == 'EXTRA_TIME_50', 'Expected the documented half-time increase.')
+    token = local.login(teacher)
+    try:
+        granted, _ = command(EXTRA_TIME.format(assignmentId=assignment), grant, token, str(uuid.uuid4()))
+    finally:
+        local.api('POST', '/api/v1/auth/logout', token=token, expected=204)
+    token = local.login(learner)
+    try:
+        offer, _ = command(OFFER.format(assignmentId=assignment), launch, token, key)
+        local.require(offer['timing']['nominalSeconds'] == 2700 and not offer['timing']['cappedByClose'],
+                      'Expected a full 45-minute offer before granting consent.')
+    finally:
+        local.api('POST', '/api/v1/auth/logout', token=token, expected=204)
+    confirmation = example(paths[ACCEPT]['post'])
+    confirmation.update(launch, offerReference=offer['offerReference'])
+    withdrawal = example(revoke)
+    withdrawal.update(expectedVersion=granted['version'])
+    return dict(timeGrant=granted['grantId'], timeRevokeKey=str(uuid.uuid4()), timeRevokeBody=json.dumps(withdrawal),
+                timeConfirmation=json.dumps(confirmation))
+
+
+def start_ordinary_after_rollback(assignment, peer, values):
+    token = local.login(peer)
+    try:
+        started, _ = command(START.format(assignmentId=assignment), json.loads(values['d38StartBody']),
+                             token, str(uuid.uuid4()), expected=200)
+        local.require(started['replayed'] is False and started['quizRevisionId'] == values['d38Revision'],
+                      'Rollback must allow a fresh ordinary start on the same publication.')
+        view = local.api('GET', PARTICIPANT.format(attemptId=started['attemptId']), token=token)
+        timing = view['timingDetails']
+        start = datetime.fromisoformat(timing['startedAt'].replace('Z', '+00:00'))
+        deadline = datetime.fromisoformat(timing['effectiveDeadline'].replace('Z', '+00:00'))
+        local.require(view['attemptId'] == started['attemptId'] and view['execution'] == 'IN_PROGRESS'
+                      and 'accommodation' not in timing and not timing['expired']
+                      and deadline - start == timedelta(seconds=1800),
+                      'The ordinary participant must receive exactly 30 minutes without an increase.')
+        return started['attemptId']
+    finally:
+        local.api('POST', '/api/v1/auth/logout', token=token, expected=204)
+
+
+def verify_accommodation_restart(root, catalog, assignment, learner, peer, configure):
+    # Read back the original private input. The command key and body must survive a lost HTTP response.
+    values = {v['key']: v['value'] for v in json.loads((root / 'runner.private.json').read_text())['values']}
+    identity = local.identifier(assignment)
+    query = f"""
+        SELECT LOWER(BIN_TO_UUID(b.formal_participant_id)), LOWER(BIN_TO_UUID(b.attempt_id)),
+               LOWER(BIN_TO_UUID(g.grant_id)), g.grant_version,
+               t.duration_seconds, t.effective_deadline
+        FROM attempt_assignment_start_binding b
+        JOIN attempt_timing t USING (attempt_id)
+        LEFT JOIN attempt_accommodation_grant g USING (attempt_id)
+        WHERE b.assignment_id={identity} ORDER BY b.attempt_id
+    """
+    rows = database(query, catalog)
+    local.require(len(rows) == 1, 'Expected one committed start with one captured grant.')
+    participant, attempt, grant, version, seconds, deadline = rows[0].split('\t')
+    local.require((participant, grant, version, seconds) == (learner['id'], values['timeGrant'], '1', '2700'),
+                  'The original grant version and timer must survive revocation.')
+    path = PARTICIPANT.format(attemptId=attempt)
+    configure(QUIZMAKER_ATTEMPTS_ACCOMMODATION_API_ENABLED='false',
+              QUIZMAKER_ASSIGNMENTS_ACCOMMODATION_GRANTS_ENABLED='false')
+    paths = local.api('GET', '/v3/api-docs/attempts-v2')['paths']
+    local.require(paths[START]['post']['operationId'] == 'startFormalExamAttempt'
+                  and not any(p in paths for p in (ACCEPT, OFFER, PARTICIPANT + '/accommodation')),
+                  'Disabling accommodations must preserve ordinary D38 without the optional routes.')
+    groups = local.api('GET', '/api/v1/api-summary')['groups']
+    local.require(not any(group['group'] == 'accommodations' for group in groups),
+                  'Grant administration must disappear from discovery on rollback.')
+    token = local.login(learner)
+    try:
+        timing = local.api('GET', path, token=token)['timingDetails']
+        local.require('accommodation' not in timing and not timing['expired'],
+                      'A rollback must preserve the active timer without the optional representation.')
+        local.require(datetime.fromisoformat(timing['effectiveDeadline'].replace('Z', '+00:00'))
+                      == datetime.fromisoformat(deadline).replace(tzinfo=timezone.utc),
+                      'The resumed deadline must equal the one stored before restart.')
+    finally:
+        local.api('POST', '/api/v1/auth/logout', token=token, expected=204)
+    ordinary = start_ordinary_after_rollback(assignment, peer, values)
+    both = database(query, catalog)
+    local.require(len(both) == 2 and rows[0] in both and ordinary != attempt,
+                  'Expected the original attempt and one new ordinary start.')
+    peer_row = next(row for row in both if row != rows[0]).split('\t')
+    local.require(peer_row[:5] == [peer['id'], ordinary, 'NULL', 'NULL', '1800'],
+                  'The second learner must have a base timer and no captured grant.')
+    configure(QUIZMAKER_ATTEMPTS_ACCOMMODATION_API_ENABLED='true',
+              QUIZMAKER_ASSIGNMENTS_ACCOMMODATION_GRANTS_ENABLED='true',
+              QUIZMAKER_ATTEMPTS_FORMAL_EXAM_START_ENABLED='false')
+    token = local.login(learner)
+    try:
+        route = ACCEPT.format(assignmentId=assignment)
+        confirmation = json.loads(values['timeConfirmation'])
+        replay, _ = command(route, confirmation, token, values['d38StartKey'])
+        resumed = local.api('GET', path, token=token)['timingDetails']
+        local.require(replay['status'] == 'STARTED' and replay['start']['replayed'] is True
+                      and replay['start']['attemptId'] == attempt and replay['timing'] == resumed['accommodation']
+                      and replay['timing']['deadline'] == timing['effectiveDeadline'] == resumed['effectiveDeadline'],
+                      'Paused replay must recover the original attempt and deadline after restart.')
+        problem, headers = command(route, confirmation, token, str(uuid.uuid4()), expected=503)
+        local.require(problem.get('code') == 'TARGET_EXECUTION_TEMPORARILY_PAUSED' and headers.get('Retry-After') == '900',
+                      'A fresh command must honor the formal-start pause.')
+    finally:
+        local.api('POST', '/api/v1/auth/logout', token=token, expected=204)
+    local.require(database(query, catalog) == both, 'Restart or replay changed the captured timing or grant.')
 
 
 def adjustment_values(specs, version, learner):

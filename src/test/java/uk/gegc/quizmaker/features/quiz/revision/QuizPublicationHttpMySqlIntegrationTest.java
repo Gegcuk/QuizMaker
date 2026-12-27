@@ -114,6 +114,8 @@ import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizPublication;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
 
 import java.time.Clock;
+import uk.gegc.quizmaker.features.attempt.application.AccommodationInspectionAuthority;
+import uk.gegc.quizmaker.features.attempt.application.PolicySnapshotService;
 import uk.gegc.quizmaker.features.attempt.application.ScenarioInspectionAuthority;
 import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAudit;
 import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAuditException;
@@ -164,6 +166,7 @@ import static uk.gegc.quizmaker.features.attempt.api.ParticipantAttemptViewOpenA
         "stripe.price-small=", "stripe.price-medium=", "stripe.price-large=",
         "quizmaker.assignments.drafts-enabled=true", "quizmaker.assignments.publication-enabled=true",
         "quizmaker.assignments.deadline-extensions-enabled=true", "quizmaker.assignments.attempt-adjustments-enabled=true",
+        "quizmaker.attempts.accommodation-api-enabled=true",
         "quizmaker.assignments.accommodation-grants-enabled=true",
         "quizmaker.results.release-configuration-enabled=true",
         "quizmaker.attempts.formal-exam-flow-enabled=true", "quizmaker.attempts.formal-exam-start-enabled=true",
@@ -190,6 +193,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
     private static final String SCENARIO_PREVIEW = SCENARIOS + "/{revisionId}/preview";
     private static final String RUBRICS = API + "/{quizId}/questions/{questionId}/rubrics";
     private static final UUID D38_REVISION = new UUID(0, 900);
+    private static final UUID ACCOMMODATED_REVISION = new UUID(0, 901);
     private static final UUID SCENARIO_INSTALLATION = UUID.randomUUID();
     private static final String CATALOG = "publication_http_" + UUID.randomUUID().toString().replace("-", "");
     private static final String PORT = System.getenv().getOrDefault("TEST_MYSQL_PORT", "3306");
@@ -4740,12 +4744,8 @@ class QuizPublicationHttpMySqlIntegrationTest {
         var outsider = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
         var roster = new ArrayList<Persona>(List.of(learner));
         for (int i = 1; i < 10; i++) roster.add(persona("ATTEMPT_CREATE", "ATTEMPT_READ"));
-        var bank = java.util.stream.IntStream.range(0, 40).mapToObj(i ->
-                i < 16 ? QuestionType.MCQ_SINGLE : i < 24 ? QuestionType.MCQ_MULTI
-                        : i < 32 ? QuestionType.TRUE_FALSE : i < 36 ? QuestionType.FILL_GAP : QuestionType.ORDERING).toList();
-        var draft = draft(teacher, bank);
-        var flat = publishBody(teacher, draft.id(), UUID.randomUUID(), 0, draft.questions());
-        var revision = installGoldenExamBank(teacher, draft.id(), uuid(flat, "quizRevisionId"));
+        var draft = d38Draft(teacher);
+        var revision = installGoldenExamBank(teacher, draft, D38_REVISION, 1000);
         var close = Instant.now().truncatedTo(ChronoUnit.SECONDS).plusSeconds(900);
         var configurationPath = API + "/" + draft.id() + "/revisions/" + revision + "/release-configurations";
         var schedule = formalSchedule(close);
@@ -4797,6 +4797,409 @@ class QuizPublicationHttpMySqlIntegrationTest {
         assertThat(view.toString()).contains(close.toString());
         assertThat(view.has("result")).isFalse();
 
+        var submission = completeD38(learner, path);
+
+        var results = beans.getBean(uk.gegc.quizmaker.features.result.application.FormalExamResultWork.class);
+        var worker = beans.getBean(uk.gegc.quizmaker.features.result.application.ScheduledResultReleaseService.class);
+        results.prepareBatch(100, null);
+        var resultId = fresh(() -> sql.queryForObject("""
+                SELECT BIN_TO_UUID(id) FROM attempt_automatic_result WHERE submission_id=UUID_TO_BIN(?)
+                """, (row, index) -> UUID.fromString(row.getString(1)), submission.toString()));
+        assertThatThrownBy(() -> worker.register(submission, resultId, uuid(laterRelease, "id")))
+                .isInstanceOfSatisfying(uk.gegc.quizmaker.features.result.domain.model.ResultReleaseException.class, failure ->
+                        assertThat(failure.reason()).isEqualTo(uk.gegc.quizmaker.features.result.domain.model.ResultReleaseException.Reason.UNSUPPORTED));
+        var registered = fresh(() -> sql.queryForObject("""
+                SELECT LOWER(BIN_TO_UUID(configuration_id)) FROM attempt_scheduled_release WHERE submission_id=UUID_TO_BIN(?)
+                """, String.class, submission.toString()));
+        assertThat(registered).isEqualTo(release.path("id").asText());
+        var expiry = beans.getBean(uk.gegc.quizmaker.features.attempt.application.AttemptExpiryService.class);
+        try {
+            CLOCK.at(close.minus(1, ChronoUnit.MICROS));
+            assertThat(expiry.expire(peerAttempt).outcome())
+                    .isEqualTo(uk.gegc.quizmaker.features.attempt.application.AttemptExpiryService.Outcome.NOT_DUE);
+            worker.runFormalExamBatch(100, null);
+            assertThat(releasedAttemptIds(attempt, peerAttempt)).isEmpty();
+            assertThat(body(request(learner, get(path), null), 200).has("result")).isFalse();
+            CLOCK.at(close);
+            assertThat(expiry.expire(peerAttempt).outcome())
+                    .isEqualTo(uk.gegc.quizmaker.features.attempt.application.AttemptExpiryService.Outcome.EXPIRED);
+            assertThat(expiry.expire(attempt).outcome())
+                    .isEqualTo(uk.gegc.quizmaker.features.attempt.application.AttemptExpiryService.Outcome.ALREADY_TERMINAL);
+            results.prepareBatch(100, null);
+            worker.runFormalExamBatch(100, null);
+            assertThat(worker.execute(submission).outcome())
+                    .isEqualTo(uk.gegc.quizmaker.features.result.application.ScheduledResultReleaseService.Outcome.REPLAYED);
+            var visible = body(request(learner, get(path), null), 200).path("result");
+            assertThat(visible.at("/totalScore/earned").asLong()).isEqualTo(14);
+            assertThat(visible.at("/totalScore/possible").asLong()).isEqualTo(20);
+            assertThat(visible.at("/totalScore/basisPoints").asInt()).isEqualTo(7000);
+            assertThat(visible.path("passed").booleanValue()).isTrue();
+            assertThat(visible.fieldNames()).toIterable().containsExactlyInAnyOrder("releaseVersion", "releasedAt", "totalScore", "passed");
+            var expired = body(request(peer, get("/api/v2/attempts/" + peerAttempt), null), 200).path("result");
+            assertThat(expired.at("/totalScore/earned").asLong()).isZero();
+            assertThat(expired.at("/totalScore/possible").asLong()).isEqualTo(20);
+            assertThat(expired.path("passed").isBoolean()).isTrue();
+            assertThat(expired.path("passed").booleanValue()).isFalse();
+            assertThat(releasedAttemptIds(attempt, peerAttempt))
+                    .containsExactlyInAnyOrder(attempt.toString(), peerAttempt.toString());
+            expect(request(outsider, get(path), null), 404);
+            expect(request(learner, get(path + "/answer-key"), null), 409);
+        } finally {
+            CLOCK.at(null);
+        }
+    }
+
+    @Test
+    void accommodationD38RetainsTheWinningGrantThroughRevocationSubmissionAndScheduledRelease() throws Exception {
+        var teacher = accommodationManager();
+        var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var peer = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var draft = d38Draft(teacher);
+        var revision = installGoldenExamBank(teacher, draft, ACCOMMODATED_REVISION, 2000);
+        var now = CLOCK.instant().truncatedTo(ChronoUnit.SECONDS);
+        CLOCK.at(now);
+        var close = now.plusSeconds(3600);
+        var release = body(request(teacher, post(API + "/" + draft.id() + "/revisions/" + revision
+                + "/release-configurations"), formalSchedule(close)), 200);
+        // Keep a spare seat so capacity cannot mask either personal admission rule.
+        var exam = publishFormalExam(teacher, List.of(learner, peer), revision, close, uuid(release, "id"), null, null, 3);
+        grantTime(teacher, exam, learner, "EXTRA_TIME_25", close);
+        var winner = grantTime(teacher, exam, learner, "EXTRA_TIME_50", close);
+        var key = UUID.randomUUID();
+        var before = formalStartCounts(exam, learner);
+        JsonNode offer;
+        try (var responses = new DiagnosticCapture("org.springframework.web.servlet.mvc.method.annotation.HttpEntityMethodProcessor",
+                Level.TRACE)) {
+            offer = previewTime(learner, exam, key, 2700);
+            assertThat(responses.text()).contains("FormalExamTimingOffer[redacted]");
+            assertThat(responses.text().contains(offer.required("offerReference").asText())).isFalse();
+        }
+        assertThat(offer.at("/timing/availableSeconds").asInt()).isEqualTo(2700);
+        assertThat(offer.at("/timing/cappedByClose").booleanValue()).isFalse();
+        // A second tab may still hold an unconfirmed offer when the first tab finishes.
+        var otherKey = UUID.randomUUID();
+        var otherOffer = previewTime(learner, exam, otherKey, 2700);
+        assertNoExamAdmission(exam, learner, before);
+        var accepted = acceptTime(exam, offer);
+        var applied = accommodationCount("applied");
+        var started = startWithTime(learner, exam, key, accepted);
+        assertThat(accommodationCount("applied")).isEqualTo(applied + 1);
+        var attempt = uuid(started.path("start"), "attemptId");
+        var path = "/api/v2/attempts/" + attempt;
+        var captured = started.path("timing");
+        assertThat(captured).isEqualTo(offer.path("timing"));
+        assertThat(uuid(started.path("start"), "quizRevisionId")).isEqualTo(revision);
+        assertThat(formalSelection(uuid(started.path("start"), "formId"))).containsExactlyElementsOf(
+                java.util.stream.IntStream.of(2000, 2003, 2004, 2005, 2006, 2013, 2014, 2015, 2017, 2018,
+                        2021, 2023, 2024, 2025, 2029, 2030, 2032, 2035, 2038, 2039)
+                        .mapToObj(i -> new UUID(0, i).toString()).toList());
+        var peerKey = UUID.randomUUID();
+        var ordinary = accommodationCount("ordinary");
+        var peerStart = startWithTime(peer, exam, peerKey, acceptTime(exam, previewTime(peer, exam, peerKey, 1800)));
+        var peerId = uuid(peerStart.path("start"), "attemptId");
+        assertThat(accommodationCount("ordinary")).isEqualTo(ordinary + 1);
+        assertThat(body(request(peer, get("/api/v2/attempts/" + peerId), null), 200)
+                .path("timingDetails").has("accommodation")).isFalse();
+        assertThat(seats(exam)).isEqualTo(2);
+
+        CLOCK.at(now.plusSeconds(60));
+        revokeTime(teacher, exam, winner);
+        var replayed = accommodationCount("replayed");
+        var retry = startWithTime(learner, exam, key, accepted);
+        assertThat(accommodationCount("replayed")).isEqualTo(replayed + 1);
+        assertThat(retry.at("/start/replayed").booleanValue()).isTrue();
+        assertThat(uuid(retry.path("start"), "attemptId")).isEqualTo(attempt);
+        assertThat(retry.path("timing")).isEqualTo(captured);
+        assertThat(formalLearnerBindings(exam, learner)).isOne();
+        assertThat(body(command(learner, exam.startPath(), UUID.randomUUID(), exam.launch()), 409)
+                .path("code").asText()).isEqualTo("START_ACTIVE_ATTEMPT");
+        var resume = body(request(learner, get(path), null), 200);
+        assertThat(resume.at("/timingDetails/accommodation")).isEqualTo(captured);
+        assertThat(resume.at("/timingDetails/effectiveDeadline").asText()).isEqualTo(now.plusSeconds(2700).toString());
+        assertThat(resume.toString()).doesNotContain(winner.toString(), "EXTRA_TIME", "APPROVED_ADJUSTMENT", "grantId");
+        expect(request(peer, get(path), null), 404);
+        assertThat(metrics.getMeters()).filteredOn(meter -> meter.getId().getName().contains("accommodation"))
+                .isNotEmpty().allSatisfy(meter -> {
+                    var labels = meter.getId().getTags().toString();
+                    assertThat(labels).doesNotContain(learner.id().toString(), peer.id().toString(), attempt.toString(),
+                            winner.toString(), "EXTRA_TIME", "APPROVED_ADJUSTMENT", "NO_LONGER_APPLICABLE");
+                });
+        assertThat(fresh(() -> sql.queryForList("""
+                SELECT CONCAT(BIN_TO_UUID(attempt_id), ':', BIN_TO_UUID(grant_id), ':', grant_version, ':', overlay_version)
+                FROM attempt_accommodation_grant WHERE assignment_id=UUID_TO_BIN(?)
+                """, String.class, exam.assignment().toString()))).containsExactly(attempt + ":" + winner + ":1:1");
+        var timings = beans.getBean(AttemptTimingRepository.class);
+        var extended = fresh(() -> timings.read(attempt).orElseThrow());
+        var standard = fresh(() -> timings.read(peerId).orElseThrow());
+        assertThat(extended.effectiveDeadline()).isEqualTo(now.plusSeconds(2700));
+        assertThat(standard.effectiveDeadline()).isEqualTo(now.plusSeconds(1800));
+        var snapshots = beans.getBean(PolicySnapshotService.class);
+        var grantedPolicy = snapshots.readCurrent(teacher.id(), extended.policySnapshotId()).resolution().policy();
+        var ordinaryPolicy = snapshots.readCurrent(teacher.id(), standard.policySnapshotId()).resolution().policy();
+        assertThat(grantedPolicy.timing()).isEqualTo(extended.policy());
+        assertThat(grantedPolicy).usingRecursiveComparison().ignoringFields("timing").isEqualTo(ordinaryPolicy);
+        checkAccommodationViews(exam, teacher, learner, winner, attempt, captured);
+
+        // Only the peer is due at the ordinary deadline. The accommodated learner can still finish all 20 items.
+        CLOCK.at(now.plusSeconds(1800));
+        var expiry = beans.getBean(AttemptExpiryService.class);
+        assertThat(expiry.expire(peerId).outcome()).isEqualTo(AttemptExpiryService.Outcome.EXPIRED);
+        assertThat(expiry.expire(attempt).outcome()).isEqualTo(AttemptExpiryService.Outcome.NOT_DUE);
+        var submission = completeD38(learner, path);
+        var afterSubmission = formalStartCounts(exam, learner);
+        assertThat(afterSubmission).containsEntry("receipts", 1L).containsEntry("bindings", 2L);
+        assertThat(body(command(learner, exam.startPath(), UUID.randomUUID(), exam.launch()), 409)
+                .path("code").asText()).isEqualTo("START_LIMIT_EXHAUSTED");
+        assertThat(body(command(learner, exam.startPath() + "/accommodation/start", otherKey,
+                acceptTime(exam, otherOffer)), 409).path("code").asText()).isEqualTo("START_LIMIT_EXHAUSTED");
+        assertThat(formalStartCounts(exam, learner)).isEqualTo(afterSubmission);
+        assertThat(formalLearnerBindings(exam, learner)).isOne();
+        assertThat(seats(exam)).isEqualTo(2);
+
+        beans.getBean(FormalExamResultWork.class).prepareBatch(100, null);
+        var worker = beans.getBean(ScheduledResultReleaseService.class);
+        CLOCK.at(close.minus(1, ChronoUnit.MICROS));
+        worker.runFormalExamBatch(100, null);
+        assertThat(releasedAttemptIds(attempt, peerId)).isEmpty();
+        assertThat(body(request(learner, get(path), null), 200).has("result")).isFalse();
+        CLOCK.at(close);
+        worker.runFormalExamBatch(100, null);
+        assertThat(worker.execute(submission).outcome()).isEqualTo(ScheduledResultReleaseService.Outcome.REPLAYED);
+        var visible = body(request(learner, get(path), null), 200).path("result");
+        assertThat(visible.fieldNames()).toIterable().containsExactlyInAnyOrder("releaseVersion", "releasedAt", "totalScore", "passed");
+        assertThat(visible.at("/totalScore/earned").asInt()).isEqualTo(14);
+        assertThat(visible.at("/totalScore/possible").asInt()).isEqualTo(20);
+        assertThat(visible.path("passed").booleanValue()).isTrue();
+        assertThat(releasedAttemptIds(attempt, peerId)).containsExactlyInAnyOrder(attempt.toString(), peerId.toString());
+        expect(request(learner, get(path + "/answer-key"), null), 409);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void accommodationD38RequiresFreshConsentAfterRevocationOrExactExpiry(boolean revoked) throws Exception {
+        var teacher = accommodationManager();
+        var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var declined = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var exam = limitedExam(teacher, learner, declined);
+        var boundary = exam.close().minusSeconds(3600);
+        CLOCK.at(boundary.minusSeconds(1));
+        var grant = grantTime(teacher, exam, learner, "EXTRA_TIME_50", boundary);
+        var discarded = grantTime(teacher, exam, declined, "EXTRA_TIME_50", boundary);
+        var key = UUID.randomUUID();
+        var otherKey = UUID.randomUUID();
+        var before = formalStartCounts(exam, learner);
+        var otherBefore = formalStartCounts(exam, declined);
+        var offer = previewTime(learner, exam, key, 2700);
+        var other = previewTime(declined, exam, otherKey, 2700);
+        if (revoked) {
+            revokeTime(teacher, exam, grant);
+            revokeTime(teacher, exam, discarded);
+        } else {
+            CLOCK.at(boundary);
+        }
+        revisedTime(declined, exam, otherKey, other, 1800);
+        assertThat(previewTime(declined, exam, UUID.randomUUID(), 1800).path("previousIncreaseEnded").booleanValue()).isTrue();
+        assertNoExamAdmission(exam, declined, otherBefore);
+        var revised = revisedTime(learner, exam, key, offer, 1800);
+        assertNoExamAdmission(exam, learner, before);
+        var accepted = acceptTime(exam, revised);
+        var started = startWithTime(learner, exam, key, accepted);
+        assertThat(started.path("timing")).isEqualTo(revised.path("timing"));
+        assertThat(started.at("/start/replayed").booleanValue()).isFalse();
+        var replay = startWithTime(learner, exam, key, accepted);
+        assertThat(replay.at("/start/attemptId")).isEqualTo(started.at("/start/attemptId"));
+        assertThat(replay.at("/start/replayed").booleanValue()).isTrue();
+        expect(command(learner, exam.startPath() + "/accommodation/start", key, acceptTime(exam, offer)), 409);
+        assertThat(formalStartCounts(exam, learner)).containsEntry("receipts", 1L).containsEntry("bindings", 1L)
+                .containsEntry("forms", 1L);
+        assertThat(seats(exam)).isOne();
+        assertThat(formalLearnerBindings(exam, declined)).isZero();
+    }
+
+    @Test
+    void accommodationD38RechecksEveryOfferRosterAndCloseBeforeSpendingTheSeat() throws Exception {
+        var teacher = accommodationManager();
+        var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var exam = limitedExam(teacher, learner);
+        CLOCK.at(exam.close().minusSeconds(3600));
+        var quarter = grantTime(teacher, exam, learner, "EXTRA_TIME_25", exam.close());
+        var half = grantTime(teacher, exam, learner, "EXTRA_TIME_50", exam.close());
+        var before = formalStartCounts(exam, learner);
+        var key = UUID.randomUUID();
+        var offer = previewTime(learner, exam, key, 2700);
+        revokeTime(teacher, exam, half);
+        var changed = revisedTime(learner, exam, key, offer, 2250);
+        assertNoExamAdmission(exam, learner, before);
+        revokeTime(teacher, exam, quarter);
+        var ordinary = revisedTime(learner, exam, key, changed, 1800);
+        var input = acceptTime(exam, ordinary);
+        assertNoExamAdmission(exam, learner, before);
+
+        var route = exam.startPath() + "/accommodation/start";
+        var roster = "UPDATE fixture_scenario_assignment SET current_access=? WHERE assignment_id=UUID_TO_BIN(?)";
+        assertThat(sql.update(roster, false, exam.assignment().toString())).isOne();
+        var denied = accommodationCount("denied");
+        var lostAccess = command(learner, route, key, input);
+        assertThat(body(lostAccess, 404).path("code").asText()).isEqualTo("START_ACCESS_DENIED");
+        assertThat(lostAccess.getResponse().getContentType()).startsWith("application/problem+json");
+        assertThat(accommodationCount("denied")).isEqualTo(denied + 1);
+        assertNoExamAdmission(exam, learner, before);
+        assertThat(sql.update(roster, true, exam.assignment().toString())).isOne();
+        previewTime(learner, exam, key, 1800);
+        CLOCK.at(exam.close());
+        var closed = command(learner, route, key, input);
+        assertThat(body(closed, 409).path("code").asText()).isEqualTo("START_ENTRY_CLOSED");
+        assertThat(closed.getResponse().getHeader("Cache-Control")).contains("no-store");
+        assertNoExamAdmission(exam, learner, before);
+    }
+
+    @Test
+    void accommodationD38CapsActualSecondsAndExpiresExactlyAtTheOriginalClose() throws Exception {
+        var teacher = accommodationManager();
+        var learner = persona("ATTEMPT_CREATE", "ATTEMPT_READ");
+        var exam = limitedExam(teacher, learner);
+        CLOCK.at(exam.close().minusSeconds(1500));
+        var grant = grantTime(teacher, exam, learner, "EXTRA_TIME_50", exam.close());
+        var key = UUID.randomUUID();
+        var offer = previewTime(learner, exam, key, 2700);
+        assertThat(offer.at("/timing/availableSeconds").decimalValue()).isEqualByComparingTo("1500");
+        assertThat(offer.at("/timing/cappedByClose").booleanValue()).isTrue();
+        CLOCK.at(CLOCK.instant().plusMillis(250));
+        var capped = accommodationCount("capped");
+        var started = startWithTime(learner, exam, key, acceptTime(exam, offer));
+        assertThat(accommodationCount("capped")).isEqualTo(capped + 1);
+        assertThat(started.at("/timing/deadline").asText()).isEqualTo(exam.close().toString());
+        assertThat(started.at("/timing/availableSeconds").decimalValue()).isEqualByComparingTo("1499.75");
+        var attempt = uuid(started.path("start"), "attemptId");
+        revokeTime(teacher, exam, grant);
+        var expiry = beans.getBean(AttemptExpiryService.class);
+        CLOCK.at(exam.close().minus(1, ChronoUnit.MICROS));
+        assertThat(expiry.expire(attempt).outcome()).isEqualTo(AttemptExpiryService.Outcome.NOT_DUE);
+        CLOCK.at(exam.close());
+        var expired = expiry.expire(attempt);
+        assertThat(expired.outcome()).isEqualTo(AttemptExpiryService.Outcome.EXPIRED);
+        var repeated = expiry.expire(attempt);
+        assertThat(repeated.outcome()).isEqualTo(AttemptExpiryService.Outcome.REPLAYED);
+        assertThat(repeated.acknowledgement()).isNotNull().isEqualTo(expired.acknowledgement());
+        assertThat(seats(exam)).isOne();
+    }
+
+    private FormalExam limitedExam(Persona teacher, Persona... learners) throws Exception {
+        var draft = draft(teacher, 40);
+        var revision = uuid(publishBody(teacher, draft.id(), UUID.randomUUID(), 0, draft.questions()), "quizRevisionId");
+        var close = CLOCK.instant().truncatedTo(ChronoUnit.SECONDS).plusSeconds(4200);
+        var release = body(request(teacher, post(API + "/" + draft.id() + "/revisions/" + revision
+                + "/release-configurations"), formalSchedule(close)), 200);
+        return publishFormalExam(teacher, List.of(learners), revision, close, uuid(release, "id"), null, null, 1);
+    }
+
+    private JsonNode revisedTime(Persona learner, FormalExam exam, UUID key, JsonNode previous, int seconds) throws Exception {
+        var prompts = accommodationCount("confirmation_required");
+        var response = command(learner, exam.startPath() + "/accommodation/start", key, acceptTime(exam, previous));
+        var outcome = body(response, 200);
+        assertThat(accommodationCount("confirmation_required")).isEqualTo(prompts + 1);
+        assertThat(response.getResponse().getHeader("Cache-Control")).contains("no-store");
+        assertThat(outcome.fieldNames()).toIterable().containsExactlyInAnyOrder("status", "offer");
+        assertThat(outcome.path("status").asText()).isEqualTo("CONFIRMATION_REQUIRED");
+        var offer = outcome.path("offer");
+        assertThat(offer.path("previousIncreaseEnded").booleanValue()).isTrue();
+        assertThat(offer.path("offerReference")).isNotEqualTo(previous.path("offerReference"));
+        assertThat(offer.at("/timing/nominalSeconds").asInt()).isEqualTo(seconds);
+        return offer;
+    }
+
+    private void checkAccommodationViews(FormalExam exam, Persona teacher, Persona learner, UUID grant,
+                                          UUID attempt, JsonNode captured) throws Exception {
+        var detail = accommodationPath(exam) + "/" + grant;
+        var support = "/api/v2/attempts/" + attempt + "/accommodation";
+        var operator = persona();
+        sql.execute("""
+                CREATE TABLE IF NOT EXISTS fixture_accommodation_inspector (
+                    actor_id BINARY(16) NOT NULL, assignment_id BINARY(16) NOT NULL, publication_id BINARY(16) NOT NULL,
+                    learner_id BINARY(16) NOT NULL, attempt_id BINARY(16) NOT NULL, organization_id BINARY(16),
+                    PRIMARY KEY (actor_id, attempt_id)) ENGINE=InnoDB
+                """);
+        sql.update("""
+                INSERT INTO fixture_accommodation_inspector VALUES
+                (UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(UUID()))
+                """, operator.id().toString(), exam.assignment().toString(), exam.launch().path("publicationId").asText(),
+                learner.id().toString(), attempt.toString());
+        var manager = body(request(teacher, get(detail), null), 200);
+        assertThat(manager.path("state").asText()).isEqualTo("REVOKED");
+        assertThat(manager.path("version").asLong()).isEqualTo(2);
+        assertThat(manager.toString()).doesNotContain("reason", "NO_LONGER_APPLICABLE");
+        assertThat(readAudit(teacher, grant, "READ_ACCOMMODATION", "ACCESSED")).isOne();
+        expect(request(learner, get(detail), null), 404);
+        expect(request(null, get(support), null), 401);
+        expect(request(teacher, get(support), null), 404);
+        expect(request(operator, get(support), null), 404);
+        assertThat(sql.update("UPDATE fixture_accommodation_inspector SET organization_id=NULL WHERE attempt_id=UUID_TO_BIN(?)",
+                attempt.toString())).isOne();
+        var inspection = request(operator, get(support), null);
+        var view = body(inspection, 200);
+        assertThat(inspection.getResponse().getHeader("Cache-Control")).contains("no-store");
+        assertThat(view).isEqualTo(json.createObjectNode().put("version", 1).put("source", "ACCOMMODATION")
+                .put("nominalSeconds", 2700).put("effectiveDeadline", captured.path("deadline").asText()).put("overlayVersion", 1));
+        expect(request(operator, get(detail), null), 404);
+        assertThat(fresh(() -> sql.queryForList("""
+                SELECT f.outcome FROM execution_audit_fact f JOIN execution_audit_delivery d USING (fact_id)
+                WHERE f.resource_id=UUID_TO_BIN(?) AND f.operation='PROTECTED_INVESTIGATION' AND f.purpose='OPERATIONS'
+                  AND f.actor_id=UUID_TO_BIN(?) AND f.installation_id=UUID_TO_BIN(?)
+                """, String.class, attempt.toString(), operator.id().toString(), SCENARIO_INSTALLATION.toString())))
+                .containsExactlyInAnyOrder("DENIED", "ACCESSED");
+    }
+
+    private UUID grantTime(Persona teacher, FormalExam exam, Persona learner, String code, Instant expires) throws Exception {
+        var input = accommodationGrant(exam, learner).put("code", code).put("expiresAt", expires.toString());
+        return uuid(body(command(teacher, accommodationPath(exam), UUID.randomUUID(), input), 200), "grantId");
+    }
+
+    private void revokeTime(Persona teacher, FormalExam exam, UUID grant) throws Exception {
+        var path = accommodationPath(exam) + "/" + grant + "/revoke";
+        assertThat(body(command(teacher, path, UUID.randomUUID(), accommodationRevoke(1)), 200)
+                .path("state").asText()).isEqualTo("REVOKED");
+    }
+
+    private JsonNode previewTime(Persona learner, FormalExam exam, UUID key, int seconds) throws Exception {
+        var result = command(learner, exam.startPath() + "/accommodation/preview", key, exam.launch());
+        var offer = body(result, 200);
+        assertThat(result.getResponse().getHeader("Cache-Control")).contains("no-store");
+        assertThat(offer.at("/timing/nominalSeconds").asInt()).isEqualTo(seconds);
+        return offer;
+    }
+
+    private ObjectNode acceptTime(FormalExam exam, JsonNode offer) {
+        return exam.launch().deepCopy().put("offerReference", offer.required("offerReference").asText());
+    }
+
+    private JsonNode startWithTime(Persona learner, FormalExam exam, UUID key, ObjectNode input) throws Exception {
+        var response = command(learner, exam.startPath() + "/accommodation/start", key, input);
+        var outcome = body(response, 200);
+        assertThat(response.getResponse().getHeader("Cache-Control")).contains("no-store");
+        assertThat(outcome.path("status").asText()).isEqualTo("STARTED");
+        return outcome;
+    }
+
+    private int seats(FormalExam exam) {
+        return fresh(() -> sql.queryForObject("SELECT COUNT(*) FROM assignment_capacity_seat WHERE assignment_id=UUID_TO_BIN(?)",
+                Integer.class, exam.assignment().toString()));
+    }
+
+    private void assertNoExamAdmission(FormalExam exam, Persona learner, Map<String, Long> before) {
+        // A serialization guard may exist even when no attempt has consumed the allowance.
+        var after = formalStartCounts(exam, learner);
+        for (var fact : List.of("bindings", "receipts", "forms", "timings", "expiry")) {
+            assertThat(after).containsEntry(fact, before.get(fact));
+        }
+        assertThat(seats(exam)).isZero();
+    }
+
+    private double accommodationCount(String outcome) {
+        var counter = metrics.find("quizmaker.attempt.accommodation.start").tag("outcome", outcome).counter();
+        return counter == null ? 0 : counter.count();
+    }
+
+    private UUID completeD38(Persona learner, String path) throws Exception {
         String first = null;
         var delivered = new java.util.EnumMap<QuestionType, Integer>(QuestionType.class);
         for (int position = 0; position < 20; position++) {
@@ -4847,55 +5250,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
         var submission = uuid(submitted, "submissionId");
         assertThat(uuid(body(command(learner, path + "/submit", submitKey, submissionBody), 200), "submissionId"))
                 .isEqualTo(submission);
-
-        var results = beans.getBean(uk.gegc.quizmaker.features.result.application.FormalExamResultWork.class);
-        var worker = beans.getBean(uk.gegc.quizmaker.features.result.application.ScheduledResultReleaseService.class);
-        results.prepareBatch(100, null);
-        var resultId = fresh(() -> sql.queryForObject("""
-                SELECT BIN_TO_UUID(id) FROM attempt_automatic_result WHERE submission_id=UUID_TO_BIN(?)
-                """, (row, index) -> UUID.fromString(row.getString(1)), submission.toString()));
-        assertThatThrownBy(() -> worker.register(submission, resultId, uuid(laterRelease, "id")))
-                .isInstanceOfSatisfying(uk.gegc.quizmaker.features.result.domain.model.ResultReleaseException.class, failure ->
-                        assertThat(failure.reason()).isEqualTo(uk.gegc.quizmaker.features.result.domain.model.ResultReleaseException.Reason.UNSUPPORTED));
-        var registered = fresh(() -> sql.queryForObject("""
-                SELECT LOWER(BIN_TO_UUID(configuration_id)) FROM attempt_scheduled_release WHERE submission_id=UUID_TO_BIN(?)
-                """, String.class, submission.toString()));
-        assertThat(registered).isEqualTo(release.path("id").asText());
-        var expiry = beans.getBean(uk.gegc.quizmaker.features.attempt.application.AttemptExpiryService.class);
-        try {
-            CLOCK.at(close.minus(1, ChronoUnit.MICROS));
-            assertThat(expiry.expire(peerAttempt).outcome())
-                    .isEqualTo(uk.gegc.quizmaker.features.attempt.application.AttemptExpiryService.Outcome.NOT_DUE);
-            worker.runFormalExamBatch(100, null);
-            assertThat(releasedAttemptIds(attempt, peerAttempt)).isEmpty();
-            assertThat(body(request(learner, get(path), null), 200).has("result")).isFalse();
-            CLOCK.at(close);
-            assertThat(expiry.expire(peerAttempt).outcome())
-                    .isEqualTo(uk.gegc.quizmaker.features.attempt.application.AttemptExpiryService.Outcome.EXPIRED);
-            assertThat(expiry.expire(attempt).outcome())
-                    .isEqualTo(uk.gegc.quizmaker.features.attempt.application.AttemptExpiryService.Outcome.ALREADY_TERMINAL);
-            results.prepareBatch(100, null);
-            worker.runFormalExamBatch(100, null);
-            assertThat(worker.execute(submission).outcome())
-                    .isEqualTo(uk.gegc.quizmaker.features.result.application.ScheduledResultReleaseService.Outcome.REPLAYED);
-            var visible = body(request(learner, get(path), null), 200).path("result");
-            assertThat(visible.at("/totalScore/earned").asLong()).isEqualTo(14);
-            assertThat(visible.at("/totalScore/possible").asLong()).isEqualTo(20);
-            assertThat(visible.at("/totalScore/basisPoints").asInt()).isEqualTo(7000);
-            assertThat(visible.path("passed").booleanValue()).isTrue();
-            assertThat(visible.fieldNames()).toIterable().containsExactlyInAnyOrder("releaseVersion", "releasedAt", "totalScore", "passed");
-            var expired = body(request(peer, get("/api/v2/attempts/" + peerAttempt), null), 200).path("result");
-            assertThat(expired.at("/totalScore/earned").asLong()).isZero();
-            assertThat(expired.at("/totalScore/possible").asLong()).isEqualTo(20);
-            assertThat(expired.path("passed").isBoolean()).isTrue();
-            assertThat(expired.path("passed").booleanValue()).isFalse();
-            assertThat(releasedAttemptIds(attempt, peerAttempt))
-                    .containsExactlyInAnyOrder(attempt.toString(), peerAttempt.toString());
-            expect(request(outsider, get(path), null), 404);
-            expect(request(learner, get(path + "/answer-key"), null), 409);
-        } finally {
-            CLOCK.at(null);
-        }
+        return submission;
     }
 
     private List<String> releasedAttemptIds(UUID attempt, UUID peerAttempt) {
@@ -6927,11 +7282,17 @@ class QuizPublicationHttpMySqlIntegrationTest {
 
     private FormalExam publishFormalExam(Persona teacher, List<Persona> roster, UUID revision, Instant close,
             UUID release, UUID organization, Instant opens) throws Exception {
+        return publishFormalExam(teacher, roster, revision, close, release, organization, opens, null);
+    }
+
+    private FormalExam publishFormalExam(Persona teacher, List<Persona> roster, UUID revision, Instant close,
+            UUID release, UUID organization, Instant opens, Integer seats) throws Exception {
         var assignment = UUID.randomUUID();
         var audience = UUID.randomUUID();
         for (var member : roster) allowScenarioAssignment(assignment, teacher.id(), member.id(), audience, revision, organization);
         var configuration = assignedScenarioDraft(assignment, revision, audience, roster.get(0).id(), close);
         var definition = (ObjectNode) configuration.path("configuration");
+        if (seats != null) definition.putObject("capacity").put("limit", seats).put("enforcement", "HARD");
         if (opens != null) ((ObjectNode) definition.path("availability")).put("opensAt", opens.toString());
         if (organization != null) {
             definition.putObject("scope").put("kind", "ORGANIZATION").put("organizationId", organization.toString());
@@ -6954,20 +7315,29 @@ class QuizPublicationHttpMySqlIntegrationTest {
         String startPath() { return "/api/v2/attempts/assignments/" + assignment + "/formal"; }
     }
 
-    private UUID installGoldenExamBank(Persona teacher, UUID quiz, UUID previous) {
+    private Draft d38Draft(Persona teacher) throws Exception {
+        var bank = java.util.stream.IntStream.range(0, 40).mapToObj(i ->
+                i < 16 ? QuestionType.MCQ_SINGLE : i < 24 ? QuestionType.MCQ_MULTI
+                        : i < 32 ? QuestionType.TRUE_FALSE : i < 36 ? QuestionType.FILL_GAP : QuestionType.ORDERING).toList();
+        return draft(teacher, bank);
+    }
+
+    private UUID installGoldenExamBank(Persona teacher, Draft draft, UUID revision, int firstItem) throws Exception {
+        var quiz = draft.id();
+        var previous = uuid(publishBody(teacher, quiz, UUID.randomUUID(), 0, draft.questions()), "quizRevisionId");
         // Use stable occurrence identities from the reviewed D38 selection vector. The ordinary
         // author APIs supplied the immutable questions. #1066 still publishes the actual assignment.
         var revisions = beans.getBean(QuizRevisionRepository.class);
         return fresh(() -> {
             var base = revisions.findById(teacher.id(), previous).orElseThrow();
             var items = base.items().stream().map(item ->
-                    new QuizRevision.Item(new UUID(0, 1000 + item.authoredPosition()), item.authoredPosition(), item.question())).toList();
-            revisions.insert(new QuizRevision(D38_REVISION, quiz, teacher.id(), 1, "D38 fixed exam bank", base.description(),
+                    new QuizRevision.Item(new UUID(0, firstItem + item.authoredPosition()), item.authoredPosition(), item.question())).toList();
+            revisions.insert(new QuizRevision(revision, quiz, teacher.id(), 1, "D38 fixed exam bank", base.description(),
                     base.createdAt(), items));
-            var fixture = new QuizPublication.Revision(D38_REVISION, quiz, teacher.id(), 1, "9".repeat(64), base.createdAt());
+            var fixture = new QuizPublication.Revision(revision, quiz, teacher.id(), 1, "9".repeat(64), base.createdAt());
             publications.insert(fixture, List.of());
             publications.pointTo(quiz, new QuizPublication.Current(2, fixture));
-            return D38_REVISION;
+            return revision;
         });
     }
 
@@ -7008,9 +7378,13 @@ class QuizPublicationHttpMySqlIntegrationTest {
         var fixtureKey = java.util.Base64.getEncoder().encodeToString(java.util.HexFormat.of().parseHex(
                 "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"));
         var source = new HmacSelectionSeedSource("7", fixtureKey);
-        return request -> source.derive(D38_REVISION.equals(request.quizRevisionId())
-                ? new SeedRequest(request.version(), request.quizRevisionId(), request.revisionSchemaVersion(),
-                        request.configuration(), new SelectionContext(1, new UUID(0, 6))) : request);
+        // Independent fixed banks in one catalog. Each context yields the D38 8/4/4/2/2 mix.
+        var contexts = Map.of(D38_REVISION, new UUID(0, 6), ACCOMMODATED_REVISION, new UUID(0, 125));
+        return request -> {
+            var fixed = contexts.get(request.quizRevisionId());
+            return source.derive(fixed == null ? request : new SeedRequest(request.version(), request.quizRevisionId(),
+                    request.revisionSchemaVersion(), request.configuration(), new SelectionContext(1, fixed)));
+        };
     }
 
     private ObjectNode formalSchedule(Instant due) {
@@ -7416,6 +7790,25 @@ class QuizPublicationHttpMySqlIntegrationTest {
                     return new AttemptAccess(new Access(Verification.VERIFIED, Verification.VERIFIED, membership),
                             granted.contains(PermissionName.ATTEMPT_CREATE.name()));
                 }
+            };
+        }
+
+        @Bean AccommodationInspectionAuthority inspectionAuthority(JdbcTemplate sql, Clock clock) {
+            return (actor, permission, target) -> {
+                assertThat(permission).isEqualTo("ATTEMPT_ACCOMMODATION_READ");
+                boolean permitted = !sql.query("""
+                        SELECT 1 FROM fixture_accommodation_inspector i
+                        JOIN fixture_scenario_assignment s USING (assignment_id)
+                        WHERE i.actor_id=UUID_TO_BIN(?) AND i.assignment_id=UUID_TO_BIN(?)
+                          AND i.attempt_id=UUID_TO_BIN(?) AND i.publication_id=UUID_TO_BIN(?)
+                          AND i.learner_id=UUID_TO_BIN(?) AND i.organization_id <=> UUID_TO_BIN(?)
+                          AND s.organization_id <=> i.organization_id AND s.member_id=i.learner_id
+                          AND s.current_access AND s.revision=UUID_TO_BIN(?) FOR SHARE
+                        """, (row, index) -> true, actor.toString(), target.assignment().toString(),
+                        target.attempt().toString(), target.publication().toString(), target.learner().toString(),
+                        Objects.toString(target.organization(), null), target.revision().toString()).isEmpty();
+                return java.util.Optional.of(new AccommodationInspectionAuthority.Decision(SCENARIO_INSTALLATION,
+                        target.organization(), permitted, 1, clock.instant().plusSeconds(86400)));
             };
         }
 

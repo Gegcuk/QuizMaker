@@ -28,6 +28,35 @@ Each poll advances a keyset cursor, including past failed/busy candidates. At th
 it restarts from the beginning. A process restart also starts a new sweep. The cursor is not a
 claim or authority and does not change deadlines, allowances, release or retry policy.
 
+### Exam extra time (#712)
+
+Keep ordinary D38 available independently. Before enabling the optional
+routes, check the published roster, the assignment administration authority
+for `ASSIGNMENT_MANAGE_ACCOMMODATIONS`, the separate inspection authority
+for `ATTEMPT_ACCOMMODATION_READ` and compatible audit readers. Confirm that
+clients display the actual time and stop for `CONFIRMATION_REQUIRED`.
+Rehearse [both recovery folders](../../postman/README.md#formal-exam-extra-time-712)
+on the same verified JAR. The fixture supplies local scoped permissions.
+It cannot certify the installation's membership or audit configuration.
+
+The two optional properties are `quizmaker.assignments.accommodation-grants-enabled`
+and `quizmaker.attempts.accommodation-api-enabled`. Grant administration also
+requires assignment drafts. Preview and start require the formal flow and
+its normal admission controls. Track `quizmaker.attempt.accommodation.start`
+by outcome, including `confirmation_required`, `applied`, `ordinary`, `capped`,
+`denied` and `replayed`. Investigate failed or uncertain starts using protected
+evidence. Never place offer references, grant details or learner IDs in labels.
+
+For rollback, stop the optional routes by disabling both properties and
+restarting with a compatible build. Preserve the stored timing, receipts,
+audit consumer, participant reads, expiry and release workers. Verify the
+ordinary formal route and the original `timingDetails.effectiveDeadline` on
+resume. The optional timing representation disappears. Do not route an
+uncertain start to ordinary admission. When restoring the optional API,
+retry the exact original key and body to recover the committed attempt.
+The shared formal-start pause also blocks new ordinary formal starts. It
+is exercised separately from disabling the optional routes.
+
 ## Claims, restart and reconciliation
 
 `attempt_expiry_work` is derived pending work, indexed by `(effective_deadline,attempt_id)`.

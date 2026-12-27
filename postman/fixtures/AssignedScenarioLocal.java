@@ -1,7 +1,8 @@
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 import java.time.Clock;
 import java.time.temporal.ChronoUnit;
 
@@ -108,19 +109,21 @@ public class AssignedScenarioLocal {
     @Bean
     AssignmentSourceVerifier fixtureSource(JdbcTemplate sql) {
         return (actor, scope, definition) -> {
-            if (scope.kind() != ScopeKind.PERSONAL || definition.audience().memberIds().size() != 1) {
+            var members = definition.audience().memberIds();
+            if (scope.kind() != ScopeKind.PERSONAL || members.isEmpty()) {
                 throw new AssignmentPublicationException(INVALID_REFERENCE);
             }
-            UUID member = definition.audience().memberIds().get(0);
-            boolean verified = !sql.query("""
-                    SELECT 1 FROM fixture_scenario_scope f
+            var roster = sql.query("""
+                    SELECT BIN_TO_UUID(f.member_id) FROM fixture_scenario_scope f
                     JOIN quiz_revisions r ON r.id=f.revision_id AND r.owner_id=f.author_id
                     WHERE f.author_id=UUID_TO_BIN(?) AND f.revision_id=UUID_TO_BIN(?)
-                        AND f.roster_id=UUID_TO_BIN(?) AND f.member_id=UUID_TO_BIN(?) FOR SHARE
-                    """, (row, index) -> true, actor.toString(), definition.quizRevisionId().toString(),
-                    definition.audience().sourceVersionId().toString(), member.toString()).isEmpty();
-            if (!verified) throw new AssignmentPublicationException(INVALID_REFERENCE);
-            return Map.of(member, "Local scenario learner");
+                        AND f.roster_id=UUID_TO_BIN(?) FOR SHARE
+                    """, (row, index) -> UUID.fromString(row.getString(1)), actor.toString(),
+                    definition.quizRevisionId().toString(), definition.audience().sourceVersionId().toString());
+            if (roster.size() != members.size() || !Set.copyOf(roster).equals(Set.copyOf(members))) {
+                throw new AssignmentPublicationException(INVALID_REFERENCE);
+            }
+            return roster.stream().collect(Collectors.toUnmodifiableMap(member -> member, member -> "Local scenario learner"));
         };
     }
 
