@@ -7529,6 +7529,63 @@ For rollback, stop new reads and retain a compatible audit reader for
 existing evidence. The grant flag also controls commands. The #641
 participant and support projections remain separate.
 
+### Exam timing for participants and support (#641)
+
+The `attempts-v2` group exposes the following online operations under
+`/api/v2/attempts` when `quizmaker.attempts.accommodation-api-enabled=true`.
+The default is off. Both POSTs also require the formal exam flow. The
+existing D38 start switches control new admissions. The ordinary `/formal`
+route, certificate exams, result release and offline packages are unchanged.
+
+1. Send the publication ID and number to
+   `POST /assignments/{assignmentId}/formal/accommodation/preview` with
+   one UUID `Idempotency-Key`. The signed-in learner needs current start
+   and read access. No attempt or seat is reserved. Display the returned
+   time, a shorter-time warning for `cappedByClose` and an ended-increase
+   notice for `previousIncreaseEnded`. Declining requires no command.
+2. After acceptance send the same key and publication with the opaque
+   `offerReference` to `POST /assignments/{assignmentId}/formal/accommodation/start`.
+   HTTP 200 with `CONFIRMATION_REQUIRED` supplies revised terms without
+   spending the attempt. Ask again before sending the revised reference.
+   HTTP 200 with `STARTED` supplies the acknowledgement and captured time.
+   After response loss retry the exact body and key, including during a
+   new-start pause. Reusing a committed key with different terms conflicts.
+3. On resume `GET /{attemptId}` checks current participant access.
+   For an applied increase, `timingDetails.accommodation` repeats the
+   original version 1 terms from the verified policy and start instant.
+   Ordinary attempts omit the field. Use the enclosing `effectiveDeadline`
+   and `serverTime` for the current timer, including authorized extensions.
+   Review, offline issuance and legacy reads receive no additional data.
+
+For a 30-minute exam with 25% and 50% increases, `nominalSeconds` is 2700.
+With 25 minutes until close, preview reports `availableSeconds` of 1500
+and the absolute close as the UTC deadline. Elapsed time can reduce that
+number further, including fractions of a second. If both increases end
+before acceptance, the learner must agree to 1800 nominal seconds.
+Revocation after start leaves the captured terms intact.
+
+`GET /{attemptId}/accommodation` requires a single installation-provided
+`AccommodationInspectionAuthority`. It must lock the actor's current
+`ATTEMPT_ACCOMMODATION_READ` permission, membership and visibility for
+the exact assignment, publication, learner and attempt through audit commit.
+Grant administration confers no such access. Version 1 returns only
+`source` (`FORMAL_EXAM` or `ACCOMMODATION`), nominal seconds, the current
+effective deadline and, for an increase, its overlay version. Verification
+uses the original tied grant versions and hash. The grant IDs, reasons,
+learner identity, other policy sources and answers stay private.
+
+Missing authority, ambiguous scope and unavailable attempts share HTTP 404.
+With a trusted actor, target and installation policy, the local #698 audit
+records `PROTECTED_INVESTIGATION` on the attempt for `OPERATIONS` with
+`ACCESSED` or `DENIED`. An unsupported saved version returns 422. Missing
+or inconsistent capture evidence and audit failures withhold the view (503).
+After A31 grant evidence retirement (#1050), the learner's independently
+retained timing remains usable. No new tables or backfill are required.
+
+Keep activation gated on #712 conformance and compatible audit readers.
+Older workers may reject scoped investigation denials. On rollback, stop
+new reads and retain a compatible reader for existing audit records.
+
 ### Overall timing overlay (#564)
 
 `AccommodationOverlayResolver` accepts a resolved policy and trusted facts for the exact

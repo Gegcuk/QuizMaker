@@ -44,6 +44,8 @@ public class ParticipantAttemptViewController {
             + "Item accessibility metadata follows the visibility of its enclosing item. Section accessibility metadata identifies delivered or readback content by a stable instruction code and the visible sectionId. "
             + "When HOTSPOT presentation is enabled, visible items return the original optional descriptions and stable region geometry. A released review retains permitted content if its original image is temporarily unavailable. "
             + "Requires ATTEMPT_READ. Formal exams and assigned scenarios require current access to the captured assignment publication. "
+            + "When enabled, timingDetails.accommodation shows the original exam terms for a captured increase. "
+            + "Use timingDetails.effectiveDeadline for the current deadline after any authorized extension. "
             + "Practice requires current quiz ownership or full question editing authority. "
             + "Wrong, missing, legacy and unauthorized attempts share 404. Result categories require committed release and current RESULT access. "
             + "Prepared sectioned practice exposes the authorized total after committed release. Its result omits item feedback and does not enable completed review. "

@@ -97,12 +97,16 @@ public class ParticipantAttemptViewOpenApiContractTest {
         String body=mvc.perform(get(PATH,base.attemptId())).andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
         assertThat(json.readValue(body,ParticipantAttemptView.class)).isEqualTo(timed);
         assertThat(json.readTree(body).path("timingDetails").path("effectiveDeadline").asText()).isEqualTo(deadline.toString());
+        assertThat(json.readTree(body).path("timingDetails").has("accommodation")).isFalse();
         for(String path:List.of("/v3/api-docs","/v3/api-docs/attempts-v2")) {
             var spec=json.readTree(mvc.perform(get(path)).andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
             var schemas=spec.path("components").path("schemas");
             assertThat(schemas.path("ParticipantAttemptView").at("/properties/timingDetails/$ref").asText()).isEqualTo("#/components/schemas/ParticipantAttemptTiming");
             assertThat(schemas.path("ParticipantAttemptTiming").path("properties").fieldNames()).toIterable()
-                    .containsExactlyInAnyOrder("version","startedAt","effectiveDeadline","graceSeconds","serverTime","expired");
+                    .containsExactlyInAnyOrder("version","startedAt","effectiveDeadline","graceSeconds","serverTime","expired","accommodation");
+            assertThat(schemas.path("ParticipantAttemptTiming").at("/properties/accommodation/$ref").asText())
+                    .isEqualTo("#/components/schemas/FormalExamTiming");
+            assertThat(schemas.path("ParticipantAttemptTiming").path("required").toString()).doesNotContain("accommodation");
             assertThat(matchesFormSchema(spec,schemas.path("ParticipantAttemptView"),json.readTree(body),0)).isTrue();
         }
     }

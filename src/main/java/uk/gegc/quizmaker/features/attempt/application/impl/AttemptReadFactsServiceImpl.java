@@ -129,7 +129,7 @@ public class AttemptReadFactsServiceImpl implements AttemptReadFactsService {
                 progress = new BranchProgress(path.formVersion(), path.terminalReady(), canAdvance, accepted);
             }
             return new Facts(granted, policy, form.get(0), order.get(0), revision, resolved, snapshot.resolution().hash(),
-                    nav, capturedTiming, progress);
+                    nav, capturedTiming, progress, snapshot.resolution().hasAccommodatedDuration());
         } catch (RuntimeException failure) {
             // Preserve the sanitized conflict until the caller chooses its command/read error contract.
             var conflict = DatabaseConflictException.from(failure);

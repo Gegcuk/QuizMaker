@@ -5745,8 +5745,34 @@ duration uses the fresh start time and current tied-winner provenance.
 Corruption fixtures cover a version gap, a supersession after revocation, and
 a revocation that changes terms. Both preview and start reject those chains.
 The D38 tests and existing local Postman scenario cover the existing HTTP
-contract. #641 owns the accommodation HTTP mapping and #712 owns public
-conformance.
+contract. #712 owns public conformance.
+
+### Exam timing HTTP and support inspection (#641)
+
+Use JDK 17 and disposable MySQL in the offline test environment.
+
+```sh
+./mvnw -o test '-Dtest=AttemptStartMySqlIntegrationTest#accommodation*,ExecutionAuditMySqlIntegrationTest#accommodation*,FormalExamStartActivationTest,ResponseAcceptanceOpenApiTest,ParticipantAttemptViewOpenApiContractTest,AccommodationOverlayResolverTest,CanonicalPolicyFormatTest'
+python3 -B tools/agent/verify.py verify
+```
+
+The MVC and OpenAPI tests check opt-in, one logical group, named schemas,
+strict inputs, authentication, DTO allowlists and redaction in MVC diagnostics.
+The MySQL tests use committed grant changes, the real start and participant
+services, a scoped installation permission fixture and the local audit outbox.
+They check the 45-minute maximum, the 25-minute cap and subsecond passage,
+reconfirmation without spending an attempt, exact replay during a pause,
+wrong participant or organization, concurrent permission revocation and an
+audit write failure. A caller cannot read before its own audit commit.
+Unsupported versions, inconsistent hashes and missing capture links withhold
+support data. Independent participant timing survives grant metadata retirement.
+
+Participant resume reads the existing verified snapshot. Inspection uses
+JDBC and one join for original grant versions. Two attempts with one and
+four tied winners must have the same total SELECT count. The existing local
+D38 Postman scenario exercises ordinary start, restart and recovery. For the
+opt-in contract, compare the local `attempts-v2` discovery document with
+preview, confirmation, resume and a denied inspection on the same build.
 
 ### Formal exam attempt adjustments (#1071)
 

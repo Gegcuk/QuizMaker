@@ -42,6 +42,7 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
     private final boolean responsesEnabled;
     private final boolean batchResponsesEnabled;
     private final boolean submissionEnabled;
+    private final boolean accommodationApi;
     private final PracticeLanguageProjection languages;
     private final SectionParticipantView sectionView;
     private final AttemptSubmissionRepository submissions;
@@ -55,7 +56,8 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
             @Value("${quizmaker.attempts.submission-enabled:false}") boolean submissionEnabled,
             PracticeLanguageProjection languages, @Nullable SectionParticipantView sectionView,
             AttemptSubmissionRepository submissions) {
-        this(identity, routes, facts, disclosure, media, manager, metrics, clock, responsesEnabled, false, submissionEnabled, languages, sectionView, submissions, null);
+        this(identity, routes, facts, disclosure, media, manager, metrics, clock, responsesEnabled, false,
+                submissionEnabled, languages, sectionView, submissions, null, "false");
     }
 
     @org.springframework.beans.factory.annotation.Autowired
@@ -67,7 +69,9 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
             @Value("${quizmaker.attempts.submission-enabled:false}") boolean submissionEnabled,
             PracticeLanguageProjection languages, @Nullable SectionParticipantView sectionView,
             AttemptSubmissionRepository submissions,
-            @Nullable PracticeFeedback practice) {
+            @Nullable PracticeFeedback practice,
+            @Value("${quizmaker.attempts.accommodation-api-enabled:false}") String accommodationApi) {
+        this.accommodationApi = "true".equalsIgnoreCase(accommodationApi);
         this.practice = practice;
         this.identity = identity; this.routes = routes; this.facts = facts;
         this.disclosure = disclosure; this.media = media; this.metrics = metrics; this.clock = clock;
@@ -98,7 +102,8 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
                             current -> readInTransaction(attemptId, readbackItemId, purpose, current));
             if (purpose == Purpose.DETAILS)
                 LegacyAttemptStatusMetrics.record(metrics, result.legacyStatus() == null ? UNMAPPABLE : MAPPED);
-            if (result.section() == null) outcome = "view";
+            if (result.timingDetails() != null && result.timingDetails().accommodation() != null) outcome = "accommodated_view";
+            else if (result.section() == null) outcome = "view";
             else if (result.section().readOnly()) outcome = "section_readback";
             else outcome = result.items() == null ? "section_withheld" : "section_view";
             return result;
@@ -184,7 +189,9 @@ public class ParticipantAttemptViewServiceImpl implements ParticipantAttemptView
         if (items != null && !items.isEmpty() && items.stream().allMatch(item ->
                 item.practice() != null && !item.practice().canAnswer()))
             actions.remove(AttemptCommands.Type.SUBMIT_ANSWER);
-        var timingDetails = ParticipantAttemptTiming.from(saved.timing(), clock.instant());
+        var original = accommodationApi && purpose == Purpose.DETAILS && saved.accommodatedDuration()
+                ? ExamTimingView.captured(saved.policy().timing(), lifecycle.startedAt()) : null;
+        var timingDetails = ParticipantAttemptTiming.from(saved.timing(), clock.instant(), original);
         boolean timingOpen = timingDetails == null
                 || !timingDetails.expired() && !timingDetails.serverTime().isBefore(timingDetails.startedAt());
         if (!timingOpen) actions.removeIf(action -> action != AttemptCommands.Type.VIEW_ATTEMPT);

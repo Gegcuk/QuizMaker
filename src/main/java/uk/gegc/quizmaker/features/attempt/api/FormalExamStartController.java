@@ -37,7 +37,11 @@ public class FormalExamStartController {
 
     public FormalExamStartController(AttemptStartService starts, Environment environment) {
         this.starts = starts;
-        newStartsEnabled = "true".equalsIgnoreCase(environment.getProperty("quizmaker.attempt-expiry.enabled"))
+        newStartsEnabled = startsEnabled(environment);
+    }
+
+    static boolean startsEnabled(Environment environment) {
+        return "true".equalsIgnoreCase(environment.getProperty("quizmaker.attempt-expiry.enabled"))
                 && List.of("formal-exam-start-enabled", "formal-exam-results-enabled", "flat-delivery-enabled", "participant-view-enabled",
                 "navigation-commands-enabled", "response-acceptance-enabled", "submission-enabled").stream()
                 .allMatch(property -> "true".equalsIgnoreCase(environment.getProperty("quizmaker.attempts." + property)));
