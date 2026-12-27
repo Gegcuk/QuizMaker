@@ -77,7 +77,9 @@ import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.Sco
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Binding;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Verification;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentAccommodation;
 import uk.gegc.quizmaker.features.assignment.domain.repository.AssignmentAccommodationRepository;
+import uk.gegc.quizmaker.features.attempt.domain.model.resolution.AccommodationOverlay;
 import uk.gegc.quizmaker.features.attempt.application.AttemptExpiryService;
 import uk.gegc.quizmaker.features.attempt.application.impl.AssignedScenarioParticipantFlow;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.CompletionActivityNotice;
@@ -5869,6 +5871,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
         exams.sort(java.util.Comparator.comparing(exam -> exam.assignment().toString()));
         var last = exams.get(1);
         var publication = uuid(last.launch(), "publicationId");
+        var current = republishForAccommodationRead(teacher, last);
         var grants = beans.getBean(AssignmentAccommodationRepository.class);
         var observer = admin();
         tx.executeWithoutResult(status -> {
@@ -5897,8 +5900,10 @@ class QuizPublicationHttpMySqlIntegrationTest {
             for (int offset : List.of(0, 20)) {
                 UUID cursor = offset == 0 ? null : new UUID(0, offset);
                 long before = examinedRows(observer, connection);
+                long advances = indexAdvances(observer, connection);
                 var page = grants.forManagement(last.assignment(), publication, null, null, cursor, 21);
                 long examined = examinedRows(observer, connection) - before;
+                assertThat(indexAdvances(observer, connection) - advances).isBetween(1L, 512L);
                 assertThat(page).hasSize(21);
                 for (int i = 0; i < page.size(); i++) {
                     assertThat(page.get(i).grantId()).isEqualTo(new UUID(0, offset + i + 1));
@@ -5910,12 +5915,58 @@ class QuizPublicationHttpMySqlIntegrationTest {
                 assertThat(examined).isBetween(21L, 512L);
             }
             long before = examinedRows(observer, connection);
+            long advances = indexAdvances(observer, connection);
             var filtered = grants.forManagement(last.assignment(), publication, learner.id(), null, null, 21);
             long examined = examinedRows(observer, connection) - before;
+            assertThat(indexAdvances(observer, connection) - advances).isBetween(1L, 64L);
             assertThat(filtered).singleElement().satisfies(grant -> assertThat(grant.grantId()).isEqualTo(new UUID(0, 2048)));
             reporter.publishEntry("filteredRowsExamined", Long.toString(examined));
             assertThat(examined).isBetween(1L, 64L);
+
+            // SUM_ROWS_EXAMINED can miss index entries discarded by the publication filter.
+            // Count index advances to catch a walk over the 4,096 historical versions.
+            before = indexAdvances(observer, connection);
+            assertThat(grants.forManagement(last.assignment(), current, null, null, null, 21)).isEmpty();
+            long emptyAdvances = indexAdvances(observer, connection) - before;
+            reporter.publishEntry("emptyPublicationIndexAdvances", Long.toString(emptyAdvances));
+            assertThat(emptyAdvances).isBetween(0L, 16L);
+
+            var scope = new AccommodationOverlay.Scope(null, current, last.revision(), learner.id());
+            var terms = new AssignmentAccommodation.Terms(AccommodationOverlay.Code.EXTRA_TIME_50,
+                    last.close().minusSeconds(600), last.close().minusSeconds(30));
+            var grant = new AssignmentAccommodation.Version(UUID.randomUUID(), 1, last.assignment(), scope,
+                    AccommodationOverlay.VERSION, AssignmentAccommodation.Operation.GRANT, terms);
+            grants.append(grant, teacher.id(), UUID.randomUUID(), "b".repeat(64),
+                    AssignmentAccommodation.ReasonCode.APPROVED_ADJUSTMENT, Instant.now());
+            before = indexAdvances(observer, connection);
+            assertThat(grants.forManagement(last.assignment(), current, null, null, null, 21)).containsExactly(grant);
+            long singleAdvances = indexAdvances(observer, connection) - before;
+            reporter.publishEntry("singleGrantPublicationIndexAdvances", Long.toString(singleAdvances));
+            assertThat(singleAdvances).isBetween(1L, 64L);
         });
+    }
+
+    private UUID republishForAccommodationRead(Persona teacher, FormalExam exam) throws Exception {
+        var path = "/api/v1/assignments/" + exam.assignment();
+        var draft = body(request(teacher, get(path + "/draft"), null), 200);
+        var configuration = draft.path("configuration");
+        ((ObjectNode) configuration.path("availability")).put("closesAt", exam.close().minusSeconds(30).toString());
+        var update = json.createObjectNode().put("expectedVersion", draft.path("version").asLong())
+                .put("commandId", UUID.randomUUID().toString()).set("configuration", configuration);
+        var saved = body(request(teacher, put(path + "/draft"), update), 200);
+        var published = body(command(teacher, path + "/publish", UUID.randomUUID(),
+                json.createObjectNode().put("expectedVersion", saved.path("version").asLong())), 200);
+        UUID current = uuid(published, "publicationId");
+        assertThat(current).isNotEqualTo(uuid(exam.launch(), "publicationId"));
+        return current;
+    }
+
+    private static long indexAdvances(JdbcTemplate observer, long connection) {
+        return observer.queryForObject("""
+                SELECT CAST(s.VARIABLE_VALUE AS UNSIGNED)
+                FROM performance_schema.threads t JOIN performance_schema.status_by_thread s USING (THREAD_ID)
+                WHERE t.PROCESSLIST_ID=? AND s.VARIABLE_NAME='Handler_read_next'
+                """, Long.class, connection);
     }
 
     private static long examinedRows(JdbcTemplate observer, long connection) {

@@ -7516,6 +7516,12 @@ actor and installation policy. Missing audit policy, inconsistent versions
 and local audit failures prevent disclosure (503). The access audit
 retains its own source policy. #1050 owns A31 grant cleanup.
 
+Apply V224 before serving unfiltered pages. The query names the non-unique
+`ix_accommodation_publication_grant` index to seek by assignment, publication
+and grant ID without scanning grants from previous publications. The learner
+filter can still use `ix_accommodation_learner`. Earlier writers remain
+compatible. Leave the index in place on application rollback.
+
 Keep reads disabled until every audit consumer understands
 `READ_ACCOMMODATION`, `LIST_ACCOMMODATIONS` and `DENIED`. The V177 string
 columns already fit these values. Older export workers cannot decode them.

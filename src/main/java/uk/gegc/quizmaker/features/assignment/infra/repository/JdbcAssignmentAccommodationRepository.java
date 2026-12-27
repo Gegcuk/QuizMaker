@@ -93,10 +93,11 @@ public class JdbcAssignmentAccommodationRepository implements AssignmentAccommod
 
     @Override public List<Version> forManagement(UUID assignmentId, UUID publicationId, UUID learnerId,
             UUID grantId, UUID after, int limit) {
-        // Seek directly into (assignment_id, grant_id) for unfiltered pages. MySQL can otherwise
-        // scan the ordered index from its beginning, including earlier assignments, to satisfy LIMIT.
+        // Seek within one publication. PRIMARY omits publication_id, so even an empty page
+        // could otherwise scan every grant version of a previous publication.
         // Drive the join from the bounded page even before InnoDB refreshes table statistics.
-        String indexHint = learnerId == null && grantId == null ? " FORCE INDEX (PRIMARY)" : "";
+        String indexHint = learnerId == null && grantId == null
+                ? " FORCE INDEX (ix_accommodation_publication_grant)" : "";
         String filters = (learnerId == null ? "" : " AND learner_id=UUID_TO_BIN(?)")
                 + (grantId == null ? "" : " AND grant_id=UUID_TO_BIN(?)")
                 + (after == null ? "" : " AND grant_id>UUID_TO_BIN(?)");
@@ -106,7 +107,8 @@ public class JdbcAssignmentAccommodationRepository implements AssignmentAccommod
                     WHERE assignment_id=UUID_TO_BIN(?) AND publication_id=UUID_TO_BIN(?)%s
                     ORDER BY grant_id LIMIT ?
                 ) scoped
-                STRAIGHT_JOIN assignment_accommodation_grant_versions g USING (assignment_id, grant_id)
+                STRAIGHT_JOIN assignment_accommodation_grant_versions g FORCE INDEX (PRIMARY)
+                    USING (assignment_id, grant_id)
                 WHERE NOT EXISTS (
                     SELECT 1 FROM assignment_accommodation_grant_versions newer
                     WHERE newer.assignment_id=g.assignment_id AND newer.grant_id=g.grant_id

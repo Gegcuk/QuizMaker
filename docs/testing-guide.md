@@ -5704,6 +5704,10 @@ measures the request's SQL statement count with one and three learners.
 The repository regression populates two assignments with 8,192 total versions.
 It measures the change in `SUM_ROWS_EXAMINED` for the reading connection
 across the first page, a continuation and a selective learner filter.
+It also republishes the assignment and measures `Handler_read_next` for
+an empty publication and a single new grant against 4,096 historical
+versions. This counter includes index advances that the publication
+filter can hide from `SUM_ROWS_EXAMINED`. V224 supplies the publication range.
 The bounds include version validation. They detect full scans even when the
 statement count is constant. The race verifies that the selected learner's
 membership update waits for the audit commit while another learner's update
