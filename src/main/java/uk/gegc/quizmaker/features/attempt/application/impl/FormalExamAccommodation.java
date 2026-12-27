@@ -16,6 +16,7 @@ import javax.crypto.spec.SecretKeySpec;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import uk.gegc.quizmaker.features.assignment.application.AccommodationRecoveryGuard;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentAccommodation.State;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Context;
 import uk.gegc.quizmaker.features.assignment.domain.repository.AssignmentAccommodationRepository;
@@ -46,16 +47,19 @@ public final class FormalExamAccommodation {
     private final AssignmentAccommodationRepository grants;
     private final AccommodationOverlayResolver resolver;
     private final AttemptTimingRepository timings;
+    private final AccommodationRecoveryGuard recovery;
     private final Clock clock;
     private final MeterRegistry metrics;
     private final SecretKeySpec offerKey;
     private final CanonicalPolicyFormat format = new CanonicalPolicyFormat();
 
     public FormalExamAccommodation(AssignmentAccommodationRepository grants, AccommodationOverlayResolver resolver,
-            AttemptTimingRepository timings, Clock clock, MeterRegistry metrics, AuthRateLimitProperties keys) {
+            AttemptTimingRepository timings, Clock clock, MeterRegistry metrics, AuthRateLimitProperties keys,
+            AccommodationRecoveryGuard recovery) {
         this.grants = grants;
         this.resolver = resolver;
         this.timings = timings;
+        this.recovery = recovery;
         this.clock = clock;
         this.metrics = metrics;
         var shared = new SecretKeySpec(keys.getKeySecret().getBytes(StandardCharsets.UTF_8), MAC);
@@ -66,6 +70,7 @@ public final class FormalExamAccommodation {
         var assignment = context.assignment();
         var scope = new Scope(assignment.scope().organizationId(), assignment.id(),
                 assignment.definition().quizRevisionId(), context.subject().userId());
+        recovery.requireAccess(assignment.assignmentId());
         var facts = grants.forStart(assignment.assignmentId(), scope);
         return resolve(command, context, base, scope, facts);
     }
@@ -135,7 +140,8 @@ public final class FormalExamAccommodation {
         plan.effective().applied().ifPresent(applied -> grants.capture(assignment, attempt, applied));
     }
 
-    ExamTiming captured(UUID attempt) {
+    ExamTiming captured(UUID assignment, UUID attempt) {
+        recovery.requireAccess(assignment);
         var saved = timings.read(attempt).orElseThrow(() -> new AttemptStartException(PERSISTENCE_UNAVAILABLE));
         return timing(saved.policy().duration(), saved.startedAt(), saved.effectiveDeadline());
     }

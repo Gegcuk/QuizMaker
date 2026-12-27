@@ -237,6 +237,8 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStart
         CommandReceiptServiceImpl.class, JdbcCommandReceiptRepository.class,
         AssignmentEligibilityServiceImpl.class, AssignmentStartContextServiceImpl.class,
         AssignmentAccommodationServiceImpl.class, JdbcAssignmentAccommodationRepository.class,
+        uk.gegc.quizmaker.features.assignment.application.impl.AccommodationRecoveryGuardImpl.class,
+        uk.gegc.quizmaker.features.assignment.infra.repository.JdbcAccommodationRetentionRepository.class,
         AccommodationOverlayResolverImpl.class, FormalExamAccommodation.class, AuthRateLimitProperties.class,
         AssignmentPublicationServiceImpl.class, JdbcAssignmentPublicationRepository.class, JdbcAssignmentCapacityRepository.class,
         ReleaseConfigurationReaderImpl.class, JdbcReleaseConfigurationRepository.class,

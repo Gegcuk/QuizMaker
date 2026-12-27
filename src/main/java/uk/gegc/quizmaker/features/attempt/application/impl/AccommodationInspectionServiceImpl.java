@@ -14,6 +14,7 @@ import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import uk.gegc.quizmaker.features.assignment.application.AccommodationRecoveryGuard;
 import uk.gegc.quizmaker.features.assignment.domain.model.FormalExamPolicy;
 import uk.gegc.quizmaker.features.attempt.application.*;
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions;
@@ -44,6 +45,7 @@ public class AccommodationInspectionServiceImpl implements AccommodationInspecti
     private final AttemptPolicyResolver policies;
     private final AccommodationOverlayResolver overlays;
     private final ExecutionAuditService audit;
+    private final AccommodationRecoveryGuard recovery;
     private final Clock clock;
     private final MeterRegistry metrics;
     private final TransactionTemplate transaction;
@@ -51,7 +53,8 @@ public class AccommodationInspectionServiceImpl implements AccommodationInspecti
     public AccommodationInspectionServiceImpl(AuthenticatedUserLookup users, List<AccommodationInspectionAuthority> authorities,
             AccommodationInspectionRepository store, AttemptAccessRepository attempts, PolicySnapshotService snapshots,
             AttemptTimingRepository timings, AttemptPolicyResolver policies, AccommodationOverlayResolver overlays,
-            ExecutionAuditService audit, Clock clock, MeterRegistry metrics, PlatformTransactionManager manager) {
+            ExecutionAuditService audit, Clock clock, MeterRegistry metrics, PlatformTransactionManager manager,
+            AccommodationRecoveryGuard recovery) {
         this.users = users;
         this.authorities = List.copyOf(authorities);
         this.store = store;
@@ -61,6 +64,7 @@ public class AccommodationInspectionServiceImpl implements AccommodationInspecti
         this.policies = policies;
         this.overlays = overlays;
         this.audit = audit;
+        this.recovery = recovery;
         this.clock = clock;
         this.metrics = metrics;
         this.transaction = AttemptTransactions.readCommitted(manager);
@@ -129,6 +133,7 @@ public class AccommodationInspectionServiceImpl implements AccommodationInspecti
     }
 
     private Inspection project(Target target) {
+        recovery.requireAccess(target.assignment());
         var saved = attempts.lockEvidence(target.attempt(), target.learner()).orElseThrow(AccommodationInspectionServiceImpl::unavailable);
         var binding = saved.assignment();
         if (binding == null || !target.assignment().equals(binding.assignmentId())

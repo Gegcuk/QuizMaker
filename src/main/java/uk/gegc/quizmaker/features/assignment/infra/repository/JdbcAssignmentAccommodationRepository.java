@@ -63,7 +63,7 @@ public class JdbcAssignmentAccommodationRepository implements AssignmentAccommod
 
     // A scoped match selects the grant, not a particular version. Validate every version against the
     // latest row, even when corrupt evidence changed the publication or learner partway through.
-    private static final String VERIFIED_VERSION = """
+    static final String VERIFIED_VERSION = """
                 SELECT BIN_TO_UUID(g.grant_id) grant_id, g.grant_version, BIN_TO_UUID(g.publication_id) publication_id,
                     BIN_TO_UUID(g.quiz_revision_id) quiz_revision_id, BIN_TO_UUID(g.organization_id) organization_id,
                     BIN_TO_UUID(g.learner_id) learner_id, g.overlay_version, g.overlay_code, g.operation,

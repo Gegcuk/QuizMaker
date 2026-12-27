@@ -254,7 +254,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                         }
                         try {
                             var acknowledgement = createAssignment(command, subject, service, authorized, commandId);
-                            if (launch != null) authorized.captured = accommodationService().captured(acknowledgement.attemptId());
+                            if (launch != null) authorized.captured = accommodationService().captured(publication.assignmentId(), acknowledgement.attemptId());
                             return Optional.of(acknowledgement);
                         } catch (RevisedExamTiming deferred) {
                             return Optional.empty();
@@ -262,7 +262,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                     }, (authorized, receipt) -> {
                         var attempt = receipt.acknowledgement().attemptId();
                         authorized.replayWarning = service.replayCapacityWarning(authorized.context, attempt);
-                        if (launch != null) authorized.captured = accommodationService().captured(attempt);
+                        if (launch != null) authorized.captured = accommodationService().captured(publication.assignmentId(), attempt);
                     }, ready);
             if (result.receipt() == null) {
                 accommodationService().count("confirmation_required");

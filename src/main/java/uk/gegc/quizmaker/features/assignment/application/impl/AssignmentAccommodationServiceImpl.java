@@ -14,6 +14,7 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import uk.gegc.quizmaker.features.assignment.application.AccommodationRecoveryGuard;
 import uk.gegc.quizmaker.features.assignment.application.AssignmentAccommodationService;
 import uk.gegc.quizmaker.features.assignment.application.AssignmentAdministrationAuthority;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentAccommodation.Version;
@@ -49,6 +50,7 @@ public class AssignmentAccommodationServiceImpl implements AssignmentAccommodati
     private final AuthenticatedUserLookup users;
     private final List<AssignmentAdministrationAuthority> authorities;
     private final ExecutionAuditService audit;
+    private final AccommodationRecoveryGuard recovery;
     private final Clock clock;
     private final MeterRegistry metrics;
     private final TransactionTemplate transaction;
@@ -56,13 +58,15 @@ public class AssignmentAccommodationServiceImpl implements AssignmentAccommodati
     public AssignmentAccommodationServiceImpl(AssignmentPublicationRepository publications,
             AssignmentAccommodationRepository grants, AttemptAllowanceRepository allowances,
             AuthenticatedUserLookup users, List<AssignmentAdministrationAuthority> authorities,
-            ExecutionAuditService audit, Clock clock, MeterRegistry metrics, PlatformTransactionManager manager) {
+            ExecutionAuditService audit, Clock clock, MeterRegistry metrics, PlatformTransactionManager manager,
+            AccommodationRecoveryGuard recovery) {
         this.publications = publications;
         this.grants = grants;
         this.allowances = allowances;
         this.users = users;
         this.authorities = List.copyOf(authorities);
         this.audit = audit;
+        this.recovery = recovery;
         this.clock = clock;
         this.metrics = metrics;
         this.transaction = AttemptTransactions.readCommitted(manager);
@@ -111,6 +115,7 @@ public class AssignmentAccommodationServiceImpl implements AssignmentAccommodati
             throw new AssignmentPublicationException(visibleOwner ? FORBIDDEN : UNAVAILABLE);
         }
 
+        recovery.requireAccess(head);
         Version previous = command.grantId() == null ? null : current(assignment, command.grantId());
         UUID learner = previous == null ? command.learnerId() : previous.scope().participantId();
         var subjects = Set.copyOf(List.of(actor, learner));
