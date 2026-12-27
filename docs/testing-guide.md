@@ -5774,6 +5774,41 @@ D38 Postman scenario exercises ordinary start, restart and recovery. For the
 opt-in contract, compare the local `attempts-v2` discovery document with
 preview, confirmation, resume and a denied inspection on the same build.
 
+### Extra time on an authenticated D38 exam (#712)
+
+Use JDK 17, an isolated MySQL 8.4.13 instance and the offline test
+environment. Run the focused checks, the complete verification gate and
+the [two local recovery folders](../postman/README.md#formal-exam-extra-time-712).
+
+```sh
+./mvnw -o test '-Dtest=QuizPublicationHttpMySqlIntegrationTest#accommodation*+formalD38*,AttemptStartMySqlIntegrationTest#accommodation*,ExecutionAuditMySqlIntegrationTest#accommodation*,AccommodationOverlayResolverTest,CanonicalPolicyFormatTest,FormalExamStartActivationTest,ResponseAcceptanceOpenApiTest,ParticipantAttemptViewOpenApiContractTest,LegacyCompatibilityHttpIntegrationTest'
+python3 -B tools/agent/verify.py verify
+python3 -B postman/fixtures/suite.py recovery --folder 60 --folder 69
+```
+
+`QuizPublicationHttpMySqlIntegrationTest#accommodationD38*` uses the same
+HTTP clients, real publication, injected clock, navigation and submission
+checks as the independently runnable #668 baseline. A second deterministic
+bank avoids sharing immutable IDs between tests. The installation fixture
+locks scoped access rows in MySQL. Production services own all grant,
+attempt, release and audit writes.
+
+| #677 scenario | Evidence |
+| --- | --- |
+| 01 | The +25% and +50% learner has one captured +50% version. An ordinary peer on the same revision expires at minute 30. The first learner completes 20 questions across five families after that boundary. Compare the two saved policies outside timing. The scheduled worker releases only 14/20 and pass at the original close. |
+| 02 | Preview shows 1,500 available seconds and a warning. Starting 250 ms later leaves 1,499.75 seconds. The expiry worker waits until the exact close and replays the original acknowledgement. |
+| 03 | `AccommodationOverlayResolverTest` rounds fractional nominal products upward once. D38 fixes the base at 1,800 seconds, so every supported percentage yields a whole nominal second. `AttemptStartMySqlIntegrationTest` loses acknowledgement after commit, revokes the grant and recovers the original 45-minute start after restart. |
+| 04 | The start suite observes both revocation lock orders, concurrent confirmation, rollback after writes and an unavailable grant source. HTTP checks separate participant, manager and support access, including a wrong organization, durable audit and redacted diagnostics. Compare SQL counts across multiple grants and learners in the read and inspection suites. |
+| 05 | Revoke before expiry or reach expiry exactly. Discard one revised offer and confirm another. Verify zero admissions before consent and one seat, receipt, form and binding after retry. |
+| 06 | Removing +50% leaves 2,250 seconds. Losing +25% then requires another confirmation. Removing roster access or reaching close prevents admission. |
+
+The HTTP checks exercise bounded start outcomes and private responses.
+Run the full and grouped OpenAPI assertions, API summary checks and legacy
+compatibility suite together. The optional participant timing field is absent
+for ordinary attempts. These are server contract checks for web and mobile.
+Client UI behavior and production activation require separate evidence.
+See the [operational checks](runbooks/attempt-expiry.md#exam-extra-time-712).
+
 ### Formal exam attempt adjustments (#1071)
 
 Use JDK 17, disposable MySQL and the offline test environment.

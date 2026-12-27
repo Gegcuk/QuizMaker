@@ -7582,9 +7582,34 @@ or inconsistent capture evidence and audit failures withhold the view (503).
 After A31 grant evidence retirement (#1050), the learner's independently
 retained timing remains usable. No new tables or backfill are required.
 
-Keep activation gated on #712 conformance and compatible audit readers.
+Keep activation gated on [#712 conformance](#timed-exam-conformance-712) and compatible audit readers.
 Older workers may reject scoped investigation denials. On rollback, stop
 new reads and retain a compatible reader for existing audit records.
+
+### Timed exam conformance (#712)
+
+The authenticated D38 variant preserves the original one-attempt policy and
+all non-timing fields. Two learners share the published revision. The first
+has +25% and +50% and receives 45 minutes under Q16. The second receives
+30 minutes. Revoking the winning grant after admission leaves 45 minutes
+on the first attempt. At minute 30 the second attempt expires while the
+first learner can still answer and submit. Scheduled disclosure remains
+bound to the original assignment. With only 25 minutes until close, Q17
+caps even a 45-minute offer at that close.
+
+Under [#677](https://github.com/Gegcuk/QuizMaker/issues/677), losing the
+increase before admission has a different effect. The learner can decline
+or explicitly accept the revised offer. If +25% remains, the new duration
+is 37 minutes 30 seconds. If that grant also ends, the learner must agree
+to 30 minutes. An offer spends no seat or attempt. Current access and the
+absolute close still govern the confirmation.
+
+The [test matrix](../testing-guide.md#extra-time-on-an-authenticated-d38-exam-712)
+and [rollback rehearsal](../runbooks/attempt-expiry.md#exam-extra-time-712)
+cover the opt-in online path. Installation-specific authorities, compatible
+audit readers and client consent handling are required for rollout. Grant
+metadata retirement and restore reconciliation remain with #1050 under A31.
+An authorized change to a running timer remains with #1068.
 
 ### Overall timing overlay (#564)
 

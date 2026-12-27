@@ -83,7 +83,7 @@ python3 -B postman/fixtures/suite.py all
 | Command argument | Collection | Behavior |
 | --- | --- | --- |
 | `regression` | [QuizMaker — Local Docker](QuizMaker.postman_collection.json) | 43 folders on one running app, including Live, assignments and concurrent attempts |
-| `recovery` | [QuizMaker — Recovery and Configuration](QuizMaker.Recovery.postman_collection.json) | 9 folders that need an app restart, a feature transition or a configuration tied to a generated revision |
+| `recovery` | [QuizMaker — Recovery and Configuration](QuizMaker.Recovery.postman_collection.json) | 10 folders that need an app restart, a feature transition or a configuration tied to a generated revision |
 | `all` | Both, in that order | One database, shared accounts and source quizzes, one summary and cleanup |
 
 `--list` prints the plan without touching Docker. Repeat `--folder` to select a
@@ -111,6 +111,7 @@ generation adapters from a temporary mount. External provider calls stay isolate
 | 61 | Published grades and an imported question retain the original difficulty |
 | 62–63 | Learning replays the original review or practice acknowledgement without duplicating progress |
 | 64 | Ordinary practice works during Learning disablement, invalid settings fail safely and re-enabling preserves progress |
+| 69 | A 45-minute attempt survives withdrawal of the increase, disabling the optional routes and replay after restart |
 
 Folder **40** stays in regression because it checks replay with scoring already
 enabled. Folder **42** also checks recovery after scoring is re-enabled and
@@ -244,6 +245,7 @@ handles those setup, host action and cleanup steps automatically.
 | `66 Formal exam attempt adjustments` | Issue #1071 covers an extra attempt, restoration, replay and denial of a duplicate restoration |
 | `67 Practice concurrent submissions` | Two sessions race answers and submissions while a different participant makes progress independently |
 | `68 Drafts and editable responses` | Two sessions edit the same item and compete with submission, with checks for stale drafts and unconfirmed proposals |
+| `69 Formal exam extra time` | Issue #712 checks consent, revocation, private reads, restart and retained timing |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -2040,6 +2042,30 @@ durable counts, signs out fixture sessions, restores the original application,
 and removes the disposable catalog, grant and private environment files.
 Use the same directory with `cleanup` if interrupted. Use `contract` to read the
 live grouped API specifications without running the folder.
+
+## Formal exam extra time (#712)
+
+Use the verified JDK 17 JAR and the idle local Docker stack. The two folders
+are independent. Run both for the compatibility check or select only 69
+for the extra-time rehearsal.
+
+```sh
+python3 -B postman/fixtures/suite.py recovery --folder 60 --folder 69
+```
+
+Folder 69 uses the live `accommodations` and `attempts-v2` contracts. A
+teacher grants +50% for a 30-minute exam. The learner previews and accepts
+45 minutes. After the teacher revokes the grant, verify that replay and
+resume preserve the attempt and deadline. The learner cannot read the
+manager's record and the manager cannot inspect protected support data.
+The positive support case runs in the MySQL HTTP suite with a separate
+scoped authority.
+
+The CLI then restarts the application without the optional routes, checks
+ordinary D38 availability and resumes the same timer. It restores the
+routes with new formal starts paused and replays the original confirmation.
+Check the private summary for complete requests, successful recovery and
+no active sessions. The suite restores its starting configuration on exit.
 
 ## Completion-only activity (#1063)
 

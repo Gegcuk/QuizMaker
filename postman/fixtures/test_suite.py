@@ -19,8 +19,8 @@ class PostmanSuiteTests(unittest.TestCase):
         special, _ = suite.plan('recovery', None)
         self.assertEqual(all_ids, normal + special)
         self.assertEqual(len(set(all_ids)), len(all_ids))
-        self.assertEqual(set(all_ids), {'00', '10', '11', *(str(n) for n in range(20, 69))})
-        self.assertEqual(set(special), {'42', '54', '55', '57', '60', '61', '62', '63', '64'})
+        self.assertEqual(set(all_ids), {'00', '10', '11', *(str(n) for n in range(20, 70))})
+        self.assertEqual(set(special), {'42', '54', '55', '57', '60', '61', '62', '63', '64', '69'})
         for number in all_ids:
             self.assertTrue(list(suite.items(folders[number][2])))
             self.assertIn(suite.POOLS.get(number, 0), range(4))

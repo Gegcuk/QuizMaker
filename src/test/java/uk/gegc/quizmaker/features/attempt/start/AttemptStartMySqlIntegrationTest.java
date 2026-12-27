@@ -3337,7 +3337,7 @@ class AttemptStartMySqlIntegrationTest {
         var anna = formalParticipant();
         var exam = publishFormal(formalBank(), List.of(anna.id()), 1, 0, null);
         var request = assignmentCommand(exam, "accommodation-fault");
-        extraTime(exam, anna, Code.EXTRA_TIME_50, formalClose());
+        var grant = extraTime(exam, anna, Code.EXTRA_TIME_50, formalClose());
         var preview = asAccommodationActor(anna.name(), () -> starts.previewAccommodatedExam(request));
         var reached = new AtomicBoolean();
         observer().afterSql = (statement, connection) -> {
@@ -3369,8 +3369,11 @@ class AttemptStartMySqlIntegrationTest {
             assertThat(written).isTrue();
         } finally { observer().reset(); }
         clock.at(clock.instant().plusSeconds(60));
+        revokeExtraTime(exam, grant);
         var recovered = accommodated(restarted(), anna, request, preview.reference());
         assertThat(recovered.start().replayed()).isTrue();
+        assertThat(recovered.timing().nominalDuration()).isEqualTo(Duration.ofMinutes(45));
+        assertThat(count("attempt_assignment_start_binding")).isOne();
         assertThat(recovered.timing().deadline()).isEqualTo(StartClock.INITIAL.plus(Duration.ofMinutes(45)));
         assertThat(count("attempt_accommodation_grant")).isOne();
     }
