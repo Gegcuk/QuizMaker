@@ -11,7 +11,7 @@ import org.springframework.web.method.annotation.MethodArgumentTypeMismatchExcep
 import uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException;
 
 /** Only the new typed read failure; legacy errors and unrelated controller methods retain their advice. */
-@RestControllerAdvice(assignableTypes = ParticipantAttemptViewController.class)
+@RestControllerAdvice(assignableTypes = {ParticipantAttemptViewController.class, AccommodationInspectionController.class})
 @Order(Ordered.HIGHEST_PRECEDENCE)
 public class ParticipantAttemptViewErrorHandler {
     @ExceptionHandler(MethodArgumentTypeMismatchException.class)

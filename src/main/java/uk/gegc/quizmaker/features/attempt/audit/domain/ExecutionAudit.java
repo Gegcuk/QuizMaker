@@ -68,6 +68,8 @@ public final class ExecutionAudit {
             Objects.requireNonNull(correlationId);
             retainedUntil = Objects.requireNonNull(retainedUntil).truncatedTo(ChronoUnit.MICROS);
             boolean valid = switch (operation) {
+                case PROTECTED_INVESTIGATION -> outcome == Outcome.ACCESSED
+                        || (outcome == Outcome.DENIED && purpose == Purpose.OPERATIONS && resource == Resource.ATTEMPT);
                 // Denials identify the trusted assignment, never a caller-supplied grant or learner.
                 case READ_ACCOMMODATION -> purpose == Purpose.GOVERNANCE
                         && ((outcome == Outcome.ACCESSED && resource == Resource.ACCOMMODATION)

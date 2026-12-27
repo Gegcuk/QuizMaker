@@ -31,6 +31,12 @@ public record PolicyResolution(
         provenance = Collections.unmodifiableMap(new TreeMap<>(provenance));
     }
 
+    /** Only verified duration provenance identifies an accommodation. A deadline extension cannot create one. */
+    public boolean hasAccommodatedDuration() {
+        var duration = provenance.get("timing.durationSeconds");
+        return duration != null && duration.source() == Source.ACCOMMODATION;
+    }
+
     /** A fresh array on every call; callers cannot mutate the captured representation. */
     public byte[] canonicalBytes() { return canonicalJson.getBytes(StandardCharsets.UTF_8); }
 }

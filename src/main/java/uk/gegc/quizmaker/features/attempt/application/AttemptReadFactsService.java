@@ -39,11 +39,13 @@ public interface AttemptReadFactsService {
     }
 
     record Facts(AttemptAccessService.Access access, ResolvedAttemptPolicy policy, FixedForm form,
-                 FormOptionOrder order, QuizRevision revision, Map<UUID, ResolvedQuestionContracts> contracts, String policyHash, uk.gegc.quizmaker.features.attempt.domain.model.navigation.FlatNavigation.Context navigation, AttemptTiming timing, BranchProgress branchProgress) {
+                 FormOptionOrder order, QuizRevision revision, Map<UUID, ResolvedQuestionContracts> contracts, String policyHash,
+                 uk.gegc.quizmaker.features.attempt.domain.model.navigation.FlatNavigation.Context navigation,
+                 AttemptTiming timing, BranchProgress branchProgress, boolean accommodatedDuration) {
         public Facts(AttemptAccessService.Access access, ResolvedAttemptPolicy policy, FixedForm form,
                      FormOptionOrder order, QuizRevision revision, Map<UUID, ResolvedQuestionContracts> contracts, String policyHash,
                      uk.gegc.quizmaker.features.attempt.domain.model.navigation.FlatNavigation.Context navigation, AttemptTiming timing) {
-            this(access, policy, form, order, revision, contracts, policyHash, navigation, timing, null);
+            this(access, policy, form, order, revision, contracts, policyHash, navigation, timing, null, false);
         }
         public Facts(AttemptAccessService.Access access, ResolvedAttemptPolicy policy, FixedForm form,
                      FormOptionOrder order, QuizRevision revision, Map<UUID, ResolvedQuestionContracts> contracts, String policyHash,

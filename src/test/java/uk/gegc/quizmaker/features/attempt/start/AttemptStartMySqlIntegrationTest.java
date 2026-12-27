@@ -52,6 +52,8 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.*;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.assignment.application.AssignmentAccommodationService;
 import uk.gegc.quizmaker.features.assignment.application.impl.AssignmentAccommodationServiceImpl;
@@ -88,6 +90,10 @@ import uk.gegc.quizmaker.features.attempt.audit.application.impl.ExecutionAuditS
 import uk.gegc.quizmaker.features.attempt.support.OfflineRetentionTestInstallation;
 import uk.gegc.quizmaker.features.attempt.audit.infra.JdbcExecutionAuditRepository;
 import uk.gegc.quizmaker.features.attempt.api.FormalExamOpportunityController;
+import uk.gegc.quizmaker.features.attempt.api.AccommodatedExamController;
+import uk.gegc.quizmaker.features.attempt.api.AccommodationInspectionController;
+import uk.gegc.quizmaker.features.attempt.api.ParticipantAttemptViewController;
+import uk.gegc.quizmaker.features.attempt.api.ParticipantAttemptViewErrorHandler;
 import uk.gegc.quizmaker.features.attempt.api.OfflinePackageDownloadController;
 import uk.gegc.quizmaker.features.attempt.api.OfflinePackageDownloadErrorHandler;
 import uk.gegc.quizmaker.features.attempt.api.PublicPracticeStartErrorHandler;
@@ -194,7 +200,8 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStart
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
 @ActiveProfiles("test-mysql")
 @TestPropertySource(properties = {"spring.jpa.hibernate.ddl-auto=none", "spring.flyway.enabled=true",
-        "quizmaker.attempts.practice-feedback-enabled=true"})
+        "quizmaker.attempts.practice-feedback-enabled=true", "quizmaker.attempts.participant-view-enabled=true",
+        "quizmaker.attempts.accommodation-api-enabled=true"})
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @Import({uk.gegc.quizmaker.features.attempt.support.PracticeLanguageTestConfig.class,
@@ -204,6 +211,9 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStart
         OfflinePackageServiceImpl.class, JdbcOfflinePackageStore.class, AesGcmOfflinePackageCrypto.class,
         OfflineRetentionGuard.class, JdbcOfflineRetentionRepository.class,
         AttemptReadFactsServiceImpl.class, AttemptAccessServiceImpl.class, JdbcAttemptAccessRepository.class,
+        AccommodationInspectionServiceImpl.class, JdbcAccommodationInspectionRepository.class,
+        ParticipantAttemptViewServiceImpl.class, JdbcAttemptViewRouteRepository.class,
+        InitialParticipantViewDisclosureReader.class, InitialParticipantViewMediaReader.class,
         ResponseAcceptanceServiceImpl.class, PracticeFeedback.class, PracticeHintServiceImpl.class,
         uk.gegc.quizmaker.features.attempt.infra.repository.JdbcPracticeFeedbackRepository.class,
         JdbcAcceptedResponseRepository.class, JdbcBranchingRepository.class,
@@ -264,6 +274,12 @@ class AttemptStartMySqlIntegrationTest {
     }
     @BeforeAll static void createAssignmentAuthorityFixture(@Autowired JdbcTemplate sql) {
         sql.execute("""
+                CREATE TABLE inspection_test_permission (
+                    attempt_id BINARY(16) PRIMARY KEY, actor_id BINARY(16) NOT NULL, participant_id BINARY(16) NOT NULL,
+                    publication_id BINARY(16) NOT NULL, organization_id BINARY(16)
+                ) ENGINE=InnoDB
+                """);
+        sql.execute("""
                 CREATE TABLE assignment_start_test_access (
                     assignment_id BINARY(16) NOT NULL, publication_id BINARY(16) NOT NULL,
                     revision_id BINARY(16) NOT NULL, owner_id BINARY(16) NOT NULL,
@@ -287,6 +303,20 @@ class AttemptStartMySqlIntegrationTest {
     @EnableMethodSecurity
     static class Config {
         @Bean StartClock clock() { return new StartClock(); }
+        @Bean AccommodationInspectionAuthority inspectionAuthority(JdbcTemplate sql, Clock clock) {
+            var installation = UUID.randomUUID();
+            return (actor, permission, target) -> {
+                assertThat(permission).isEqualTo("ATTEMPT_ACCOMMODATION_READ");
+                boolean allowed = !sql.query("""
+                        SELECT 1 FROM inspection_test_permission WHERE attempt_id=UUID_TO_BIN(?) AND actor_id=UUID_TO_BIN(?)
+                        AND participant_id=UUID_TO_BIN(?) AND publication_id=UUID_TO_BIN(?)
+                        AND (organization_id <=> UUID_TO_BIN(?)) FOR SHARE
+                        """, (row, index) -> true, target.attempt().toString(), actor.toString(), target.learner().toString(),
+                        target.publication().toString(), target.organization() == null ? null : target.organization().toString()).isEmpty();
+                return Optional.of(new AccommodationInspectionAuthority.Decision(installation, target.organization(),
+                        allowed, 1, clock.instant().plusSeconds(86400)));
+            };
+        }
         @Bean OfflinePackageKeys offlineKeys() throws Exception {
             var generator = KeyGenerator.getInstance("AES");
             generator.init(256);
@@ -443,6 +473,8 @@ class AttemptStartMySqlIntegrationTest {
     @Autowired AssignmentPublicationService assignments;
     @Autowired AssignmentAdministrationService administration;
     @Autowired AssignmentAccommodationService accommodationCommands;
+    @Autowired AccommodationInspectionService inspections;
+    @Autowired ParticipantAttemptViewService participantViews;
     @Autowired AssignmentStopService assignmentStops;
     @Autowired AttemptSubmissionService submissions;
     @Autowired AttemptDeliveryService delivery;
@@ -524,7 +556,7 @@ class AttemptStartMySqlIntegrationTest {
             sql.update("DELETE FROM attempt_finalization_intent");
             sql.update("DELETE FROM attempt_submission");
             TARGET_TABLES.forEach(table -> sql.update("DELETE FROM " + table));
-            for (String table : List.of("assignment_start_test_access", "assignment_stop_test_membership",
+            for (String table : List.of("assignment_start_test_access", "assignment_stop_test_membership", "inspection_test_permission",
                     "result_release_configurations",
                     "question_revision_contract_bindings",
                     "quiz_publication_receipts", "quiz_publication_heads",
@@ -2792,6 +2824,309 @@ class AttemptStartMySqlIntegrationTest {
         reporter.publishEntry("formalStartSelectCountsWith1And3PriorStarts", counts.toString());
     }
 
+    private static final String TIMING_API = "/api/v2/attempts/assignments/{assignmentId}/formal/accommodation/";
+    private static final String EXAM_DETAILS = "/api/v2/attempts/{attemptId}";
+    private static final String INSPECT = EXAM_DETAILS + "/accommodation";
+
+    private MockMvc accommodationMvc(boolean enabled) {
+        var env = new org.springframework.mock.env.MockEnvironment().withProperty("quizmaker.attempt-expiry.enabled", "true");
+        for (var name : List.of("formal-exam-results", "flat-delivery", "participant-view", "navigation-commands",
+                "response-acceptance", "submission")) env.setProperty("quizmaker.attempts." + name + "-enabled", "true");
+        env.setProperty("quizmaker.attempts.formal-exam-start-enabled", Boolean.toString(enabled));
+        return MockMvcBuilders.standaloneSetup(new AccommodatedExamController(randomStarts(), env),
+                        new ParticipantAttemptViewController(participantViews, Optional.empty()),
+                        new AccommodationInspectionController(inspections))
+                .setControllerAdvice(new PublicPracticeStartErrorHandler(), new ParticipantAttemptViewErrorHandler()).build();
+    }
+
+    private ResultActions requestTime(MockMvc mvc, Reference exam, UUID key, String offer) throws Exception {
+        var body = JSON.createObjectNode().put("publicationId", exam.snapshotId().toString())
+                .put("publicationNumber", exam.assignmentVersion());
+        if (offer != null) body.put("offerReference", offer);
+        return mvc.perform(post(TIMING_API + (offer == null ? "preview" : "start"), exam.assignmentId())
+                        .header("Idempotency-Key", key.toString()).contentType("application/json").content(body.toString()))
+                .andExpect(MockMvcResultMatchers.header().string("Cache-Control", "no-store"));
+    }
+
+    private static JsonNode okBody(ResultActions response) throws Exception {
+        return JSON.readTree(response.andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+    }
+
+    @Test void accommodationHttpRequiresExplicitAgreementAfterRevocationAndReplaysDuringPause() throws Exception {
+        var learner = formalParticipant();
+        var exam = publishFormal(formalBooleanBank(), List.of(learner.id()), 1, 0, null);
+        var key = UUID.randomUUID();
+        var reference = assignmentCommand(exam, key.toString()).publication();
+        var grant = extraTime(exam, learner, Code.EXTRA_TIME_50, formalClose());
+        var mvc = accommodationMvc(true);
+        authenticate(learner.name());
+        var preview = okBody(requestTime(mvc, reference, key, null));
+        assertThat(preview.at("/timing/nominalSeconds").asInt()).isEqualTo(2700);
+        assertThat(preview.path("previousIncreaseEnded").booleanValue()).isFalse();
+        assertNoAccommodationStart();
+
+        revokeExtraTime(exam, grant);
+        var first = preview.path("offerReference").asText();
+        var revised = okBody(requestTime(mvc, reference, key, first));
+        assertThat(revised.fieldNames()).toIterable().containsExactlyInAnyOrder("status", "offer");
+        assertThat(revised.path("status").asText()).isEqualTo("CONFIRMATION_REQUIRED");
+        assertThat(revised.at("/offer/previousIncreaseEnded").booleanValue()).isTrue();
+        assertThat(revised.at("/offer/timing/nominalSeconds").asInt()).isEqualTo(1800);
+        var next = revised.at("/offer/offerReference").asText();
+        assertThat(next).isNotEqualTo(first);
+        assertNoAccommodationStart();
+        var paused = accommodationMvc(false);
+        requestTime(paused, reference, key, next).andExpect(status().isServiceUnavailable())
+                .andExpect(MockMvcResultMatchers.header().string("Retry-After", "900"));
+        assertNoAccommodationStart();
+        var accepted = okBody(requestTime(mvc, reference, key, next));
+        assertThat(accepted.path("status").asText()).isEqualTo("STARTED");
+        assertThat(accepted.path("timing")).isEqualTo(revised.at("/offer/timing"));
+        var id = UUID.fromString(accepted.at("/start/attemptId").asText());
+        var replay = okBody(requestTime(paused, reference, key, next));
+        assertThat(replay.at("/start/replayed").booleanValue()).isTrue();
+        assertThat(replay.at("/start/attemptId").asText()).isEqualTo(id.toString());
+        requestTime(mvc, reference, key, first).andExpect(status().isConflict());
+        assertThat(count("attempt_assignment_start_binding")).isOne();
+        assertThat(count("attempt_accommodation_grant")).isZero();
+        var details = okBody(mvc.perform(get(EXAM_DETAILS, id)));
+        assertThat(details.path("timingDetails").has("accommodation")).isFalse();
+        permitInspection(id, learner.id(), reference);
+        authenticate(username);
+        var ordinary = okBody(mvc.perform(get(INSPECT, id)));
+        assertThat(ordinary.path("source").asText()).isEqualTo("FORMAL_EXAM");
+        assertThat(ordinary.has("overlayVersion")).isFalse();
+    }
+
+    private void permitInspection(UUID attempt, UUID learner, Reference reference) {
+        sql.update("INSERT INTO inspection_test_permission VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?), NULL)",
+                attempt.toString(), ownerId.toString(), learner.toString(), reference.snapshotId().toString());
+    }
+
+    @Test void accommodationHttpShowsTheCapturedCapAfterRevocationAndAuditsScopedSupportOnly() throws Exception {
+        var learner = formalParticipant();
+        var peer = formalParticipant();
+        var exam = publishFormal(formalBooleanBank(), List.of(learner.id(), peer.id()), 1, 0, null);
+        var key = UUID.randomUUID();
+        var reference = assignmentCommand(exam, key.toString()).publication();
+        extraTime(exam, learner, Code.EXTRA_TIME_25, formalClose());
+        var grant = extraTime(exam, learner, Code.EXTRA_TIME_50, formalClose());
+        clock.at(formalClose().minusSeconds(1500));
+        var mvc = accommodationMvc(true);
+        authenticate(learner.name());
+        var preview = okBody(requestTime(mvc, reference, key, null));
+        var timing = preview.get("timing");
+        assertThat(timing.fieldNames()).toIterable().containsExactlyInAnyOrder("version", "nominalSeconds",
+                "availableSeconds", "deadline", "cappedByClose");
+        assertThat(timing.get("availableSeconds").decimalValue()).isEqualByComparingTo("1500");
+        assertThat(timing.get("nominalSeconds").asInt()).isEqualTo(2700);
+        assertThat(timing.get("cappedByClose").asBoolean()).isTrue();
+        var offer = preview.path("offerReference").asText();
+        clock.at(clock.instant().plusNanos(123_456_000));
+        var start = okBody(requestTime(mvc, reference, key, offer));
+        assertThat(start.at("/timing/availableSeconds").decimalValue()).isEqualByComparingTo("1499.876544");
+        var id = UUID.fromString(start.at("/start/attemptId").asText());
+        revokeExtraTime(exam, grant);
+        clock.at(clock.instant().plusSeconds(15));
+        var details = okBody(mvc.perform(get(EXAM_DETAILS, id)));
+        assertThat(details.at("/timingDetails/accommodation")).isEqualTo(start.path("timing"));
+        assertThat(okBody(requestTime(mvc, reference, key, offer)).path("timing")).isEqualTo(start.path("timing"));
+        for (var body : List.of(preview, start, details)) {
+            assertThat(body.toString()).doesNotContain(grant.grantId().toString(), learner.id().toString(),
+                    "APPROVED_ADJUSTMENT", "EXTRA_TIME", "grantVersion", "overlayHash", "reasonCode");
+        }
+        authenticate(peer.name());
+        mvc.perform(get(EXAM_DETAILS, id)).andExpect(status().isNotFound());
+        authenticate(username);
+        // Grant administration by itself never opens the support route.
+        mvc.perform(get(INSPECT, id)).andExpect(status().isNotFound());
+        permitInspection(id, learner.id(), reference);
+        sql.update("UPDATE inspection_test_permission SET organization_id=UUID_TO_BIN(UUID())");
+        var denied = mvc.perform(get(INSPECT, id)).andExpect(status().isNotFound()).andReturn().getResponse();
+        assertThat(denied.getContentAsString()).doesNotContain("nominalSeconds", "overlayVersion", learner.id().toString());
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM execution_audit_fact WHERE resource_id=UUID_TO_BIN(?) AND outcome='DENIED'",
+                Integer.class, id.toString())).isEqualTo(2);
+        sql.update("UPDATE inspection_test_permission SET organization_id=NULL");
+        var view = okBody(mvc.perform(get(INSPECT, id)).andExpect(MockMvcResultMatchers.header().string("Cache-Control", "no-store")));
+        assertThat(view.fieldNames()).toIterable().containsExactlyInAnyOrder("version", "source", "overlayVersion", "nominalSeconds", "effectiveDeadline");
+        assertThat(view.get("overlayVersion").asInt()).isOne();
+        assertThat(view.get("source").asText()).isEqualTo("ACCOMMODATION");
+        assertThat(view.get("nominalSeconds").asInt()).isEqualTo(2700);
+        assertThat(view.get("effectiveDeadline")).isEqualTo(details.at("/timingDetails/effectiveDeadline"));
+        assertThat(stopAudits(id, "PROTECTED_INVESTIGATION")).isEqualTo(3);
+        assertThatThrownBy(() -> tx.execute(status -> inspections.inspect(id)))
+                .isInstanceOfSatisfying(AttemptDeliveryException.class,
+                        failure -> assertThat(failure.reason()).isEqualTo(AttemptDeliveryException.Reason.UNAVAILABLE));
+        var reached = new AtomicBoolean();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.contains("INSERT INTO execution_audit_delivery")) {
+                reached.set(true);
+                throw new SQLException("Fixture audit failure");
+            }
+        };
+        try {
+            var failure = mvc.perform(get(INSPECT, id)).andExpect(status().isServiceUnavailable()).andReturn().getResponse();
+            assertThat(failure.getContentAsString()).doesNotContain("overlayVersion", "nominalSeconds", "Fixture audit failure");
+        } finally { observer().afterSql = null; }
+        assertThat(reached).isTrue();
+        assertThat(stopAudits(id, "PROTECTED_INVESTIGATION")).isEqualTo(3);
+        assertThat(okBody(mvc.perform(get(INSPECT, id)))).isEqualTo(view);
+        sql.update("DELETE FROM inspection_test_permission");
+        mvc.perform(get(INSPECT, id)).andExpect(status().isNotFound());
+        mvc.perform(get(INSPECT, UUID.randomUUID())).andExpect(status().isNotFound());
+        changeAssignmentAccess(exam, "visible", false);
+        authenticate(learner.name());
+        mvc.perform(get(EXAM_DETAILS, id)).andExpect(status().isNotFound());
+        requestTime(mvc, reference, key, offer).andExpect(status().isNotFound());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"target,FROM attempt_assignment_start_binding b", "captured,FROM attempt_accommodation_grant c"})
+    void accommodationInspectionSanitizesJdbcFailuresBeforeTransactionTrace(String method, String query) throws Exception {
+        var learner = formalParticipant();
+        var exam = publishFormal(formalBooleanBank(), List.of(learner.id()), 1, 0, null);
+        var command = assignmentCommand(exam, "inspection-read-failure");
+        extraTime(exam, learner, Code.EXTRA_TIME_50, formalClose());
+        var offer = asAccommodationActor(learner.name(), () -> starts.previewAccommodatedExam(command));
+        var id = accommodated(randomStarts(), learner, command, offer.reference()).start().attemptId();
+        permitInspection(id, learner.id(), command.publication());
+        var mvc = accommodationMvc(true);
+        var deliveries = count("execution_audit_delivery");
+        var completion = new AtomicInteger(-1);
+        var marker = "synthetic-inspection-driver-diagnostic";
+        observer().afterSql = (statement, connection) -> {
+            if (!statement.contains(query)) return;
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override public void afterCompletion(int status) { completion.set(status); }
+            });
+            var failure = assignmentDatabaseFailure(0, marker);
+            failure.initCause(new IllegalStateException(marker + "-cause"));
+            failure.addSuppressed(new IllegalArgumentException(marker + "-suppressed"));
+            failure.setNextException(new SQLException(marker + "-next"));
+            throw failure;
+        };
+        try (var spring = new RequestLogs(org.springframework.transaction.interceptor.TransactionInterceptor.class, Level.TRACE)) {
+            var response = mvc.perform(get(INSPECT, id)).andExpect(status().isServiceUnavailable()).andReturn().getResponse();
+            assertThat(response.getContentAsString()).doesNotContain(marker, query, "nominalSeconds", "overlayVersion");
+            assertThat(completion.get()).isEqualTo(TransactionSynchronization.STATUS_ROLLED_BACK);
+            assertThat(spring.events.list).anySatisfy(event -> assertThat(event.getFormattedMessage())
+                    .contains("JdbcAccommodationInspectionRepository." + method, "after exception:"));
+            spring.assertNoDiagnostics(marker, query, "PreparedStatementCallback");
+        } finally {
+            observer().reset();
+        }
+        assertThat(stopAudits(id, "PROTECTED_INVESTIGATION")).isZero();
+        assertThat(count("execution_audit_delivery")).isEqualTo(deliveries);
+        var retry = okBody(mvc.perform(get(INSPECT, id)));
+        assertThat(retry.path("nominalSeconds").asInt()).isEqualTo(2700);
+        assertThat(stopAudits(id, "PROTECTED_INVESTIGATION")).isOne();
+        assertThat(count("execution_audit_delivery")).isEqualTo(deliveries + 1);
+    }
+
+    @Test void accommodationInspectionKeepsMalformedGrantCodeOutOfTransactionTrace() throws Exception {
+        var learner = formalParticipant();
+        var exam = publishFormal(formalBooleanBank(), List.of(learner.id()), 1, 0, null);
+        var command = assignmentCommand(exam, "inspection-malformed-code");
+        var grant = extraTime(exam, learner, Code.EXTRA_TIME_25, formalClose());
+        var offer = asAccommodationActor(learner.name(), () -> starts.previewAccommodatedExam(command));
+        var id = accommodated(randomStarts(), learner, command, offer.reference()).start().attemptId();
+        permitInspection(id, learner.id(), command.publication());
+        var mvc = accommodationMvc(true);
+        var deliveries = count("execution_audit_delivery");
+
+        // MySQL's case-insensitive CHECK accepts this spelling. Keep the original immutable row for recovery.
+        var malformed = "extra_time_25";
+        appendGrantVersion(exam, grant, 2, Operation.SUPERSEDE, malformed);
+        var bindVersion = "UPDATE attempt_accommodation_grant SET grant_version=? WHERE attempt_id=UUID_TO_BIN(?)";
+        assertThat(sql.update(bindVersion, 2, id.toString())).isOne();
+        try (var spring = new RequestLogs(org.springframework.transaction.interceptor.TransactionInterceptor.class, Level.TRACE)) {
+            var response = mvc.perform(get(INSPECT, id)).andExpect(status().isServiceUnavailable()).andReturn().getResponse();
+            assertThat(response.getContentAsString()).doesNotContain(malformed, "nominalSeconds", "overlayVersion");
+            spring.assertNoDiagnostics(malformed, "No enum constant", "FROM attempt_accommodation_grant");
+            assertThat(spring.events.list).anySatisfy(event -> assertThat(event.getFormattedMessage())
+                    .contains("JdbcAccommodationInspectionRepository.captured", "after exception:", "UNAVAILABLE"));
+        }
+        assertThat(stopAudits(id, "PROTECTED_INVESTIGATION")).isZero();
+        assertThat(count("execution_audit_delivery")).isEqualTo(deliveries);
+
+        assertThat(sql.update(bindVersion, grant.version(), id.toString())).isOne();
+        var retry = okBody(mvc.perform(get(INSPECT, id)));
+        assertThat(retry.path("nominalSeconds").asInt()).isEqualTo(2250);
+        assertThat(stopAudits(id, "PROTECTED_INVESTIGATION")).isOne();
+        assertThat(count("execution_audit_delivery")).isEqualTo(deliveries + 1);
+    }
+
+    @Test void accommodationInspectionChecksAllCapturedWinnersWithBoundedReadsAndFailsClosedOnDrift() throws Exception {
+        var first = formalParticipant();
+        var second = formalParticipant();
+        var exam = publishFormal(formalBooleanBank(), List.of(first.id(), second.id()), 1, 0, null);
+        var mvc = accommodationMvc(true);
+        var counts = new ArrayList<Integer>();
+        UUID last = null;
+        for (var learner : List.of(first, second)) {
+            int winners = learner == first ? 1 : 4;
+            for (int i = 0; i < winners; i++)
+                extraTime(exam, learner, Code.EXTRA_TIME_50, formalClose().plusSeconds(i));
+            var command = assignmentCommand(exam, UUID.randomUUID().toString());
+            var preview = asAccommodationActor(learner.name(), () -> starts.previewAccommodatedExam(command));
+            last = accommodated(randomStarts(), learner, command, preview.reference()).start().attemptId();
+            permitInspection(last, learner.id(), command.publication());
+            observer().selects.clear();
+            assertThat(okBody(mvc.perform(get(INSPECT, last))).get("source").asText()).isEqualTo("ACCOMMODATION");
+            counts.add(observer().selects.size());
+            assertThat(observer().selects.stream().filter(q -> q.contains("FROM attempt_accommodation_grant c"))).hasSize(1);
+        }
+        assertThat(counts.get(0)).isPositive().isEqualTo(counts.get(1));
+        assertThat(sql.update("UPDATE attempt_accommodation_grant SET overlay_version=2 WHERE attempt_id=UUID_TO_BIN(?)",
+                last.toString())).isEqualTo(4);
+        mvc.perform(get(INSPECT, last)).andExpect(status().isUnprocessableEntity());
+        sql.update("UPDATE attempt_accommodation_grant SET overlay_version=1 WHERE attempt_id=UUID_TO_BIN(?)", last.toString());
+        assertThat(sql.update("UPDATE attempt_accommodation_grant SET overlay_hash=REPEAT('0',64) WHERE attempt_id=UUID_TO_BIN(?) LIMIT 1",
+                last.toString())).isOne();
+        mvc.perform(get(INSPECT, last)).andExpect(status().isServiceUnavailable());
+        assertThat(sql.update("DELETE FROM attempt_accommodation_grant WHERE attempt_id=UUID_TO_BIN(?)", last.toString())).isEqualTo(4);
+        mvc.perform(get(INSPECT, last)).andExpect(status().isServiceUnavailable());
+        assertThat(stopAudits(last, "PROTECTED_INVESTIGATION")).isOne();
+        // The A31 retention boundary leaves independently verified effective timing usable.
+        authenticate(second.name());
+        assertThat(okBody(mvc.perform(get(EXAM_DETAILS, last))).at("/timingDetails/accommodation/nominalSeconds").asInt()).isEqualTo(2700);
+    }
+
+    @Test void accommodationInspectionHoldsCurrentOperatorAuthorityUntilAuditCommit() throws Exception {
+        var learner = formalParticipant();
+        var exam = publishFormal(formalBooleanBank(), List.of(learner.id()), 1, 0, null);
+        var command = assignmentCommand(exam, "lock-support");
+        extraTime(exam, learner, Code.EXTRA_TIME_25, formalClose());
+        var preview = asAccommodationActor(learner.name(), () -> starts.previewAccommodatedExam(command));
+        var id = accommodated(randomStarts(), learner, command, preview.reference()).start().attemptId();
+        permitInspection(id, learner.id(), command.publication());
+        var pool = Executors.newFixedThreadPool(2);
+        var reached = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        observer().afterSql = (statement, connection) -> {
+            if (statement.contains("INSERT INTO execution_audit_delivery")) {
+                reached.countDown();
+                awaitAssignmentGate(release);
+            }
+        };
+        try {
+            var reader = pool.submit(() -> asAccommodationActor(username, () -> inspections.inspect(id)));
+            assertThat(reached.await(15, TimeUnit.SECONDS)).isTrue();
+            var revoke = pool.submit(() -> sql.update("DELETE FROM inspection_test_permission WHERE attempt_id=UUID_TO_BIN(?)", id.toString()));
+            awaitAssignmentLock("inspection_test_permission", revoke);
+            assertThat(stopAudits(id, "PROTECTED_INVESTIGATION")).isZero();
+            release.countDown();
+            assertThat(reader.get(20, TimeUnit.SECONDS).nominalSeconds()).isEqualTo(2250);
+            assertThat(revoke.get(20, TimeUnit.SECONDS)).isOne();
+            accommodationMvc(true).perform(get(INSPECT, id)).andExpect(status().isNotFound());
+            assertThat(stopAudits(id, "PROTECTED_INVESTIGATION")).isEqualTo(2);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            observer().afterSql = null;
+        }
+    }
+
     @Test void accommodationStartCapturesTiedWinnersAndKeepsOriginalTimingOnAuthorizedReplay() {
         var anna = formalParticipant();
         var peer = formalParticipant();
@@ -3136,6 +3471,16 @@ class AttemptStartMySqlIntegrationTest {
         var grant = extraTime(exam, anna, Code.EXTRA_TIME_50, formalClose());
         var preview = asAccommodationActor(anna.name(), () -> starts.previewAccommodatedExam(command));
         if (revokeFirst) revokeExtraTime(exam, grant);
+        appendGrantVersion(exam, grant, version, operation, "EXTRA_TIME_100");
+
+        denied(() -> asAccommodationActor(anna.name(), () -> starts.previewAccommodatedExam(command)),
+                PERSISTENCE_UNAVAILABLE);
+        denied(() -> accommodated(randomStarts(), anna, command, preview.reference()), PERSISTENCE_UNAVAILABLE);
+        assertNoAccommodationStart();
+    }
+
+    private void appendGrantVersion(AssignmentPublication.Result exam, AssignmentAccommodationService.Result grant,
+                                    long version, Operation operation, String code) {
         assertThat(sql.update("""
                 INSERT INTO assignment_accommodation_grant_versions
                     (grant_id, grant_version, assignment_id, publication_id, quiz_revision_id, organization_id,
@@ -3143,16 +3488,11 @@ class AttemptStartMySqlIntegrationTest {
                      overlay_code, effective_from, expires_at, reason_code, recorded_at)
                 SELECT grant_id, ?, assignment_id, publication_id, quiz_revision_id, organization_id,
                        learner_id, actor_id, UUID_TO_BIN(?), command_fingerprint, ?, overlay_version,
-                       'EXTRA_TIME_100', effective_from, expires_at, reason_code, recorded_at
+                       ?, effective_from, expires_at, reason_code, recorded_at
                 FROM assignment_accommodation_grant_versions
                 WHERE assignment_id=UUID_TO_BIN(?) AND grant_id=UUID_TO_BIN(?) AND grant_version=1
-                """, version, UUID.randomUUID().toString(), operation.name(),
+                """, version, UUID.randomUUID().toString(), operation.name(), code,
                 exam.captured().snapshot().assignmentId().toString(), grant.grantId().toString())).isOne();
-
-        denied(() -> asAccommodationActor(anna.name(), () -> starts.previewAccommodatedExam(command)),
-                PERSISTENCE_UNAVAILABLE);
-        denied(() -> accommodated(randomStarts(), anna, command, preview.reference()), PERSISTENCE_UNAVAILABLE);
-        assertNoAccommodationStart();
     }
 
     private AtomicBoolean advanceClockBeforeAttemptInitialization(Instant at) {
