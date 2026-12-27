@@ -334,6 +334,32 @@ class ExecutionAuditMySqlIntegrationTest {
     }
 
     @Test
+    void accommodationDenialsAreExportableButCannotAuthorizeAProjection() {
+        var denied = new Fact(UUID.randomUUID(), scope, operator, Purpose.GOVERNANCE, Resource.ASSIGNMENT,
+                UUID.randomUUID(), Operation.READ_ACCOMMODATION, Outcome.DENIED, UUID.randomUUID(), 1,
+                NOW.plus(Duration.ofDays(90)));
+        assertReason(() -> audit.read(denied.operation(), () -> "protected", () -> denied), Reason.DENIED);
+        assertThat(repository.evidence(denied.id())).isEmpty();
+        assertThatThrownBy(() -> new Fact(denied.id(), scope, operator, denied.purpose(), Resource.ACCOMMODATION,
+                denied.resourceId(), denied.operation(), Outcome.DENIED, denied.correlationId(), 1, denied.retainedUntil()))
+                .isInstanceOf(IllegalArgumentException.class);
+        for (var operation : List.of(Operation.PROTECTED_INVESTIGATION, Operation.CHANGE_ACCOMMODATION)) {
+            assertThatThrownBy(() -> new Fact(denied.id(), scope, operator, denied.purpose(), denied.resource(),
+                    denied.resourceId(), operation, Outcome.DENIED, denied.correlationId(), 1, denied.retainedUntil()))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        record(denied);
+        var received = new AtomicReference<Fact>();
+        var sink = sink(evidence -> {
+            received.set(evidence.fact());
+            return ExportResult.DELIVERED;
+        });
+        exporter(sink).poll();
+        assertThat(received.get()).isEqualTo(denied);
+        assertStatus(sink, denied, DELIVERED, null);
+    }
+
+    @Test
     void temporaryFailureSurvivesRestartAndRetriesRespectExactScheduleAlertAndCutoff() {
         Fact fact = fact(Operation.CORRECT_GRADE);
         record(fact);

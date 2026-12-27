@@ -61,8 +61,9 @@ public class JdbcAssignmentAccommodationRepository implements AssignmentAccommod
                 .stream().findFirst();
     }
 
-    @Override public List<StartGrant> forStart(UUID assignmentId, Scope scope) {
-        return sql.query("""
+    // A scoped match selects the grant, not a particular version. Validate every version against the
+    // latest row, even when corrupt evidence changed the publication or learner partway through.
+    private static final String VERIFIED_VERSION = """
                 SELECT BIN_TO_UUID(g.grant_id) grant_id, g.grant_version, BIN_TO_UUID(g.publication_id) publication_id,
                     BIN_TO_UUID(g.quiz_revision_id) quiz_revision_id, BIN_TO_UUID(g.organization_id) organization_id,
                     BIN_TO_UUID(g.learner_id) learner_id, g.overlay_version, g.overlay_code, g.operation,
@@ -87,8 +88,50 @@ public class JdbcAssignmentAccommodationRepository implements AssignmentAccommod
                                           AND step.expires_at=predecessor.expires_at)))
                               )
                           ) IS NOT TRUE
-                    ) AS valid_history,
-                    (
+                    ) AS valid_history
+                """;
+
+    @Override public List<Version> forManagement(UUID assignmentId, UUID publicationId, UUID learnerId,
+            UUID grantId, UUID after, int limit) {
+        // Seek within one publication. PRIMARY omits publication_id, so even an empty page
+        // could otherwise scan every grant version of a previous publication.
+        // Drive the join from the bounded page even before InnoDB refreshes table statistics.
+        String indexHint = learnerId == null && grantId == null
+                ? " FORCE INDEX (ix_accommodation_publication_grant)" : "";
+        String filters = (learnerId == null ? "" : " AND learner_id=UUID_TO_BIN(?)")
+                + (grantId == null ? "" : " AND grant_id=UUID_TO_BIN(?)")
+                + (after == null ? "" : " AND grant_id>UUID_TO_BIN(?)");
+        return sql.query(VERIFIED_VERSION + """
+                FROM (
+                    SELECT DISTINCT assignment_id, grant_id FROM assignment_accommodation_grant_versions%s
+                    WHERE assignment_id=UUID_TO_BIN(?) AND publication_id=UUID_TO_BIN(?)%s
+                    ORDER BY grant_id LIMIT ?
+                ) scoped
+                STRAIGHT_JOIN assignment_accommodation_grant_versions g FORCE INDEX (PRIMARY)
+                    USING (assignment_id, grant_id)
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM assignment_accommodation_grant_versions newer
+                    WHERE newer.assignment_id=g.assignment_id AND newer.grant_id=g.grant_id
+                      AND newer.grant_version>g.grant_version
+                )
+                ORDER BY g.grant_id
+                """.formatted(indexHint, filters), statement -> {
+            int index = 1;
+            statement.setString(index++, assignmentId.toString());
+            statement.setString(index++, publicationId.toString());
+            if (learnerId != null) statement.setString(index++, learnerId.toString());
+            if (grantId != null) statement.setString(index++, grantId.toString());
+            if (after != null) statement.setString(index++, after.toString());
+            statement.setInt(index, limit);
+        }, (row, index) -> {
+            require(row.getBoolean("valid_history"), CORRUPT);
+            return version(assignmentId, row);
+        });
+    }
+
+    @Override public List<StartGrant> forStart(UUID assignmentId, Scope scope) {
+        return sql.query(VERIFIED_VERSION + """
+                    , (
                         SELECT MIN(LEAST(prior.expires_at, successor.recorded_at))
                         FROM assignment_accommodation_grant_versions prior
                         JOIN assignment_accommodation_grant_versions successor ON successor.assignment_id=prior.assignment_id

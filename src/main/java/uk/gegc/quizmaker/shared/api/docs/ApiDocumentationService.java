@@ -193,7 +193,7 @@ public class ApiDocumentationService {
                     "📝", 3));
             if ("true".equalsIgnoreCase(accommodationGrantsEnabled)) {
                 groups.add(ApiGroupSummary.of("accommodations", "Exam Accommodations",
-                        "Grant, supersede, and revoke scoped exam accommodations", "⏱️", 5));
+                        "List, inspect, grant, supersede, and revoke scoped exam accommodations", "⏱️", 5));
             }
         }
         visibleGroups = List.copyOf(groups);

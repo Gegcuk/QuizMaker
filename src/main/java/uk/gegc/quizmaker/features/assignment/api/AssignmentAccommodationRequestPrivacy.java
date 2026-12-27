@@ -71,7 +71,18 @@ class AssignmentAccommodationRequestPrivacy {
                 if (!original.isEmpty()) return original;
             }
             var path = ServletRequestPathUtils.parseAndCache(request).pathWithinApplication();
-            return identifiers(request.getRequestURI(), path);
+            var values = identifiers(request.getRequestURI(), path);
+            if (values.isEmpty() || request.getQueryString() == null || request.getQueryString().isBlank()) return values;
+            var protectedValues = new ArrayList<>(values);
+            protectedValues.add(request.getQueryString().toLowerCase(Locale.ROOT));
+            for (String name : List.of("learnerId", "cursor")) {
+                var parameters = request.getParameterValues(name);
+                if (parameters == null) continue;
+                for (String value : parameters) {
+                    if (value.length() >= 16) protectedValues.add(value.toLowerCase(Locale.ROOT));
+                }
+            }
+            return protectedValues;
         } catch (IllegalArgumentException malformedPath) {
             return List.of(); // The normal firewall handles malformed paths.
         } finally {

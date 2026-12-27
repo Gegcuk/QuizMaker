@@ -13,6 +13,9 @@ import uk.gegc.quizmaker.features.attempt.domain.model.resolution.AccommodationO
 /** Versions also serve as durable command receipts in the caller's transaction. */
 public interface AssignmentAccommodationRepository {
     Optional<Version> current(UUID assignmentId, UUID grantId);
+    /** Latest versions in unsigned grant ID order, strictly after the cursor. Verify the complete chains. */
+    List<Version> forManagement(UUID assignmentId, UUID publicationId, UUID learnerId, UUID grantId,
+                                UUID after, int limit);
     /** Start retains the assignment and learner admission locks across use. Preview is advisory. */
     List<StartGrant> forStart(UUID assignmentId, Scope scope);
     void capture(UUID assignmentId, UUID attemptId, Applied applied);

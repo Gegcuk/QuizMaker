@@ -5686,6 +5686,37 @@ version and has no audit effect. Successful, conflicting and invalid-token
 requests exercise a real grant ID while MVC DEBUG and TRACE and JWT WARN are
 enabled.
 
+### Restricted accommodation reads (#640)
+
+Use the disposable MySQL configuration with JDK 17. The HTTP fixture publishes
+a formal exam, uses the #563 commands and supplies an installation-specific
+authority. Check the API summary, the full contract and the `accommodations`
+group for both reads. The `assignments` group excludes these routes.
+
+```sh
+./mvnw -o test '-Dtest=QuizPublicationHttpMySqlIntegrationTest#accommodation*,ExecutionAuditMySqlIntegrationTest,AttemptStartMySqlIntegrationTest#accommodation*'
+```
+
+The HTTP cases compare exact response fields and exercise replacement,
+revocation, filter and cursor validation, privacy in diagnostics, wrong
+scope, membership loss and permission removal. A second MySQL connection
+measures the request's SQL statement count with one and three learners.
+The repository regression populates two assignments with 8,192 total versions.
+It measures the change in `SUM_ROWS_EXAMINED` for the reading connection
+across the first page, a continuation and a selective learner filter.
+It also republishes the assignment and measures `Handler_read_next` for
+an empty publication and a single new grant against 4,096 historical
+versions. This counter includes index advances that the publication
+filter can hide from `SUM_ROWS_EXAMINED`. V224 supplies the publication range.
+The bounds include version validation. They detect full scans even when the
+statement count is constant. The race verifies that the selected learner's
+membership update waits for the audit commit while another learner's update
+in the same assignment commits independently.
+An injected fault after evidence and delivery insertion checks
+rollback on both access and denial. A version gap withholds the entire
+response. The audit suite checks that a denial cannot authorize a view
+and can be read and exported through the existing worker.
+
 ### Accommodation timing at formal start (#565)
 
 Use the internal authenticated D38 rostered start. An accommodation offer
