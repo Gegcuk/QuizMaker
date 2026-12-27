@@ -10,7 +10,7 @@ public interface AccommodationRestoreControl {
     /** Empty only for positively verified live/unaffected scopes. Bind even an empty journal to its exact snapshot. */
     Optional<Window> lockWindow(Head head);
 
-    /** Authenticate one ordered original change and the exact snapshot prefix, or independent proof of absence. */
+    /** Authenticate one ordered change and the full grant and link digest from the independent snapshot, or proven absence. */
     Entry entry(Window window, long position);
 
     /**
@@ -22,7 +22,8 @@ public interface AccommodationRestoreControl {
 
     record Window(Scope scope, UUID restoreId, UUID snapshotId, UUID lineageId, UUID evidenceId, long changes) {
         public String binding() {
-            return String.join("/", scope.installationId().toString(), String.valueOf(scope.organizationId()),
+            // A checkpoint produced with link-only evidence cannot authorize a restored grant chain.
+            return String.join("/", "a31-v2", scope.installationId().toString(), String.valueOf(scope.organizationId()),
                     snapshotId.toString(), lineageId.toString(), evidenceId.toString(), Long.toString(changes));
         }
         @Override public String toString() { return "AccommodationRestoreWindow[redacted]"; }

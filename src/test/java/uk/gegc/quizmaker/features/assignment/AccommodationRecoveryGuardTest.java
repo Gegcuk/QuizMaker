@@ -51,9 +51,13 @@ class AccommodationRecoveryGuardTest {
         var window = new Window(scope, UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), 0);
         when(control.lockWindow(head)).thenReturn(Optional.of(window));
         denied(guard);
+        var linkOnlyBinding = String.join("/", scope.installationId().toString(), scope.organizationId().toString(),
+                window.snapshotId().toString(), window.lineageId().toString(), window.evidenceId().toString(), "0");
         when(store.checkpoint(window.restoreId(), head.assignmentId()))
+                .thenReturn(Optional.of(new Checkpoint(linkOnlyBinding, 0, true)))
                 .thenReturn(Optional.of(new Checkpoint(window.binding(), 0, false)))
                 .thenReturn(Optional.of(new Checkpoint(window.binding(), 0, true)));
+        denied(guard);
         denied(guard);
         guard.requireAccess(head);
         when(authority.requireAccess(head)).thenReturn(new Scope(scope.installationId(), null, scope.assignmentId()));

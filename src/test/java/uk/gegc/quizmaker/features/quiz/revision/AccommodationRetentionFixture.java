@@ -88,12 +88,26 @@ final class AccommodationRetentionFixture implements AccommodationRetentionAutho
     }
 
     @Override public boolean verifyRemaining(Window w) {
-        // The fixture retires the entire assignment. Both the retained inventory and the removal count are proven.
         var assignment = w.scope().assignmentId().toString();
         return complete && archive.queryForObject("SELECT COUNT(*) FROM accommodation_retirement WHERE assignment_id=UUID_TO_BIN(?)",
-                Long.class, assignment) == w.changes() && sql.queryForObject("""
-                SELECT NOT EXISTS (SELECT 1 FROM assignment_accommodation_grant_versions WHERE assignment_id=UUID_TO_BIN(?))
-                AND NOT EXISTS (SELECT 1 FROM attempt_accommodation_grant WHERE assignment_id=UUID_TO_BIN(?))
-                """, Boolean.class, assignment, assignment);
+                Long.class, assignment) == w.changes()
+                && sameRows(assignment, "accommodation_retirement", "operation_id")
+                && sameRows(assignment, "assignment_accommodation_grant_versions", "grant_id,grant_version")
+                && sameRows(assignment, "attempt_accommodation_grant", "attempt_id,grant_id");
+    }
+
+    // Compare every column in these small synthetic inventories independently of the production digest.
+    private boolean sameRows(String assignment, String table, String order) {
+        String expected = table.equals("accommodation_retirement") ? table : "retained_" + table;
+        return Arrays.deepEquals(rows(archive, expected, assignment, order), rows(sql, table, assignment, order));
+    }
+
+    private static Object[] rows(JdbcTemplate source, String table, String assignment, String order) {
+        return source.query("SELECT * FROM " + table + " WHERE assignment_id=UUID_TO_BIN(?) ORDER BY " + order,
+                (row, index) -> {
+                    byte[][] values = new byte[row.getMetaData().getColumnCount()][];
+                    for (int i = 0; i < values.length; i++) values[i] = row.getBytes(i + 1);
+                    return values;
+                }, assignment).toArray();
     }
 }

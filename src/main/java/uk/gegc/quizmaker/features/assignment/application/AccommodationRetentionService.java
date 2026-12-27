@@ -20,6 +20,7 @@ public interface AccommodationRetentionService {
     record Scope(UUID installationId, UUID organizationId, UUID assignmentId) {
         @Override public String toString() { return "AccommodationScope[redacted]"; }
     }
+    /** linkDigest binds every immutable grant version (including the learner) and its ordered attempt links. */
     record Target(UUID publicationId, UUID grantId, long version, long headVersion, long protectionVersion,
                   Instant close, long links, String linkDigest) {
         @Override public String toString() { return "AccommodationTarget[redacted]"; }

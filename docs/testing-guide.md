@@ -5844,6 +5844,18 @@ spending a seat. Check the 45-minute timing and 14/20 result through the
 participant route after recovery. Grant inspection cannot recreate the
 removed evidence.
 
+For a grant with no attempt links, substitute another learner on the same
+roster or modify the first command receipt behind a later version. Both
+restores must leave the rows intact, with no retirement receipt or checkpoint
+and no access. An older link-only checkpoint cannot open a restore.
+
+Exercise a mixed inventory using a snapshot taken before a revocation.
+Archive the committed versions, links and removal separately. Replay the
+eligible removal and check that a missing revocation or changed link keeps
+access closed. After restoring the exact retained evidence, verify through
+HTTP that the removed grant is absent, the held attempt retains 45 minutes
+and the revoked learner starts with the ordinary 30 minutes.
+
 The local archive proves replay behavior. Before managed activation, verify
 independent durability, complete current grant and revocation coverage,
 installation authority and backup expiry separately. See the

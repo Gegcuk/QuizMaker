@@ -7627,7 +7627,11 @@ A working command names a stable operation ID and the preview target. The
 installation supplies current scoped authority and versions for the applicable
 protections. The assignment head serializes removal against grant changes,
 admission and deadline extensions. Recheck the captured owner, publication,
-roster, close, versions and precise attempt link set. Remove only this grant's
+roster, close, versions and precise attempt link set. V225's `link_digest`
+binds the learner and every immutable V222 field in version order, including
+the original command receipts, followed by the ordered V223 links. Even an
+unused grant has a distinct fingerprint. No learner identifier or reason is
+copied into the retirement journal. Remove only this grant's
 V223 references and V222 versions (including their embedded receipts). Commit
 the V225 receipt and #698 audit in the same transaction. Retry an uncertain
 outcome in a fresh transaction with the original command and operator. The
@@ -7648,15 +7652,20 @@ Preserve committed receipts independently of the working store and authenticate
 the exact installation, assignment, restore, snapshot, lineage and complete
 ordered journal. Only confirmed live or unaffected scopes may bypass replay.
 Require positive proof even for an empty history. Verify each restored grant
-prefix or its proven absence, and reconcile still-retained revocations and
-supersessions before certifying the remaining inventory. Missing or stale
+prefix against the independent snapshot's full fingerprint or prove absence.
+A changed recipient or version keeps that step pending without deleting rows
+or advancing progress. Reconcile still-retained revocations, supersessions
+and links against independently committed current facts before certifying
+the remaining inventory. Missing or stale
 evidence blocks the affected grant operations, protected inspection and
 accommodated starts, including acknowledgement replay.
 
 Start replay at position zero. Each step processes at most one original
 removal. Retry the same position after an uncertain reply. The final check
 can remain pending after all changes have been applied. Resume access only
-with a verified checkpoint bound to that exact window. A scheduling hold
+with a verified checkpoint bound to that exact window. The `a31-v2` binding
+excludes older link-only checkpoints. Use a fresh authenticated restore
+window with full evidence if an older checkpoint exists. A scheduling hold
 cannot undo a committed removal. An unresolved preservation conflict blocks
 reconciliation. A restore keeps the original working removal time and the
 Q65 deadline of 30 days from that time. Backup completion stays pending for

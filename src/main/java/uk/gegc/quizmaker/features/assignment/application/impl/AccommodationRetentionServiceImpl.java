@@ -155,8 +155,8 @@ public class AccommodationRetentionServiceImpl implements AccommodationRetention
                 if (entry.snapshot().isPresent()) {
                     var before = entry.snapshot().get();
                     require(existing.isEmpty() && target.grantId().equals(before.grantId())
-                            && target.publicationId().equals(before.publicationId()) && before.version() <= target.version()
-                            && matches(access.head(), before), CORRUPT);
+                            && target.publicationId().equals(before.publicationId()) && before.version() <= target.version(), CORRUPT);
+                    if (!matches(access.head(), before)) return new Replay(Outcome.PENDING, position, false, null);
                     store.retire(scope.assignmentId(), before);
                 } else require(store.absent(scope.assignmentId(), target.grantId()), CORRUPT);
                 if (existing.isEmpty()) store.record(change);
