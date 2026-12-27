@@ -3023,6 +3023,39 @@ class AttemptStartMySqlIntegrationTest {
         assertThat(count("execution_audit_delivery")).isEqualTo(deliveries + 1);
     }
 
+    @Test void accommodationInspectionKeepsMalformedGrantCodeOutOfTransactionTrace() throws Exception {
+        var learner = formalParticipant();
+        var exam = publishFormal(formalBooleanBank(), List.of(learner.id()), 1, 0, null);
+        var command = assignmentCommand(exam, "inspection-malformed-code");
+        var grant = extraTime(exam, learner, Code.EXTRA_TIME_25, formalClose());
+        var offer = asAccommodationActor(learner.name(), () -> starts.previewAccommodatedExam(command));
+        var id = accommodated(randomStarts(), learner, command, offer.reference()).start().attemptId();
+        permitInspection(id, learner.id(), command.publication());
+        var mvc = accommodationMvc(true);
+        var deliveries = count("execution_audit_delivery");
+
+        // MySQL's case-insensitive CHECK accepts this spelling. Keep the original immutable row for recovery.
+        var malformed = "extra_time_25";
+        appendGrantVersion(exam, grant, 2, Operation.SUPERSEDE, malformed);
+        var bindVersion = "UPDATE attempt_accommodation_grant SET grant_version=? WHERE attempt_id=UUID_TO_BIN(?)";
+        assertThat(sql.update(bindVersion, 2, id.toString())).isOne();
+        try (var spring = new RequestLogs(org.springframework.transaction.interceptor.TransactionInterceptor.class, Level.TRACE)) {
+            var response = mvc.perform(get(INSPECT, id)).andExpect(status().isServiceUnavailable()).andReturn().getResponse();
+            assertThat(response.getContentAsString()).doesNotContain(malformed, "nominalSeconds", "overlayVersion");
+            spring.assertNoDiagnostics(malformed, "No enum constant", "FROM attempt_accommodation_grant");
+            assertThat(spring.events.list).anySatisfy(event -> assertThat(event.getFormattedMessage())
+                    .contains("JdbcAccommodationInspectionRepository.captured", "after exception:", "UNAVAILABLE"));
+        }
+        assertThat(stopAudits(id, "PROTECTED_INVESTIGATION")).isZero();
+        assertThat(count("execution_audit_delivery")).isEqualTo(deliveries);
+
+        assertThat(sql.update(bindVersion, grant.version(), id.toString())).isOne();
+        var retry = okBody(mvc.perform(get(INSPECT, id)));
+        assertThat(retry.path("nominalSeconds").asInt()).isEqualTo(2250);
+        assertThat(stopAudits(id, "PROTECTED_INVESTIGATION")).isOne();
+        assertThat(count("execution_audit_delivery")).isEqualTo(deliveries + 1);
+    }
+
     @Test void accommodationInspectionChecksAllCapturedWinnersWithBoundedReadsAndFailsClosedOnDrift() throws Exception {
         var first = formalParticipant();
         var second = formalParticipant();
@@ -3438,6 +3471,16 @@ class AttemptStartMySqlIntegrationTest {
         var grant = extraTime(exam, anna, Code.EXTRA_TIME_50, formalClose());
         var preview = asAccommodationActor(anna.name(), () -> starts.previewAccommodatedExam(command));
         if (revokeFirst) revokeExtraTime(exam, grant);
+        appendGrantVersion(exam, grant, version, operation, "EXTRA_TIME_100");
+
+        denied(() -> asAccommodationActor(anna.name(), () -> starts.previewAccommodatedExam(command)),
+                PERSISTENCE_UNAVAILABLE);
+        denied(() -> accommodated(randomStarts(), anna, command, preview.reference()), PERSISTENCE_UNAVAILABLE);
+        assertNoAccommodationStart();
+    }
+
+    private void appendGrantVersion(AssignmentPublication.Result exam, AssignmentAccommodationService.Result grant,
+                                    long version, Operation operation, String code) {
         assertThat(sql.update("""
                 INSERT INTO assignment_accommodation_grant_versions
                     (grant_id, grant_version, assignment_id, publication_id, quiz_revision_id, organization_id,
@@ -3445,16 +3488,11 @@ class AttemptStartMySqlIntegrationTest {
                      overlay_code, effective_from, expires_at, reason_code, recorded_at)
                 SELECT grant_id, ?, assignment_id, publication_id, quiz_revision_id, organization_id,
                        learner_id, actor_id, UUID_TO_BIN(?), command_fingerprint, ?, overlay_version,
-                       'EXTRA_TIME_100', effective_from, expires_at, reason_code, recorded_at
+                       ?, effective_from, expires_at, reason_code, recorded_at
                 FROM assignment_accommodation_grant_versions
                 WHERE assignment_id=UUID_TO_BIN(?) AND grant_id=UUID_TO_BIN(?) AND grant_version=1
-                """, version, UUID.randomUUID().toString(), operation.name(),
+                """, version, UUID.randomUUID().toString(), operation.name(), code,
                 exam.captured().snapshot().assignmentId().toString(), grant.grantId().toString())).isOne();
-
-        denied(() -> asAccommodationActor(anna.name(), () -> starts.previewAccommodatedExam(command)),
-                PERSISTENCE_UNAVAILABLE);
-        denied(() -> accommodated(randomStarts(), anna, command, preview.reference()), PERSISTENCE_UNAVAILABLE);
-        assertNoAccommodationStart();
     }
 
     private AtomicBoolean advanceClockBeforeAttemptInitialization(Instant at) {

@@ -71,6 +71,9 @@ public class JdbcAccommodationInspectionRepository implements AccommodationInspe
     private static <T> T safe(Supplier<T> query) {
         try { return query.get(); }
         catch (DataAccessException failure) { throw SafeDataAccess.sanitize(failure); }
+        catch (AttemptDeliveryException known) { throw new AttemptDeliveryException(known.reason()); }
+        // Row converters such as Enum.valueOf can include the stored value in their exception message.
+        catch (RuntimeException malformed) { throw new AttemptDeliveryException(AttemptDeliveryException.Reason.UNAVAILABLE); }
     }
 
     private static UUID id(ResultSet row, String column) throws SQLException {
