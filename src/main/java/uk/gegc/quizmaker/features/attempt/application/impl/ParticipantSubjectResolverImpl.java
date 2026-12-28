@@ -4,12 +4,17 @@ import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.security.authentication.AnonymousAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionException;
+import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.attempt.application.AttemptSubjectService;
 import uk.gegc.quizmaker.features.attempt.application.AuthenticatedSubjectResolver;
 import uk.gegc.quizmaker.features.attempt.application.GuestCapabilityService;
 import uk.gegc.quizmaker.features.attempt.application.GuestCredentialTransport;
 import uk.gegc.quizmaker.features.attempt.application.GuestCredentialTransport.Presentation;
 import uk.gegc.quizmaker.features.attempt.application.ParticipantSubjectResolver;
+import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactionException;
+import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions;
 import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess.Grant;
 import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess.Resource;
 import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess.Scope;
@@ -34,13 +39,19 @@ public class ParticipantSubjectResolverImpl implements ParticipantSubjectResolve
     private final GuestCapabilityService capabilities;
     private final AttemptSubjectService subjects;
     private final AuthenticatedSubjectResolver authenticated;
+    private final TransactionTemplate authenticatedRead;
+    private final TransactionTemplate guestRead;
     private final MeterRegistry metrics;
 
     public ParticipantSubjectResolverImpl(GuestCapabilityService capabilities, AttemptSubjectService subjects,
-                                          AuthenticatedSubjectResolver authenticated, MeterRegistry metrics) {
+                                          AuthenticatedSubjectResolver authenticated,
+                                          PlatformTransactionManager manager, MeterRegistry metrics) {
         this.capabilities = capabilities;
         this.subjects = subjects;
         this.authenticated = authenticated;
+        this.authenticatedRead = AttemptTransactions.readCommitted(manager);
+        this.authenticatedRead.setReadOnly(true);
+        this.guestRead = AttemptTransactions.readCommitted(manager);
         this.metrics = metrics;
     }
 
@@ -50,8 +61,10 @@ public class ParticipantSubjectResolverImpl implements ParticipantSubjectResolve
             require(resource != null);
             var presentation = presentation(transport);
             require(hasGuestEvidence(presentation) && !hasAuthenticatedContext(presentation));
-            var grant = capabilities.resolve(Target.start(resource), () -> presentation);
-            return new Guest(grant.subject(), grant.target());
+            return inReadCommitted(guestRead, () -> {
+                var grant = capabilities.resolve(Target.start(resource), () -> presentation);
+                return new Guest(grant.subject(), grant.target());
+            });
         });
     }
 
@@ -62,13 +75,20 @@ public class ParticipantSubjectResolverImpl implements ParticipantSubjectResolve
             require(target.scope() != Scope.EXECUTE || serverAttemptId.equals(target.id()));
             var presentation = presentation(transport);
             if (!hasGuestEvidence(presentation)) {
-                return new Authenticated(authenticated.resolve(serverAttemptId));
+                return inReadCommitted(authenticatedRead, () -> new Authenticated(authenticated.resolve(serverAttemptId)));
             }
             require(!hasAuthenticatedContext(presentation));
-            var grant = capabilities.resolve(target, () -> presentation);
-            requireMatchingBinding(serverAttemptId, grant);
-            return new Guest(grant.subject(), grant.target());
+            return inReadCommitted(guestRead, () -> {
+                var grant = capabilities.resolve(target, () -> presentation);
+                requireMatchingBinding(serverAttemptId, grant);
+                return new Guest(grant.subject(), grant.target());
+            });
         });
+    }
+
+    private static <T> T inReadCommitted(TransactionTemplate transaction, Supplier<T> work) {
+        AttemptTransactions.requireCompatible(transaction.getTransactionManager(), !transaction.isReadOnly());
+        return transaction.execute(status -> work.get());
     }
 
     private static Presentation presentation(GuestCredentialTransport transport) {
@@ -123,7 +143,10 @@ public class ParticipantSubjectResolverImpl implements ParticipantSubjectResolve
                     ? UNAVAILABLE : DENIED);
         } catch (SubjectResolutionException failure) {
             throw rejected(failure.reason() == SubjectResolutionException.Reason.UNAVAILABLE ? UNAVAILABLE : DENIED);
-        } catch (DatabaseConflictException failure) {
+        } catch (AttemptTransactionException failure) {
+            observe("invalid_transaction");
+            throw failure;
+        } catch (DatabaseConflictException | TransactionException failure) {
             throw rejected(UNAVAILABLE);
         }
     }

@@ -2,11 +2,16 @@ package uk.gegc.quizmaker.features.attempt.subject;
 
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.security.authentication.AnonymousAuthenticationToken;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.SimpleTransactionStatus;
 import uk.gegc.quizmaker.features.attempt.application.AttemptSubjectService;
 import uk.gegc.quizmaker.features.attempt.application.GuestCapabilityService;
 import uk.gegc.quizmaker.features.attempt.application.GuestCredentialTransport;
@@ -51,9 +56,15 @@ class ParticipantSubjectResolverTest {
     private final GuestCapabilityService capabilities = mock(GuestCapabilityService.class);
     private final AttemptSubjectService subjects = mock(AttemptSubjectService.class);
     private final AuthenticatedUserLookup users = mock(AuthenticatedUserLookup.class);
+    private final PlatformTransactionManager transactions = mock(PlatformTransactionManager.class);
     private final SimpleMeterRegistry metrics = new SimpleMeterRegistry();
     private final ParticipantSubjectResolver resolver = new ParticipantSubjectResolverImpl(
-            capabilities, subjects, new AuthenticatedSubjectResolverImpl(users, metrics), metrics);
+            capabilities, subjects, new AuthenticatedSubjectResolverImpl(users, metrics), transactions, metrics);
+
+    @BeforeEach
+    void initializeTransactions() {
+        when(transactions.getTransaction(any())).thenAnswer(call -> new SimpleTransactionStatus());
+    }
 
     @AfterEach
     void clearContext() {
@@ -73,6 +84,7 @@ class ParticipantSubjectResolverTest {
         assertThat(result.toString()).doesNotContain(user.toString(), execution.id().toString());
         verify(users).findActiveUserId("alice");
         verifyNoInteractions(capabilities, subjects);
+        assertOwnedTransaction(true);
     }
 
     @Test
@@ -111,6 +123,7 @@ class ParticipantSubjectResolverTest {
         verify(transport).current();
         verifyNoInteractions(users);
         assertThat(outcomes("resolved")).isOne();
+        assertOwnedTransaction(false);
     }
 
     @Test
@@ -167,6 +180,14 @@ class ParticipantSubjectResolverTest {
 
     private GuestAttemptSubject binding(Subject guest, Resource boundResource) {
         return new GuestAttemptSubject(execution.id(), 1, guest, grant.entryId(), boundResource, expires);
+    }
+
+    private void assertOwnedTransaction(boolean readOnly) {
+        var definition = ArgumentCaptor.forClass(TransactionDefinition.class);
+        verify(transactions).getTransaction(definition.capture());
+        assertThat(definition.getValue().getIsolationLevel()).isEqualTo(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        assertThat(definition.getValue().getPropagationBehavior()).isEqualTo(TransactionDefinition.PROPAGATION_REQUIRED);
+        assertThat(definition.getValue().isReadOnly()).isEqualTo(readOnly);
     }
 
     private Presentation guest() {

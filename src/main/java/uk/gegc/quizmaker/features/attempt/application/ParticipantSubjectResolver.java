@@ -7,7 +7,13 @@ import uk.gegc.quizmaker.features.attempt.domain.model.subject.AttemptSubject;
 
 import java.util.UUID;
 
-/** Current online identity evidence. Consumers own authorization, writes and disclosure. */
+/**
+ * Current online identity evidence. Standalone calls own READ_COMMITTED transactions. Participating
+ * callers must use that isolation. Guest resolution requires a writable transaction for the
+ * capability locks. Signed-in resolution supports read-only callers. Invalid composition raises
+ * {@link uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactionException}.
+ * Consumers own authorization, writes and disclosure.
+ */
 public interface ParticipantSubjectResolver {
     /** Resolves issued START credentials for a server-established resource before an attempt exists. */
     Guest resolveGuestStart(Resource resource, GuestCredentialTransport transport);

@@ -17,6 +17,7 @@ import java.util.concurrent.*;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 import org.springframework.aop.framework.ProxyFactory;
@@ -28,6 +29,7 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
 import org.springframework.transaction.interceptor.TransactionInterceptor;
 import org.springframework.transaction.support.TransactionTemplate;
+import uk.gegc.quizmaker.features.attempt.application.AttemptSubjectService;
 import uk.gegc.quizmaker.features.attempt.application.AuthenticatedSubjectResolver;
 import uk.gegc.quizmaker.features.attempt.application.GuestAttemptSubjectService;
 import uk.gegc.quizmaker.features.attempt.application.GuestCapabilityService;
@@ -40,6 +42,7 @@ import uk.gegc.quizmaker.features.attempt.application.impl.AttemptSubjectService
 import uk.gegc.quizmaker.features.attempt.application.impl.GuestAttemptSubjectServiceImpl;
 import uk.gegc.quizmaker.features.attempt.application.impl.GuestCapabilityServiceImpl;
 import uk.gegc.quizmaker.features.attempt.application.impl.ParticipantSubjectResolverImpl;
+import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactionException;
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions;
 import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccessException;
@@ -58,7 +61,7 @@ import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcLegacyGuestPracti
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.*;
-import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestCredential.Kind.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.subject.AttemptSubjectException.Reason.*;
 
@@ -271,6 +274,54 @@ class GuestCapabilityMySqlIntegrationTest {
         assertThat(firstUse(executionGrant)).isNull();
         assertThat(firstUse(rotatedGrant)).isNull();
         assertThat(firstUse(resultGrant)).isNull();
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "READ_COMMITTED,false,",
+            "READ_COMMITTED,true,READ_ONLY",
+            "REPEATABLE_READ,false,INCOMPATIBLE_ISOLATION",
+            "DEFAULT,false,INCOMPATIBLE_ISOLATION"
+    })
+    void guestResolutionRequiresWritableReadCommittedBeforeCapabilityOrBindingReads(
+            String isolation, boolean readOnly, AttemptTransactionException.Reason rejected) {
+        var entry = issue(exam, EntryMode.EXAM_SHARED);
+        var admission = GuestCredential.generate(ACCESS);
+        var grant = service.exchange(exam, entry.credential(), UUID.randomUUID(), admission);
+        var attempt = UUID.randomUUID();
+        var bindings = guestSubjects(service);
+        tx.executeWithoutResult(status -> bindings.bindOrReplay(attempt, exam, web(admission)));
+        var target = new Target(exam, Scope.REVIEW, UUID.randomUUID());
+        var review = GuestCredential.generate(ACCESS);
+        var reviewGrant = service.issueAccess(grant.id(), grant.subject(), target, INITIAL.plusSeconds(60), review);
+        var observedCapabilities = spy(service);
+        var observedSubjects = spy(attemptSubjects());
+        var resolver = participantSubjects(observedCapabilities, observedSubjects);
+        var outer = new TransactionTemplate(manager);
+        outer.setIsolationLevelName("ISOLATION_" + isolation);
+        outer.setReadOnly(readOnly);
+
+        outer.executeWithoutResult(status -> {
+            assertThat(sql.queryForObject("SELECT @@transaction_isolation", String.class))
+                    .isEqualTo(isolation.equals("READ_COMMITTED") ? "READ-COMMITTED" : "REPEATABLE-READ");
+            if (rejected == null) {
+                assertThat(resolver.resolveGuestStart(exam, web(admission)))
+                        .isEqualTo(new Guest(grant.subject(), Target.start(exam)));
+                assertThat(resolver.resolveAttempt(attempt, target, web(review)))
+                        .isEqualTo(new Guest(grant.subject(), target));
+                verify(observedCapabilities).resolve(eq(Target.start(exam)), any());
+                verify(observedCapabilities).resolve(eq(target), any());
+                verify(observedSubjects).read(attempt);
+            } else {
+                rejectTransaction(rejected, () -> resolver.resolveGuestStart(exam, web(admission)));
+                rejectTransaction(rejected, () -> resolver.resolveAttempt(attempt, target, web(review)));
+                verifyNoInteractions(observedCapabilities, observedSubjects);
+                assertThat(status.isRollbackOnly()).isFalse();
+            }
+        });
+
+        assertThat(firstUse(reviewGrant)).isNull();
+        assertThat(count("attempt_participant_subject")).isOne();
     }
 
     @ParameterizedTest
@@ -1043,10 +1094,14 @@ class GuestCapabilityMySqlIntegrationTest {
     }
 
     private ParticipantSubjectResolver participantSubjects() {
-        return new ParticipantSubjectResolverImpl(service, attemptSubjects(),
+        return participantSubjects(service, attemptSubjects());
+    }
+
+    private ParticipantSubjectResolver participantSubjects(GuestCapabilityService capabilities, AttemptSubjectService subjects) {
+        return new ParticipantSubjectResolverImpl(capabilities, subjects,
                 mock(AuthenticatedSubjectResolver.class, invocation -> {
                     throw new AssertionError("Guest evidence must not use authenticated resolution");
-                }), metrics);
+                }), manager, metrics);
     }
 
     private AttemptSubjectRepository subjectRepository() {
@@ -1100,6 +1155,11 @@ class GuestCapabilityMySqlIntegrationTest {
         assertThatThrownBy(action::run).isInstanceOfSatisfying(ParticipantResolutionException.class,
                 failure -> assertThat(failure.reason()).isEqualTo(ParticipantResolutionException.Reason.DENIED))
                 .hasMessage("Participant unavailable").hasNoCause();
+    }
+
+    private static void rejectTransaction(AttemptTransactionException.Reason reason, Runnable action) {
+        assertThatThrownBy(action::run).isInstanceOfSatisfying(AttemptTransactionException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(reason)).hasNoCause();
     }
 
     private static int count(String table) {

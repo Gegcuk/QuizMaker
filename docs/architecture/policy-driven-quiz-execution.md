@@ -3426,6 +3426,14 @@ binding. A result contains only the typed identity and, for a guest, the validat
 retained admission expiry is historical evidence. Independent execution, result and review
 credentials use their own current validity checks under #611.
 
+Resolution follows the [#905 transaction contract](decision-register.md#v2-read-committed).
+A standalone signed-in resolution owns a read-only READ COMMITTED transaction. Guest resolution
+owns a writable READ COMMITTED transaction because #611 locks capability rows, and the guest
+binding read joins that transaction. Both paths validate existing transactions before identity
+SQL and propagate the typed transaction error for incompatible or unresolved isolation. Guests
+also reject read-only callers before reaching #611. #626 must account for those locks when composing
+guest access with the currently read-only participant-view and delivery transactions.
+
 Every request needs current evidence. Both entry points read without marking first use or persisting
 a binding. A caller that needs authority through commit must still use the owning transactional
 access boundary. Attempt eligibility, execution and disclosure remain the responsibility of their

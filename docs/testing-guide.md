@@ -6,7 +6,7 @@
 python3 -B tools/agent/verify.py test ParticipantSubjectResolverTest \
   GuestCapabilityMySqlIntegrationTest GuestCredentialTest AttemptSubjectMySqlIntegrationTest \
   AuthenticatedSubjectResolverTest AuthenticatedSubjectResolverMySqlIntegrationTest \
-  AuthenticatedSubjectResolverWiringTest
+  AuthenticatedSubjectResolverWiringTest AttemptTransactionsTest
 ```
 
 The MySQL fixture resolves already issued START credentials for practice and exams through either
@@ -19,6 +19,13 @@ use indexed scalar JDBC projections. Unit tests cover a single transport read, a
 registered identities, current signed-in resolution, dependency outages, safe failure messages
 and bounded metrics. The contract is internal; public HTTP and Postman checks belong to the
 consuming operations.
+
+The #905 regressions exercise writable and read-only READ COMMITTED, explicit REPEATABLE READ,
+and DEFAULT on a REPEATABLE READ server. Guest START and attempt resolution both require writable
+READ COMMITTED. The authenticated fixture takes a snapshot of an inactive account, commits
+reactivation on another connection, and then invokes the resolver. READ COMMITTED sees the
+committed account, while the incompatible callers receive the typed transaction error with
+zero identity SQL. A standalone lookup after the rejected call resolves the same account.
 
 ## Scoped guest access (#611)
 
