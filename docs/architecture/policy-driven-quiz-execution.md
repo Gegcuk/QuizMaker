@@ -3407,6 +3407,44 @@ can remain as evidence after admission ends and grants no offline permission. #1
 the original expiry and retained scope to apply A30 and reconcile restored records before
 guest activation. The #623 adapter owns the first public start integration.
 
+### Guest participant resolution (#625)
+
+`ParticipantSubjectResolver` accepts dedicated guest transport evidence from a trusted online caller.
+The adapter supplies at most one guest cookie or one native header and must reject repeated values
+before adapting them. The resolver snapshots the presentation once. A guest credential together
+with authenticated request context or an authenticated Spring principal receives the same denial
+as other ambiguous evidence. D15 allows only an explicitly approved association; the resolver
+supports guest and signed-in identities separately. For ordinary signed-in attempt resolution
+with no guest evidence, it delegates to `AuthenticatedSubjectResolver`.
+
+`resolveGuestStart` checks an already issued START credential through #611 for the precise
+quiz/revision or assignment/publication before an attempt exists. `resolveAttempt` checks the
+exact supplied operation and target and matches the current grant's pseudonym, entry and resource
+to the V228 guest binding on that attempt. The caller establishes the attempt associated with a
+result or review target from server-owned facts. A legacy or unbound slot cannot stand in for that
+binding. A result contains only the typed identity and, for a guest, the validated target. The
+retained admission expiry is historical evidence. Independent execution, result and review
+credentials use their own current validity checks under #611.
+
+Resolution follows the [#905 transaction contract](decision-register.md#v2-read-committed).
+A standalone signed-in resolution owns a read-only READ COMMITTED transaction. Guest resolution
+owns a writable READ COMMITTED transaction because #611 locks capability rows, and the guest
+binding read joins that transaction. Both paths validate existing transactions before identity
+SQL and propagate the typed transaction error for incompatible or unresolved isolation. Guests
+also reject read-only callers before reaching #611. #626 must account for those locks when composing
+guest access with the currently read-only participant-view and delivery transactions.
+If completion of a transaction owned by the resolver fails, including loss of a commit
+acknowledgement or failure during rollback, the resolver reports `UNAVAILABLE` and records
+one unavailable outcome. The caller receives the bounded resolution failure without JDBC
+diagnostics or a resolved identity.
+
+Every request needs current evidence. Both entry points read without marking first use or persisting
+a binding. A caller that needs authority through commit must still use the owning transactional
+access boundary. Attempt eligibility, execution and disclosure remain the responsibility of their
+owners. #801 consumes pre-attempt resolution for the public exchange and #626 owns the operation
+access boundary. Guest resolution provides no enduring or offline authority. Credential and binding
+denials are non-enumerating, while dependency outages raise a bounded unavailable outcome.
+
 ### Authenticated subject resolution (#536)
 
 `AuthenticatedSubjectResolver` is an internal application interface returning the existing

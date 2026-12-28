@@ -5,6 +5,8 @@ import org.flywaydb.core.Flyway;
 import org.hibernate.SessionFactory;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.data.jpa.repository.support.JpaRepositoryFactory;
@@ -12,7 +14,6 @@ import org.springframework.data.repository.core.support.RepositoryComposition.Re
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
-import org.springframework.orm.jpa.JpaTransactionManager;
 import org.springframework.orm.jpa.LocalContainerEntityManagerFactoryBean;
 import org.springframework.orm.jpa.SharedEntityManagerCreator;
 import org.springframework.orm.jpa.persistenceunit.PersistenceManagedTypes;
@@ -22,8 +23,27 @@ import org.springframework.transaction.annotation.AnnotationTransactionAttribute
 import org.springframework.transaction.interceptor.TransactionInterceptor;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
+import uk.gegc.quizmaker.features.attempt.application.AttemptSubjectService;
 import uk.gegc.quizmaker.features.attempt.application.AuthenticatedSubjectResolver;
+import uk.gegc.quizmaker.features.attempt.application.GuestCapabilityService;
+import uk.gegc.quizmaker.features.attempt.application.GuestCredentialTransport.Presentation;
+import uk.gegc.quizmaker.features.attempt.application.LegacyGuestPracticeLink;
+import uk.gegc.quizmaker.features.attempt.application.ParticipantSubjectResolver.Authenticated;
+import uk.gegc.quizmaker.features.attempt.application.ParticipantSubjectResolver.Guest;
 import uk.gegc.quizmaker.features.attempt.application.impl.AuthenticatedSubjectResolverImpl;
+import uk.gegc.quizmaker.features.attempt.application.impl.GuestCapabilityServiceImpl;
+import uk.gegc.quizmaker.features.attempt.application.impl.ParticipantSubjectResolverImpl;
+import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactionException;
+import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess.EntryMode;
+import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess.Family;
+import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess.Resource;
+import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess.Scope;
+import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess.Target;
+import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestCredential;
+import uk.gegc.quizmaker.features.attempt.domain.model.subject.AttemptSubject;
+import uk.gegc.quizmaker.features.attempt.domain.model.subject.ParticipantResolutionException;
+import uk.gegc.quizmaker.features.attempt.domain.repository.GuestCapabilityRepository;
+import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcGuestCapabilityRepository;
 import uk.gegc.quizmaker.features.auth.infra.security.UserDetailsServiceImpl;
 import uk.gegc.quizmaker.features.user.application.AuthenticatedUserLookup;
 import uk.gegc.quizmaker.features.user.application.impl.AuthenticatedUserLookupImpl;
@@ -32,13 +52,28 @@ import uk.gegc.quizmaker.features.user.domain.model.Role;
 import uk.gegc.quizmaker.features.user.domain.model.User;
 import uk.gegc.quizmaker.features.user.domain.repository.AuthenticatedUserIdentityQueriesImpl;
 import uk.gegc.quizmaker.features.user.domain.repository.UserRepository;
+import uk.gegc.quizmaker.shared.transaction.SafeJpaTransactionManager;
 
+import java.sql.SQLNonTransientConnectionException;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactionException.Reason.INCOMPATIBLE_ISOLATION;
+import static uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestCredential.Kind.ACCESS;
+import static uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestCredential.Kind.ENTRY;
+import static uk.gegc.quizmaker.features.attempt.domain.model.subject.ParticipantResolutionException.Reason.DENIED;
+import static uk.gegc.quizmaker.features.attempt.domain.model.subject.ParticipantResolutionException.Reason.UNAVAILABLE;
 import static uk.gegc.quizmaker.features.attempt.domain.model.subject.SubjectResolutionException.Reason.INVALID;
 import static uk.gegc.quizmaker.features.attempt.subject.AuthenticatedSubjectResolverTest.*;
 
@@ -47,8 +82,10 @@ import static uk.gegc.quizmaker.features.attempt.subject.AuthenticatedSubjectRes
 class AuthenticatedSubjectResolverMySqlIntegrationTest {
     private static JdbcTemplate admin;
     private static JdbcTemplate sql;
+    private static SubjectDataSource source;
     private static String catalog;
     private static LocalContainerEntityManagerFactoryBean factory;
+    private static SafeJpaTransactionManager transactions;
     private static UserRepository users;
     private static AuthenticatedUserLookup lookup;
     private static SessionFactory sessions;
@@ -67,7 +104,7 @@ class AuthenticatedSubjectResolverMySqlIntegrationTest {
         admin = new JdbcTemplate(new DriverManagerDataSource(base + options, user, password));
         catalog = "quizmaker_536_" + UUID.randomUUID().toString().replace("-", "");
         admin.execute("CREATE DATABASE " + catalog + " CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci");
-        var source = new DriverManagerDataSource(base + catalog + options, user, password);
+        source = new SubjectDataSource(new DriverManagerDataSource(base + catalog + options, user, password));
         sql = new JdbcTemplate(source);
         Flyway.configure().dataSource(source).locations("classpath:db/migration").load().migrate();
         factory = new LocalContainerEntityManagerFactoryBean();
@@ -78,6 +115,9 @@ class AuthenticatedSubjectResolverMySqlIntegrationTest {
         factory.setJpaPropertyMap(Map.of("hibernate.hbm2ddl.auto", "validate", "hibernate.generate_statistics", "true"));
         factory.afterPropertiesSet();
         var entityManagers = factory.getObject();
+        transactions = new SafeJpaTransactionManager();
+        transactions.setEntityManagerFactory(entityManagers);
+        transactions.afterPropertiesSet();
         sessions = entityManagers.unwrap(SessionFactory.class);
         var identitySql = new JdbcTemplate(source) {
             @Override
@@ -90,7 +130,7 @@ class AuthenticatedSubjectResolverMySqlIntegrationTest {
         users = new JpaRepositoryFactory(SharedEntityManagerCreator.createSharedEntityManager(entityManagers))
                 .getRepository(UserRepository.class, identityQueries);
         var proxy = new ProxyFactory(new AuthenticatedUserLookupImpl(users));
-        proxy.addAdvice(new TransactionInterceptor(new JpaTransactionManager(entityManagers), new AnnotationTransactionAttributeSource()));
+        proxy.addAdvice(new TransactionInterceptor(transactions, new AnnotationTransactionAttributeSource()));
         lookup = (AuthenticatedUserLookup) proxy.getProxy();
     }
 
@@ -109,6 +149,7 @@ class AuthenticatedSubjectResolverMySqlIntegrationTest {
     @AfterEach
     void clearContext() {
         SecurityContextHolder.clearContext();
+        source.reset();
         metrics.close();
     }
 
@@ -146,6 +187,149 @@ class AuthenticatedSubjectResolverMySqlIntegrationTest {
         assertThat(count("attempt_participant_subject")).isZero();
     }
 
+    @ParameterizedTest
+    @CsvSource({"READ_COMMITTED,false", "READ_COMMITTED,true", "REPEATABLE_READ,false", "DEFAULT,false"})
+    void participantResolutionReadsCommittedReactivationOrRejectsTheOldSnapshotBeforeIdentitySql(
+            String isolation, boolean readOnly) {
+        var fixture = user(false, false);
+        authenticate(token(principal(fixture.name())));
+        var attempt = UUID.randomUUID();
+        var target = new Target(new Resource(Family.EXAM, UUID.randomUUID(), UUID.randomUUID()), Scope.EXECUTE, attempt);
+        var capabilities = mock(GuestCapabilityService.class);
+        var subjects = mock(AttemptSubjectService.class);
+        var participant = new ParticipantSubjectResolverImpl(capabilities, subjects, resolver, transactions, metrics);
+        var expected = new Authenticated(AttemptSubject.authenticated(attempt, fixture.id()));
+        var outer = new TransactionTemplate(transactions);
+        outer.setIsolationLevelName("ISOLATION_" + isolation);
+        outer.setReadOnly(readOnly);
+        var update = new TransactionTemplate(transactions);
+        update.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        boolean readCommitted = isolation.equals("READ_COMMITTED");
+
+        outer.executeWithoutResult(status -> {
+            assertThat(sql.queryForObject("SELECT @@transaction_isolation", String.class))
+                    .isEqualTo(readCommitted ? "READ-COMMITTED" : "REPEATABLE-READ");
+            String activeQuery = "SELECT is_active FROM users WHERE user_id=UUID_TO_BIN(?)";
+            assertThat(sql.queryForObject(activeQuery, Boolean.class, fixture.id().toString())).isFalse();
+            update.executeWithoutResult(write -> assertThat(sql.update(
+                    "UPDATE users SET is_active=TRUE WHERE user_id=UUID_TO_BIN(?)", fixture.id().toString())).isOne());
+            assertThat(sql.queryForObject(activeQuery, Boolean.class, fixture.id().toString())).isEqualTo(readCommitted);
+            identityStatements.clear();
+
+            if (readCommitted) {
+                assertThat(participant.resolveAttempt(attempt, target, () -> new Presentation(null, null, true)))
+                        .isEqualTo(expected);
+                assertThat(identityStatements).hasSize(1);
+            } else {
+                assertThatThrownBy(() -> participant.resolveAttempt(attempt, target,
+                        () -> new Presentation(null, null, true)))
+                        .isInstanceOfSatisfying(AttemptTransactionException.class,
+                                failure -> assertThat(failure.reason()).isEqualTo(INCOMPATIBLE_ISOLATION))
+                        .hasNoCause();
+                assertThat(identityStatements).isEmpty();
+                assertThat(status.isRollbackOnly()).isFalse();
+            }
+        });
+
+        identityStatements.clear();
+        assertThat(participant.resolveAttempt(attempt, target, () -> new Presentation(null, null, true)))
+                .isEqualTo(expected);
+        assertThat(identityStatements).hasSize(1);
+        verifyNoInteractions(capabilities, subjects);
+    }
+
+    @ParameterizedTest
+    @EnumSource(CompletionFault.class)
+    void guestResolutionReportsUnavailableWhenTransactionCompletionLosesTheConnection(CompletionFault fault) {
+        var clock = Clock.fixed(Instant.parse("2026-12-27T12:00:00Z"), ZoneOffset.UTC);
+        var proxy = new ProxyFactory(new JdbcGuestCapabilityRepository(sql));
+        proxy.addAdvice(new TransactionInterceptor(transactions, new AnnotationTransactionAttributeSource()));
+        var capabilities = new GuestCapabilityServiceImpl((GuestCapabilityRepository) proxy.getProxy(),
+                mock(LegacyGuestPracticeLink.class), clock, transactions, metrics);
+        var participant = new ParticipantSubjectResolverImpl(
+                capabilities, mock(AttemptSubjectService.class), resolver, transactions, metrics);
+        var resource = new Resource(Family.PRACTICE, UUID.randomUUID(), UUID.randomUUID());
+        var invitation = GuestCredential.generate(ENTRY);
+        var credential = GuestCredential.generate(ACCESS);
+        capabilities.issueEntry(resource, EntryMode.PRACTICE_SHARED,
+                clock.instant().plus(Duration.ofMinutes(10)), null, invitation);
+        var grant = capabilities.exchange(resource, invitation, UUID.randomUUID(), credential);
+        Supplier<Guest> valid = () -> participant.resolveGuestStart(resource,
+                () -> new Presentation(credential.valueForTransport(), null, false));
+        Runnable challenged = valid::get;
+        if (fault == CompletionFault.BEFORE_ROLLBACK) {
+            var unknown = GuestCredential.generate(ACCESS);
+            challenged = () -> participant.resolveGuestStart(resource,
+                    () -> new Presentation(unknown.valueForTransport(), null, false));
+            assertThatThrownBy(challenged::run).isInstanceOfSatisfying(ParticipantResolutionException.class,
+                    failure -> assertThat(failure.reason()).isEqualTo(DENIED));
+        }
+
+        assertUnavailableAtCompletion(fault, "FROM guest_access_capabilities", challenged);
+
+        assertThat(valid.get()).isEqualTo(new Guest(grant.subject(), Target.start(resource)));
+        assertThat(sql.queryForObject("""
+                SELECT COUNT(*) FROM guest_access_capabilities
+                WHERE id=UUID_TO_BIN(?) AND first_used_at IS NOT NULL
+                """, Long.class, grant.id().toString())).isZero();
+        assertThat(count("attempt_participant_subject")).isZero();
+    }
+
+    @Test
+    void signedInResolutionReportsUnavailableWhenReadOnlyCommitLosesTheConnection() {
+        var fixture = user(true, false);
+        authenticate(token(new UserDetailsServiceImpl(users).loadUserByUsername(fixture.name())));
+        var attempt = UUID.randomUUID();
+        var target = new Target(new Resource(Family.EXAM, UUID.randomUUID(), UUID.randomUUID()), Scope.EXECUTE, attempt);
+        var participant = new ParticipantSubjectResolverImpl(
+                mock(GuestCapabilityService.class), mock(AttemptSubjectService.class), resolver, transactions, metrics);
+        var transport = new Presentation(null, null, true);
+
+        assertUnavailableAtCompletion(CompletionFault.BEFORE_COMMIT, "FROM users WHERE username=",
+                () -> participant.resolveAttempt(attempt, target, () -> transport));
+
+        assertThat(participant.resolveAttempt(attempt, target, () -> transport))
+                .isEqualTo(new Authenticated(AttemptSubject.authenticated(attempt, fixture.id())));
+    }
+
+    private void assertUnavailableAtCompletion(CompletionFault fault, String reachedSql, Runnable resolve) {
+        var reached = new AtomicBoolean();
+        source.reset();
+        fault.install(source, connection -> {
+            if (reached.compareAndSet(false, true)) {
+                assertThat(source.selects).anyMatch(statement -> statement.contains(reachedSql));
+                throw new SQLNonTransientConnectionException("synthetic completion fault", "08S01");
+            }
+        });
+        Throwable failure;
+        try {
+            failure = catchThrowable(resolve::run);
+        } finally {
+            source.reset();
+        }
+        assertThat(reached).as("the JDBC completion hook must run after the real read").isTrue();
+        assertThat(failure).isInstanceOfSatisfying(ParticipantResolutionException.class,
+                        unavailable -> assertThat(unavailable.reason()).isEqualTo(UNAVAILABLE))
+                .hasMessage("Participant unavailable").hasNoCause()
+                .satisfies(unavailable -> assertThat(unavailable.getSuppressed()).isEmpty());
+        assertThat(metrics.get("quizmaker.attempt.participant.resolution").tag("outcome", "unavailable")
+                .counter().count()).isOne();
+        assertThat(metrics.find("quizmaker.attempt.participant.resolution").tag("outcome", "resolved").counter())
+                .isNull();
+    }
+
+    private enum CompletionFault {
+        BEFORE_COMMIT, AFTER_COMMIT, BEFORE_ROLLBACK;
+
+        void install(SubjectDataSource source, SubjectDataSource.CompletionHook hook) {
+            switch (this) {
+                case BEFORE_COMMIT -> source.beforeCommit = hook;
+                case AFTER_COMMIT -> source.afterCommit = hook;
+                case BEFORE_ROLLBACK -> source.beforeRollback = hook;
+            }
+        }
+    }
+
     @Test
     void inactiveDeletedMissingAndReservedSentinelHaveNoEligibleIdentity() {
         var inactive = user(false, false);
@@ -179,7 +363,7 @@ class AuthenticatedSubjectResolverMySqlIntegrationTest {
             }
         };
         if (locking) {
-            var transaction = new TransactionTemplate(new JpaTransactionManager(factory.getObject()));
+            var transaction = new TransactionTemplate(transactions);
             transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
             transaction.executeWithoutResult(status -> read.run());
         } else read.run();
