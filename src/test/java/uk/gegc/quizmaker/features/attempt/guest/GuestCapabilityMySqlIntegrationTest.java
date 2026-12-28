@@ -349,6 +349,46 @@ class GuestCapabilityMySqlIntegrationTest {
         assertThat(count("guest_access_capabilities")).isEqualTo(1);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void parallelLegacyAdaptationAndExchangeCommitInTheirCallerTransactions(boolean mappingExists) throws Exception {
+        var practice = new Resource(Family.PRACTICE, UUID.randomUUID(), UUID.randomUUID());
+        var link = legacyLink(practice, false);
+        var expires = INITIAL.plusSeconds(600);
+        if (mappingExists) service.issueLegacyEntry(practice, link, expires);
+
+        record Exchanges(Grant first, Future<Grant> second) { }
+        var firstKey = UUID.randomUUID();
+        var secondKey = UUID.randomUUID();
+        var firstAccess = GuestCredential.generate(ACCESS);
+        var secondAccess = GuestCredential.generate(ACCESS);
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var result = tx.execute(status -> {
+                var entry = service.issueLegacyEntry(practice, link, expires);
+                var second = pool.submit(() -> tx.execute(peer -> {
+                    assertThat(service.issueLegacyEntry(practice, link, expires)).isEqualTo(entry);
+                    return service.exchangeLegacy(practice, link, secondKey, secondAccess);
+                }));
+
+                // The peer reaches a real entry row lock before the first transaction exchanges.
+                checked(() -> awaitWaiter("guest_entry_capabilities", second));
+                var first = service.exchangeLegacy(practice, link, firstKey, firstAccess);
+                return new Exchanges(first, second);
+            });
+            var second = result.second().get(10, SECONDS);
+            assertThat(second.entryId()).isEqualTo(result.first().entryId());
+            assertThat(second.subject()).isNotEqualTo(result.first().subject());
+            assertThat(service.exchangeLegacy(practice, link, firstKey, firstAccess)).isEqualTo(result.first());
+            assertThat(service.exchangeLegacy(practice, link, secondKey, secondAccess)).isEqualTo(second);
+            assertThat(count("guest_entry_capabilities")).isOne();
+            assertThat(count("guest_access_capabilities")).isEqualTo(2);
+        } finally {
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(10, SECONDS)).isTrue();
+        }
+    }
+
     private static UUID legacyLink(Resource practice, boolean oneTime) {
         var id = UUID.randomUUID();
         sql.update("INSERT INTO share_links VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), 'QUIZ_VIEW', ?, NULL, NULL)",

@@ -22,7 +22,6 @@ public interface GuestCapabilityRepository {
     void insertLegacyEntryIfMissing(Entry entry, Instant now);
     Optional<EntryRow> shareEntry(UUID id);
     Optional<EntryRow> lockEntry(UUID id);
-    Optional<EntryRow> findLegacyEntry(UUID linkId);
     Optional<EntryRow> lockLegacyEntry(UUID linkId);
     Optional<EntryRow> lockEntry(Fingerprint fingerprint);
     void closeEntry(UUID id, Instant now);

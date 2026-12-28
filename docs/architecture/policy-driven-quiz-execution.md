@@ -3373,7 +3373,10 @@ bearer before each invocation and passes the trusted link ID to the internal exc
 restart the adapter can reuse the existing mapping within its captured window. An exact exchange
 reconciles with its original replacement credential and command ID. A fresh exchange of an active
 reusable link uses a fresh command ID and prepared access credential and yields a separate guest.
-Personal-mode consumption remains attached to the mapping. The service rechecks the current
+Personal-mode consumption remains attached to the mapping.
+Mapping preparation and exchange can share one writable READ COMMITTED transaction. Existing
+mappings are locked exclusively from the first read, serializing competing exchanges of the same
+link without a lock upgrade. Starts retain shared entry locks. The service rechecks the current
 legacy link under a shared lock before exchange or admission. Historical attempts that use the
 anonymous sentinel stay in the legacy inventory. Route ownership remains with #623. Public exchange and
 throttling belong to #801, typed attempt subject persistence to #624, and participant access to

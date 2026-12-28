@@ -73,26 +73,22 @@ public class GuestCapabilityServiceImpl implements GuestCapabilityService {
     @Override public Entry issueLegacyEntry(Resource practice, UUID trustedLinkId, Instant expiresAt) {
         return execute("issue_legacy", () -> {
             require(trustedLinkId != null, DENIED);
-            // The usual path finds the immutable link mapping before locking either authority row.
-            var found = repository.findLegacyEntry(trustedLinkId).orElse(null);
-            if (found != null) return existingLegacy(found.entry().id(), practice, expiresAt);
-
-            var evidence = legacy.lock(trustedLinkId, practice);
-            var now = now();
             var expires = time(expiresAt);
-            validateEntryLifetime(evidence.mode(), expires, evidence.legacyExpiresAt(), now);
-            repository.insertLegacyEntryIfMissing(new Entry(UUID.randomUUID(), practice, evidence.mode(),
-                    expires, trustedLinkId), now);
-            var stored = repository.findLegacyEntry(trustedLinkId).orElseThrow(GuestCapabilityServiceImpl::denied);
-            return existingLegacy(stored.entry().id(), practice, expiresAt);
+            // A caller can exchange in this same transaction. Lock the mapping exclusively
+            // from the first read so concurrent callers never upgrade shared entry locks.
+            var row = repository.lockLegacyEntry(trustedLinkId).orElse(null);
+            if (row == null) {
+                var evidence = legacy.lock(trustedLinkId, practice);
+                var now = now();
+                validateEntryLifetime(evidence.mode(), expires, evidence.legacyExpiresAt(), now);
+                repository.insertLegacyEntryIfMissing(new Entry(UUID.randomUUID(), practice, evidence.mode(),
+                        expires, trustedLinkId), now);
+                row = repository.lockLegacyEntry(trustedLinkId).orElseThrow(GuestCapabilityServiceImpl::denied);
+            }
+            activeEntry(row, practice);
+            require(row.entry().expiresAt().equals(expires), CONFLICT);
+            return row.entry();
         });
-    }
-
-    private Entry existingLegacy(UUID entryId, Resource practice, Instant expiresAt) {
-        var row = repository.shareEntry(entryId).orElseThrow(GuestCapabilityServiceImpl::denied);
-        activeEntry(row, practice);
-        require(row.entry().expiresAt().equals(time(expiresAt)), CONFLICT);
-        return row.entry();
     }
 
     private static void validateEntryLifetime(EntryMode mode, Instant expires, Instant deadline, Instant now) {

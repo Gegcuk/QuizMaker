@@ -74,10 +74,6 @@ public class JdbcGuestCapabilityRepository implements GuestCapabilityRepository 
         return one(ENTRY + "WHERE id=UUID_TO_BIN(?) FOR SHARE", JdbcGuestCapabilityRepository::entry, id);
     }
 
-    @Override public Optional<EntryRow> findLegacyEntry(UUID linkId) {
-        return one(ENTRY + "WHERE legacy_link_id=UUID_TO_BIN(?)", JdbcGuestCapabilityRepository::entry, linkId);
-    }
-
     @Override public Optional<EntryRow> lockLegacyEntry(UUID linkId) {
         return one(ENTRY + "WHERE legacy_link_id=UUID_TO_BIN(?) FOR UPDATE", JdbcGuestCapabilityRepository::entry, linkId);
     }

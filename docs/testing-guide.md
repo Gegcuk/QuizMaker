@@ -19,8 +19,10 @@ entry row-lock waits in both use/withdrawal orders, a second start on the same s
 while the first transaction holds its lock, and an independent exchange while a contender
 waits. Multiple rotations preserve the original seven-day boundary and a rolled-back first use
 leaves no timestamp. Reusable and one-time legacy mappings both reconcile after service
-reconstruction with the original exchange receipt. A synthetic trigger reaches a write between the new credential and personal invitation
-consumption. A fresh connection checks rollback before exact retry. First use commits with the
+reconstruction with the original exchange receipt. With both existing and newly created legacy
+mappings, each of two callers prepares and exchanges inside its own READ COMMITTED transaction.
+One caller waits on the mapping and both commit distinct grants under one entry. A synthetic
+trigger reaches a write between the new credential and personal invitation consumption. A fresh connection checks rollback before exact retry. First use commits with the
 protected caller effect. The production repository uses scalar JDBC projections, so there is no
 JPA relationship loading to measure. Existing shared-link HTTP tests still cover the legacy success
 contract. Public guest HTTP and Postman checks belong to the integration issues.

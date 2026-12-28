@@ -11,7 +11,10 @@ public interface GuestCapabilityService {
     Entry issueEntry(Resource resource, EntryMode mode, Instant expiresAt, Instant accessDeadline,
                      GuestCredential preparedEntry);
 
-    /** Attach or recover the mapping for an already validated legacy link and authorized quiz revision. */
+    /**
+     * Attach or recover the mapping for a validated legacy link and authorized quiz revision.
+     * May be followed by exchangeLegacy in the same writable READ COMMITTED transaction.
+     */
     Entry issueLegacyEntry(Resource practice, UUID trustedLinkId, Instant expiresAt);
 
     /** The trusted adapter validates the original legacy bearer again before every exchange or replay. */
