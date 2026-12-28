@@ -29,6 +29,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
 import uk.gegc.quizmaker.features.attempt.domain.model.retake.RetakeEligibility;
 import uk.gegc.quizmaker.features.attempt.domain.model.retake.RetakeEligibility.Scope;
 import uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException;
+import uk.gegc.quizmaker.features.attempt.domain.model.subject.AttemptSubject;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptAllowanceRepository;
 import uk.gegc.quizmaker.features.attempt.domain.repository.FixedFormRepository;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.FixedForm;
@@ -171,28 +172,43 @@ public class FormalExamOpportunityServiceImpl implements FormalExamOpportunitySe
     }
 
     @Override public Optional<Proof> proof(Context context, Approval approval) {
+        var captured = context.assignment();
+        var eligibility = evaluateIssuance(new AssignmentEligibility.Reference(captured.assignmentId(), captured.id(),
+                captured.version()), context.subject(), approval);
+        return eligibility instanceof IssuanceEligibility.Eligible eligible ? Optional.of(eligible.proof()) : Optional.empty();
+    }
+
+    @Override public IssuanceEligibility evaluateIssuance(AssignmentEligibility.Reference publication,
+            AttemptSubject subject, Approval approval) {
         require(TransactionSynchronizationManager.isActualTransactionActive(), ELIGIBILITY_UNAVAILABLE);
         AttemptTransactions.requireCompatible(transaction.getTransactionManager(), true);
-        var captured = context.assignment();
-        context = assignments.lockPreviewPublication(
-                new AssignmentEligibility.Reference(captured.assignmentId(), captured.id(), captured.version()), context.subject());
+        var context = assignments.lockPreviewPublication(publication, subject);
         var scope = scope(context);
         allowanceGuard.lockAssignment(scope);
         var current = reconcile(context, scope);
         var terms = current.exam().certificate();
         var selected = current.selected();
-        if (terms == null || current.state() == null || current.closure() == null || current.active()
-                || current.unresolvedResult()) return Optional.empty();
-        if (selected == null || selected.basisPoints() < FormalExamPolicy.RULES.passBasisPoints()
-                || terms.notBefore() != null && current.now().isBefore(terms.notBefore())
-                || terms.approvalRequired() && (approval == null || !selected.resultId().equals(approval.resultId())
-                                                || selected.version() != approval.resultVersion())
-                || current.grades().stream().noneMatch(g -> g.officiallyReleased() && g.resultId().equals(selected.resultId()))) {
-            return Optional.empty();
+        if (terms == null || current.state() == null) return IssuanceEligibility.Waiting.INELIGIBLE;
+        if (current.closure() == null || current.active() || current.unresolvedResult()) {
+            return IssuanceEligibility.Waiting.PENDING;
         }
-        var finalizedAt = current.state().finalizedAt();
-        return releases.find(selected.resultId()).map(release -> new Proof(scope.contextId(), current.state().publicationId(),
-                scope.subjectId(), finalizedAt, selected.resultId(), selected.version(), release.id(), release.version()));
+        if (selected == null || selected.basisPoints() < FormalExamPolicy.RULES.passBasisPoints()) {
+            return IssuanceEligibility.Waiting.INELIGIBLE;
+        }
+        if (current.grades().stream().noneMatch(g -> g.officiallyReleased() && g.resultId().equals(selected.resultId()))) {
+            return IssuanceEligibility.Waiting.PENDING;
+        }
+        if (terms.approvalRequired() && (approval == null || !selected.resultId().equals(approval.resultId())
+                || selected.version() != approval.resultVersion())) {
+            return IssuanceEligibility.Waiting.APPROVAL_REQUIRED;
+        }
+        var release = releases.find(selected.resultId()).orElseThrow(() -> new AttemptStartException(ELIGIBILITY_UNAVAILABLE));
+        var dueAt = terms.notBefore() == null || terms.notBefore().isBefore(release.releasedAt())
+                ? release.releasedAt() : terms.notBefore();
+        if (current.now().isBefore(dueAt)) return new IssuanceEligibility.Deferred(dueAt);
+        return new IssuanceEligibility.Eligible(new Proof(scope.contextId(), current.state().publicationId(),
+                scope.subjectId(), current.state().finalizedAt(), selected.resultId(), selected.version(),
+                release.id(), release.version()));
     }
 
     private Snapshot reconcile(Context context, Scope scope) {

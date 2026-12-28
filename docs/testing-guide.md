@@ -1,5 +1,36 @@
 # QuizMaker Testing Guide
 
+## Initial formal-exam certificate issuance (#557)
+
+Use disposable MySQL 8.4.13 and run the certificate, opportunity and result-release scenarios:
+
+```sh
+python3 -B tools/agent/verify.py test AttemptStartMySqlIntegrationTest ImmediateResultReleaseMySqlIntegrationTest
+```
+
+Exercise a certificate-bearing exam with one attempt, a passing grade and an explicitly scheduled
+official release. Early score visibility gives no certificate. When release commits, the issuer
+records one certificate with an opaque ID and the exact assignment publication, selected result
+version and official release version. Replaying release leaves that certificate in place. The
+manual release scenario uses the existing scoped operator contract. Check the denial before the
+successful control. Formal result release keeps its existing schedule and authorization.
+
+Verify that a failing result and an unsettled retake produce no certificate, that the certificate
+date is inclusive and leaves the exam deadline intact, and that an exam requiring a separate
+certificate approval is withheld. This slice consumes the existing finality and versioned
+approval checks. An approved result version still needs a trusted certificate approval producer
+before approval-required issuance can be enabled.
+
+V229 adds certificate evidence and a pending row written with each applicable official release.
+The first attempt to issue runs after release commits. The existing formal result scheduler
+processes pending rows in bounded keyset pages and uses its existing batch size and cadence.
+Check rollback after a reached certificate insert, then recover from fresh transactions with two
+workers contending on the same opportunity guard. A failed issuance leaves the official release and
+pending work intact. A successful issuance and work acknowledgement commit together. All issuer
+reads use scalar JDBC projections. The local formal-flow fixtures provide the scoped assignment
+and operator authority adapters. Public certificate verification and correction-driven lifecycle
+changes belong to #558 and #635.
+
 ## Guest participant resolution (#625)
 
 ```sh
@@ -110,7 +141,7 @@ certificate window or accepted risk deadline. Existing formal exams keep their p
 that permits risk retakes. Display the returned current total, deadline and the consequence that a
 valid lower score replaces it. After explicit consent, send `riskOfferId` to the formal start with
 an idempotency key. `POST .../formal/opportunity/finalize` uses a UUID idempotency key and closes
-remaining starts once the learner chooses to finish. The proof consumed by the future issuer checks
+remaining starts once the learner chooses to finish. The proof consumed by the certificate issuer checks
 the selected result version, official release, completion and all configured certificate gates in
 the consuming transaction. A submitted attempt still blocks proof while its result can change
 selection. A risk commitment must settle through its result or a recorded authorized cancellation.

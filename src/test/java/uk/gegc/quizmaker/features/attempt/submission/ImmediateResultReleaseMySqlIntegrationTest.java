@@ -6063,7 +6063,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
                 new ReleaseConfigurationReaderImpl(configurations,transactions),transactions);
         return new ScheduledResultReleaseServiceImpl(transactional(ScheduledReleaseRepository.class,repository(),transactions),
                 reader,releases,transactional(ResultNotificationEventRepository.class,
-                        new JdbcResultNotificationEventRepository(named()),transactions),trace,clock,metrics,transactions);
+                        new JdbcResultNotificationEventRepository(named()),transactions),trace,clock,metrics,transactions,context);
     }
     <T> T transactional(Class<T> contract,Object target,PlatformTransactionManager transactions) {
         var proxy=new ProxyFactory(target);
@@ -6695,7 +6695,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
                 transactional(ResultReleaseRepository.class, new JdbcResultReleaseRepository(named()), transactions),
                 transactional(ResultNotificationEventRepository.class, new JdbcResultNotificationEventRepository(named()), transactions),
                 readConfigurations, context.getBean(ExecutionTraceService.class), new ExecutionAuditServiceImpl(new JdbcExecutionAuditRepository(sql), transactions, clock),
-                clock, metrics, transactions);
+                clock, metrics, transactions, context);
     }
 
     private static ReleaseConfiguration manualRule() {

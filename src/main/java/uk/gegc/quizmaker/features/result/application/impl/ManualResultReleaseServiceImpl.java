@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.core.userdetails.UserDetails;
@@ -22,6 +23,7 @@ import uk.gegc.quizmaker.features.attempt.audit.domain.ExecutionAudit;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
 import uk.gegc.quizmaker.features.attempt.domain.model.trace.ExecutionTrace;
 import uk.gegc.quizmaker.features.result.application.ManualResultReleaseContext;
+import uk.gegc.quizmaker.features.result.application.FormalResultReleased;
 import uk.gegc.quizmaker.features.result.application.ManualResultReleaseService;
 import uk.gegc.quizmaker.features.result.application.ReleaseConfigurationReader;
 import uk.gegc.quizmaker.features.result.domain.model.ResultRelease;
@@ -45,6 +47,7 @@ public class ManualResultReleaseServiceImpl implements ManualResultReleaseServic
     private final ManualResultReleaseRepository commands;
     private final ResultReleaseRepository releases;
     private final ResultNotificationEventRepository events;
+    private final ApplicationEventPublisher applicationEvents;
     private final ReleaseConfigurationReader configurations;
     private final ExecutionTraceService trace;
     private final ExecutionAuditService audit;
@@ -55,12 +58,13 @@ public class ManualResultReleaseServiceImpl implements ManualResultReleaseServic
     public ManualResultReleaseServiceImpl(List<ManualResultReleaseContext> contexts, AuthenticatedUserLookup users,
             ManualResultReleaseRepository commands, ResultReleaseRepository releases, ResultNotificationEventRepository events,
             ReleaseConfigurationReader configurations, ExecutionTraceService trace, ExecutionAuditService audit,
-            Clock clock, MeterRegistry metrics, PlatformTransactionManager transactions) {
+            Clock clock, MeterRegistry metrics, PlatformTransactionManager transactions, ApplicationEventPublisher applicationEvents) {
         this.contexts = List.copyOf(contexts);
         this.users = users;
         this.commands = commands;
         this.releases = releases;
         this.events = events;
+        this.applicationEvents = applicationEvents;
         this.configurations = configurations;
         this.trace = trace;
         this.audit = audit;
@@ -139,6 +143,7 @@ public class ManualResultReleaseServiceImpl implements ManualResultReleaseServic
                 ExecutionAudit.Operation.RELEASE_RESULT, ExecutionAudit.Outcome.APPLIED, command.commandId(),
                 rule.version(), captured.auditRetainedUntil()));
         events.insertFormal(release, ReleaseConfiguration.Trigger.MANUAL);
+        if (formal.isPresent()) applicationEvents.publishEvent(new FormalResultReleased(release));
         afterCommit("released", Duration.between(source.createdAt(), at).toMillis());
         return new Acknowledgement(release, false);
     }

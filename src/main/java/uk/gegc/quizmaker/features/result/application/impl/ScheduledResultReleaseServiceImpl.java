@@ -5,6 +5,7 @@ import java.time.*;
 import java.util.*;
 import java.util.function.Supplier;
 import java.util.concurrent.atomic.AtomicReference;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.*;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -27,6 +28,7 @@ public class ScheduledResultReleaseServiceImpl implements ScheduledResultRelease
     private final ReleaseConfigurationReader configurations;
     private final ResultReleaseRepository releases;
     private final ResultNotificationEventRepository events;
+    private final ApplicationEventPublisher applicationEvents;
     private final ExecutionTraceService trace;
     private final Clock clock;
     private final MeterRegistry metrics;
@@ -34,8 +36,9 @@ public class ScheduledResultReleaseServiceImpl implements ScheduledResultRelease
 
     public ScheduledResultReleaseServiceImpl(ScheduledReleaseRepository work, ReleaseConfigurationReader configurations,
             ResultReleaseRepository releases, ResultNotificationEventRepository events, ExecutionTraceService trace, Clock clock, MeterRegistry metrics,
-            PlatformTransactionManager transactions) {
+            PlatformTransactionManager transactions, ApplicationEventPublisher applicationEvents) {
         this.work=work; this.configurations=configurations; this.releases=releases; this.events=events; this.trace=trace;
+        this.applicationEvents = applicationEvents;
         this.clock=clock; this.metrics=metrics;
         write=AttemptTransactions.readCommitted(transactions);
         write.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
@@ -141,6 +144,7 @@ public class ScheduledResultReleaseServiceImpl implements ScheduledResultRelease
         releases.insert(release);
         work.update(saved,saved.released());
         events.insertFormal(release, ReleaseConfiguration.Trigger.SCHEDULED);
+        if (formal.isPresent()) applicationEvents.publishEvent(new FormalResultReleased(release));
         return new Execution(new Result(Outcome.RELEASED,release,null), effectiveDueAt);
     }
     private Result recover(ScheduledRelease attempted, ResultReleaseException.Reason reason) {

@@ -1,0 +1,129 @@
+package uk.gegc.quizmaker.features.certificate.infra;
+
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.jdbc.support.SqlValue;
+import org.springframework.stereotype.Repository;
+import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Reference;
+import uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService.Proof;
+import uk.gegc.quizmaker.features.attempt.domain.model.subject.AttemptSubject;
+import uk.gegc.quizmaker.features.certificate.application.CertificateIssuanceService.Cursor;
+import uk.gegc.quizmaker.features.certificate.domain.repository.CertificateIssuanceRepository;
+import uk.gegc.quizmaker.features.result.domain.model.ResultRelease;
+import uk.gegc.quizmaker.shared.util.PrivateSqlText;
+
+@Repository
+public class JdbcCertificateIssuanceRepository implements CertificateIssuanceRepository {
+    private static final String RELEASE_SCOPE = """
+            FROM attempt_result_release r
+            JOIN attempt_automatic_result g ON g.id=r.result_id
+            JOIN attempt_assignment_start_binding b ON b.attempt_id=g.attempt_id
+            JOIN formal_exam_opportunities o ON o.assignment_id=b.assignment_id
+                 AND o.participant_id=b.formal_participant_id AND o.publication_id=b.assignment_version_id
+            """;
+    private final NamedParameterJdbcTemplate sql;
+
+    public JdbcCertificateIssuanceRepository(NamedParameterJdbcTemplate sql) {
+        this.sql = sql;
+    }
+
+    @Override public boolean enqueue(ResultRelease release) {
+        var parameters = Map.of("release", key(release.id()), "result", key(release.resultId()),
+                "due", local(release.releasedAt()), "version", release.version());
+        // The release writer already owns result locks. Inspect scope without taking an
+        // opportunity lock, which belongs to the issuer's separate transaction.
+        var eligibleScope = sql.query("SELECT 1 " + RELEASE_SCOPE + """
+                WHERE r.id=UUID_TO_BIN(:release) AND r.result_id=UUID_TO_BIN(:result)
+                    AND r.schema_version=:version
+                """, parameters, (row, index) -> true);
+        if (eligibleScope.isEmpty()) return false;
+        sql.update("""
+                INSERT INTO formal_exam_certificate_work (release_id, due_at)
+                VALUES (UUID_TO_BIN(:release), :due)
+                """, parameters);
+        return true;
+    }
+
+    @Override public List<Cursor> due(Instant now, int limit, Cursor after) {
+        var parameters = new MapSqlParameterSource("now", local(now)).addValue("limit", limit);
+        String cursor = "";
+        if (after != null) {
+            cursor = """
+                    AND (due_at>:after OR (due_at=:after AND release_id>UUID_TO_BIN(:afterId)))
+                    """;
+            parameters.addValue("after", local(after.dueAt())).addValue("afterId", key(after.releaseId()));
+        }
+        return sql.query("""
+                SELECT BIN_TO_UUID(release_id) release_id, due_at FROM formal_exam_certificate_work
+                WHERE due_at<=:now
+                """ + cursor + " ORDER BY due_at, release_id LIMIT :limit", parameters,
+                (row, index) -> new Cursor(time(row, "due_at"), id(row, "release_id")));
+    }
+
+    @Override public Optional<Candidate> candidate(UUID releaseId) {
+        return sql.query("""
+                SELECT BIN_TO_UUID(o.assignment_id) assignment_id, BIN_TO_UUID(o.publication_id) publication_id,
+                       v.version publication_number, BIN_TO_UUID(b.attempt_id) attempt_id,
+                       BIN_TO_UUID(o.participant_id) participant_id
+                """ + RELEASE_SCOPE + """
+                JOIN formal_exam_certificate_work w ON w.release_id=r.id
+                JOIN assignment_versions v ON v.id=o.publication_id AND v.assignment_id=o.assignment_id
+                JOIN attempt_participant_subject s ON s.attempt_id=b.attempt_id AND s.user_id=o.participant_id
+                    AND s.schema_version=1 AND BINARY s.subject_type='AUTHENTICATED_USER'
+                WHERE r.id=UUID_TO_BIN(:release) AND r.schema_version=1
+                """, Map.of("release", key(releaseId)), (row, index) -> new Candidate(
+                new Reference(id(row, "assignment_id"), id(row, "publication_id"), row.getInt("publication_number")),
+                AttemptSubject.authenticated(id(row, "attempt_id"), id(row, "participant_id"))))
+                .stream().findFirst();
+    }
+
+    @Override public boolean exists(UUID assignmentId, UUID participantId) {
+        return !sql.query("""
+                SELECT 1 FROM formal_exam_certificates
+                WHERE assignment_id=UUID_TO_BIN(:assignment) AND participant_id=UUID_TO_BIN(:participant)
+                """, Map.of("assignment", key(assignmentId), "participant", key(participantId)),
+                (row, index) -> true).isEmpty();
+    }
+
+    @Override public void insert(UUID id, Proof proof, Instant issuedAt) {
+        sql.update("""
+                INSERT INTO formal_exam_certificates (id, schema_version, assignment_id, participant_id,
+                    publication_id, finalized_at, result_id, result_version, release_id, release_version,
+                    issued_at, certificate_status)
+                VALUES (UUID_TO_BIN(:id), 1, UUID_TO_BIN(:assignment), UUID_TO_BIN(:participant),
+                    UUID_TO_BIN(:publication), :finalized, UUID_TO_BIN(:result), :resultVersion,
+                    UUID_TO_BIN(:release), :releaseVersion, :issued, 'ISSUED')
+                """, Map.ofEntries(Map.entry("id", key(id)), Map.entry("assignment", key(proof.assignmentId())),
+                Map.entry("participant", key(proof.participantId())), Map.entry("publication", key(proof.publicationId())),
+                Map.entry("finalized", local(proof.finalizedAt())), Map.entry("result", key(proof.resultId())),
+                Map.entry("resultVersion", proof.resultVersion()), Map.entry("release", key(proof.releaseId())),
+                Map.entry("releaseVersion", proof.releaseVersion()), Map.entry("issued", local(issuedAt))));
+    }
+
+    @Override public void defer(UUID releaseId, Instant dueAt) {
+        sql.update("""
+                UPDATE formal_exam_certificate_work SET due_at=:due WHERE release_id=UUID_TO_BIN(:release)
+                """, Map.of("due", local(dueAt), "release", key(releaseId)));
+    }
+
+    @Override public void complete(UUID releaseId) {
+        sql.update("DELETE FROM formal_exam_certificate_work WHERE release_id=UUID_TO_BIN(:release)",
+                Map.of("release", key(releaseId)));
+    }
+
+    private static SqlValue key(UUID id) { return PrivateSqlText.of(id.toString()); }
+    private static LocalDateTime local(Instant instant) { return LocalDateTime.ofInstant(instant, ZoneOffset.UTC); }
+    private static UUID id(ResultSet row, String field) throws SQLException { return UUID.fromString(row.getString(field)); }
+    private static Instant time(ResultSet row, String field) throws SQLException {
+        return row.getObject(field, LocalDateTime.class).toInstant(ZoneOffset.UTC);
+    }
+}
