@@ -13,13 +13,14 @@ import java.util.Locale;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
-/** Observes/faults actual SQL execution and commit, without replacing persistence or transactions. */
+/** Observes and faults actual SQL execution and transaction completion. */
 final class SubjectDataSource extends DelegatingDataSource {
     interface SqlHook { void run(String sql, int connection) throws SQLException; }
-    interface CommitHook { void run(Connection connection) throws SQLException; }
+    interface CompletionHook { void run(Connection connection) throws SQLException; }
     volatile SqlHook beforeSql;
-    volatile CommitHook beforeCommit;
-    volatile CommitHook afterCommit;
+    volatile CompletionHook beforeCommit;
+    volatile CompletionHook afterCommit;
+    volatile CompletionHook beforeRollback;
     volatile boolean failConnection;
     final List<String> selects = new CopyOnWriteArrayList<>();
     final List<Integer> sqlErrorCodes = new CopyOnWriteArrayList<>();
@@ -35,6 +36,9 @@ final class SubjectDataSource extends DelegatingDataSource {
         return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class<?>[]{Connection.class},
                 (proxy, method, arguments) -> {
                     if (method.getName().equals("commit") && beforeCommit != null) beforeCommit.run(target);
+                    if (method.getName().equals("rollback") && method.getParameterCount() == 0 && beforeRollback != null) {
+                        beforeRollback.run(target);
+                    }
                     try {
                         Object result = method.invoke(target, arguments);
                         if (method.getName().equals("commit") && afterCommit != null) afterCommit.run(target);
@@ -63,7 +67,7 @@ final class SubjectDataSource extends DelegatingDataSource {
     }
 
     void reset() {
-        beforeSql = null; beforeCommit = null; afterCommit = null; failConnection = false;
+        beforeSql = null; beforeCommit = null; afterCommit = null; beforeRollback = null; failConnection = false;
         selects.clear(); sqlErrorCodes.clear();
     }
 }

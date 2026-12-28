@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.attempt.application.impl;
 
 import io.micrometer.core.instrument.MeterRegistry;
+import org.springframework.dao.DataAccessException;
 import org.springframework.security.authentication.AnonymousAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
@@ -146,7 +147,7 @@ public class ParticipantSubjectResolverImpl implements ParticipantSubjectResolve
         } catch (AttemptTransactionException failure) {
             observe("invalid_transaction");
             throw failure;
-        } catch (DatabaseConflictException | TransactionException failure) {
+        } catch (DatabaseConflictException | DataAccessException | TransactionException failure) {
             throw rejected(UNAVAILABLE);
         }
     }

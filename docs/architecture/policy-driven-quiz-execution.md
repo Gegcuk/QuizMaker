@@ -3433,6 +3433,10 @@ binding read joins that transaction. Both paths validate existing transactions b
 SQL and propagate the typed transaction error for incompatible or unresolved isolation. Guests
 also reject read-only callers before reaching #611. #626 must account for those locks when composing
 guest access with the currently read-only participant-view and delivery transactions.
+If completion of a transaction owned by the resolver fails, including loss of a commit
+acknowledgement or failure during rollback, the resolver reports `UNAVAILABLE` and records
+one unavailable outcome. The caller receives the bounded resolution failure without JDBC
+diagnostics or a resolved identity.
 
 Every request needs current evidence. Both entry points read without marking first use or persisting
 a binding. A caller that needs authority through commit must still use the owning transactional

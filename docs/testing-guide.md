@@ -6,7 +6,7 @@
 python3 -B tools/agent/verify.py test ParticipantSubjectResolverTest \
   GuestCapabilityMySqlIntegrationTest GuestCredentialTest AttemptSubjectMySqlIntegrationTest \
   AuthenticatedSubjectResolverTest AuthenticatedSubjectResolverMySqlIntegrationTest \
-  AuthenticatedSubjectResolverWiringTest AttemptTransactionsTest
+  AuthenticatedSubjectResolverWiringTest AttemptTransactionsTest SafeJpaTransactionManagerTest
 ```
 
 The MySQL fixture resolves already issued START credentials for practice and exams through either
@@ -26,6 +26,12 @@ READ COMMITTED. The authenticated fixture takes a snapshot of an inactive accoun
 reactivation on another connection, and then invokes the resolver. READ COMMITTED sees the
 committed account, while the incompatible callers receive the typed transaction error with
 zero identity SQL. A standalone lookup after the rejected call resolves the same account.
+
+The same MySQL fixture injects a JDBC connection failure before guest commit, after guest
+commit, during guest rollback, and before the read-only authenticated commit. It reaches real
+identity SQL and uses Hibernate with `SafeJpaTransactionManager` in all four cases. Each failure
+produces the same safe `UNAVAILABLE` reason, records one unavailable outcome, and allows a
+fresh resolution after the fault is removed.
 
 ## Scoped guest access (#611)
 

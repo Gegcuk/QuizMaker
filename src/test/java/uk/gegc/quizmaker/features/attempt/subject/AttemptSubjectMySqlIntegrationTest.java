@@ -265,7 +265,7 @@ class AttemptSubjectMySqlIntegrationTest {
         var binding = AttemptSubject.authenticated(id("commit"), user);
         var once = new AtomicBoolean(true);
         var reached = new AtomicInteger();
-        SubjectDataSource.CommitHook hook = connection -> {
+        SubjectDataSource.CompletionHook hook = connection -> {
             if (!once.getAndSet(false)) return;
             try (var statement = connection.createStatement(); var rows = statement.executeQuery("SELECT COUNT(*) FROM attempt_participant_subject")) {
                 assertThat(rows.next()).isTrue(); reached.set(rows.getInt(1));
