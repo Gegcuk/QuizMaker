@@ -268,6 +268,9 @@ class GuestCapabilityMySqlIntegrationTest {
             assertThat(attemptSubjects().read(attempt)).isEqualTo(new AttemptSubjectLookup.GuestBound(retained));
             assertThat(firstUse(secondGrant)).isEqualTo(sameGuest ? INITIAL : null);
             assertThat(count("attempt_participant_subject")).isOne();
+            assertThat(bindingCount("created")).isEqualTo(1);
+            assertThat(bindingCount("replayed")).isEqualTo(sameGuest ? 1 : 0);
+            assertThat(bindingCount("subject_conflict")).isEqualTo(sameGuest ? 0 : 1);
         } finally {
             pool.shutdownNow();
             assertThat(pool.awaitTermination(10, SECONDS)).isTrue();
@@ -379,32 +382,127 @@ class GuestCapabilityMySqlIntegrationTest {
         assertThat(count("attempt_participant_subject")).isOne();
     }
 
-    @Test void guestSubjectDiagnosticsUseRedactedJdbcParametersAndBoundedMetrics() {
+    @Test void guestBindingCountersDistinguishCreationAndReplayAfterTheOwnerCommits() {
         var entry = issue(exam, EntryMode.EXAM_SHARED);
         var credential = GuestCredential.generate(ACCESS);
-        var grant = service.exchange(exam, entry.credential(), UUID.randomUUID(), credential);
+        service.exchange(exam, entry.credential(), UUID.randomUUID(), credential);
+        var bindings = guestSubjects(service);
+        var attempt = UUID.randomUUID();
+
+        tx.executeWithoutResult(status -> {
+            bindings.bindOrReplay(attempt, exam, web(credential));
+            assertThat(bindingCount("created")).isZero();
+            status.setRollbackOnly();
+        });
+        assertThat(count("attempt_participant_subject")).isZero();
+        assertThat(bindingCount("created")).isZero();
+        assertThat(bindingCount("replayed")).isZero();
+
+        var created = tx.execute(status -> {
+            var binding = bindings.bindOrReplay(attempt, exam, web(credential));
+            assertThat(bindingCount("created")).isZero();
+            return binding;
+        });
+        assertThat(bindingCount("created")).isEqualTo(1);
+        assertThat(bindingCount("replayed")).isZero();
+
+        tx.executeWithoutResult(status -> {
+            assertThat(bindings.bindOrReplay(attempt, exam, web(credential))).isEqualTo(created);
+            status.setRollbackOnly();
+        });
+        assertThat(bindingCount("replayed")).isZero();
+
+        tx.executeWithoutResult(status -> {
+            assertThat(bindings.bindOrReplay(attempt, exam, web(credential))).isEqualTo(created);
+            assertThat(bindingCount("replayed")).isZero();
+        });
+        assertThat(count("attempt_participant_subject")).isOne();
+        assertThat(bindingCount("created")).isEqualTo(1);
+        assertThat(bindingCount("replayed")).isEqualTo(1);
+    }
+
+    @Test void onlyTheWaitingGuestIsCountedAsCreatedAfterTheFirstWriterRollsBack() throws Exception {
+        var entry = issue(exam, EntryMode.EXAM_SHARED);
+        var first = GuestCredential.generate(ACCESS);
+        var second = GuestCredential.generate(ACCESS);
+        var firstGrant = service.exchange(exam, entry.credential(), UUID.randomUUID(), first);
+        var secondGrant = service.exchange(exam, entry.credential(), UUID.randomUUID(), second);
+        var attempt = UUID.randomUUID();
+        var bindings = guestSubjects(service);
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var contender = tx.execute(status -> {
+                bindings.bindOrReplay(attempt, exam, web(first));
+                var pending = pool.submit(() -> tx.execute(other -> bindings.bindOrReplay(attempt, exam, web(second))));
+                checked(() -> awaitWaiter("attempt_participant_subject", pending));
+                assertThat(bindingCount("created")).isZero();
+                status.setRollbackOnly();
+                return pending;
+            });
+            var winner = contender.get(10, SECONDS);
+            assertThat(winner.guest()).isEqualTo(secondGrant.subject());
+            assertThat(attemptSubjects().read(attempt)).isEqualTo(new AttemptSubjectLookup.GuestBound(winner));
+            assertThat(firstUse(firstGrant)).isNull();
+            assertThat(firstUse(secondGrant)).isEqualTo(INITIAL);
+            assertThat(bindingCount("created")).isEqualTo(1);
+            assertThat(bindingCount("replayed")).isZero();
+        } finally {
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(10, SECONDS)).isTrue();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"exam", "practice", "legacy"})
+    void guestSubjectDiagnosticsRedactIdentifiersIncludingTheLegacyLink(String entryKind) {
+        var resource = entryKind.equals("exam") ? exam : new Resource(Family.PRACTICE, UUID.randomUUID(), UUID.randomUUID());
+        var credential = GuestCredential.generate(ACCESS);
+        UUID link;
+        Grant grant;
+        if (entryKind.equals("legacy")) {
+            link = legacyLink(resource, false);
+            service.issueLegacyEntry(resource, link, INITIAL.plusSeconds(600));
+            grant = service.exchangeLegacy(resource, link, UUID.randomUUID(), credential);
+        } else {
+            link = null;
+            var entry = issue(resource, resource.family() == Family.EXAM ? EntryMode.EXAM_SHARED : EntryMode.PRACTICE_SHARED);
+            grant = service.exchange(resource, entry.credential(), UUID.randomUUID(), credential);
+        }
         var attempt = UUID.randomUUID();
         var logger = (Logger) LoggerFactory.getLogger("org.springframework.jdbc.core.StatementCreatorUtils");
+        var sqlLogger = (Logger) LoggerFactory.getLogger(JdbcTemplate.class);
         var originalLevel = logger.getLevel();
+        var originalSqlLevel = sqlLogger.getLevel();
         var appender = new ListAppender<ILoggingEvent>();
         appender.start();
         logger.addAppender(appender);
+        sqlLogger.addAppender(appender);
         logger.setLevel(Level.TRACE);
+        sqlLogger.setLevel(Level.DEBUG);
         try {
-            var binding = tx.execute(status -> guestSubjects(service).bindOrReplay(attempt, exam, web(credential)));
+            var binding = tx.execute(status -> guestSubjects(service).bindOrReplay(attempt, resource, web(credential)));
             var read = attemptSubjects().read(attempt);
             var messages = String.join("\n", appender.list.stream().map(ILoggingEvent::getFormattedMessage).toList());
             assertThat(messages).contains("[private SQL text]").doesNotContain(credential.valueForTransport(),
+                    credential.fingerprint(ACCESS).hex(),
                     attempt.toString(), grant.id().toString(), grant.entryId().toString(),
-                    grant.subject().id().toString(), exam.id().toString(), exam.publication().toString());
+                    grant.subject().id().toString(), resource.id().toString(), resource.publication().toString());
+            if (link != null) {
+                assertThat(messages).contains("SELECT one_time, expires_at FROM share_links").doesNotContain(link.toString());
+            }
             assertThat(read.toString()).contains(binding.toString()).doesNotContain(attempt.toString());
-            assertThat(metrics.get("quizmaker.attempt.guest.subject.bindings").tags("outcome", "bound_or_replayed")
-                    .counter().count()).isEqualTo(1);
         } finally {
             logger.detachAppender(appender);
             logger.setLevel(originalLevel);
+            sqlLogger.detachAppender(appender);
+            sqlLogger.setLevel(originalSqlLevel);
             appender.stop();
         }
+    }
+
+    private double bindingCount(String outcome) {
+        var counter = metrics.find("quizmaker.attempt.guest.subject.bindings").tag("outcome", outcome).counter();
+        return counter == null ? 0 : counter.count();
     }
 
     @Test void sharedEntryProducesIndependentGuestsAndLostResponseReplaysIntoFreshService() {

@@ -48,9 +48,13 @@ different guest fails without committing first-use evidence. An authenticated an
 writer also contend for the same slot in both orders. A trigger proves the insert was
 reached before injecting failure. Fresh reads verify the rollback, then a separate caller rollback
 and retry prove both effects use the same transaction. The user access path denies a guest row.
-The schema also rejects mixed or incomplete identity columns and the JDBC trace fixture checks
-redacted parameters. Guest lookup uses one primary-key scalar projection across both guest rows
-without loading a JPA relationship. This slice has no public HTTP or Postman scenario.
+The schema also rejects mixed or incomplete identity columns. The JDBC trace fixture checks
+redacted parameters for exam, ordinary practice and legacy practice, including the reached
+legacy link lookup. The `created` and `replayed` counters advance when the outer transaction
+commits. Rollback of a creation or replay contributes neither outcome, including when a waiting
+guest takes the slot after the first writer rolls back. Guest lookup uses one primary-key
+scalar projection across both guest rows without loading a JPA relationship. This slice has
+no public HTTP or Postman scenario.
 
 ## Formal exam opportunity and early score (#836)
 

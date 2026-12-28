@@ -76,17 +76,22 @@ public class JdbcAttemptSubjectRepository implements AttemptSubjectRepository {
     }
 
     @Override
-    public GuestAttemptSubject bindOrReplay(GuestAttemptSubject guest) {
+    public GuestBindResult bindOrReplay(GuestAttemptSubject guest) {
         if (guest == null) throw new AttemptSubjectException(INVALID_SUBJECT);
-        var parameters = attemptParameter(guest.attemptId())
-                .addValue("version", guest.schemaVersion())
-                .addValue("guest", privateId(guest.guest().id()))
-                .addValue("entry", privateId(guest.entryId()))
-                .addValue("family", guest.resource().family().name())
-                .addValue("resource", privateId(guest.resource().id()))
-                .addValue("publication", privateId(guest.resource().publication()))
-                .addValue("expiry", LocalDateTime.ofInstant(guest.admissionExpiresAt(), ZoneOffset.UTC));
+        var parameters = attemptParameter(guest.attemptId());
         try {
+            // The START root lock serializes exact repeats, even after a credential rotates.
+            // A missing primary key at READ COMMITTED leaves the upsert to arbitrate other writers.
+            var existing = jdbc.query(SELECT_SUBJECT + " FOR UPDATE", parameters, (row, index) -> lookup(row));
+            if (!existing.isEmpty()) return new GuestBindResult(requireSameGuest(existing.get(0), guest), true);
+
+            parameters.addValue("version", guest.schemaVersion())
+                    .addValue("guest", privateId(guest.guest().id()))
+                    .addValue("entry", privateId(guest.entryId()))
+                    .addValue("family", guest.resource().family().name())
+                    .addValue("resource", privateId(guest.resource().id()))
+                    .addValue("publication", privateId(guest.resource().publication()))
+                    .addValue("expiry", LocalDateTime.ofInstant(guest.admissionExpiresAt(), ZoneOffset.UTC));
             jdbc.update("""
                     INSERT INTO attempt_participant_subject
                         (attempt_id,schema_version,subject_type,guest_subject_id,guest_entry_id,
@@ -97,13 +102,17 @@ public class JdbcAttemptSubjectRepository implements AttemptSubjectRepository {
                     """, parameters);
             var saved = jdbc.query(SELECT_SUBJECT + " FOR UPDATE", parameters,
                     (row, index) -> lookup(row)).get(0);
-            if (!(saved instanceof AttemptSubjectLookup.GuestBound bound) || !bound.subject().equals(guest)) {
-                throw new AttemptSubjectException(SUBJECT_CONFLICT);
-            }
-            return bound.subject();
+            return new GuestBindResult(requireSameGuest(saved, guest), false);
         } catch (DataAccessException failure) {
             throw SafeDataAccess.sanitize(failure);
         }
+    }
+
+    private static GuestAttemptSubject requireSameGuest(AttemptSubjectLookup saved, GuestAttemptSubject guest) {
+        if (!(saved instanceof AttemptSubjectLookup.GuestBound bound) || !bound.subject().equals(guest)) {
+            throw new AttemptSubjectException(SUBJECT_CONFLICT);
+        }
+        return bound.subject();
     }
 
     @Override

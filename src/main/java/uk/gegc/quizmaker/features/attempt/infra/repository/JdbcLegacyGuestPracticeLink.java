@@ -12,6 +12,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess.EntryMo
 import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess.Family;
 import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess.Resource;
 import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccessException;
+import uk.gegc.quizmaker.shared.util.PrivateSqlText;
 
 import static uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccessException.Reason.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccessException.require;
@@ -39,7 +40,7 @@ public class JdbcLegacyGuestPracticeLink implements LegacyGuestPracticeLink {
                 var expiry = row.getTimestamp("expires_at");
                 var mode = row.getBoolean("one_time") ? EntryMode.PRACTICE_ONE_TIME : EntryMode.PRACTICE_SHARED;
                 return new Evidence(linkId, practice, mode, expiry == null ? null : expiry.toInstant());
-            }, linkId.toString(), practice.id().toString()).stream().findFirst()
+            }, PrivateSqlText.of(linkId.toString()), PrivateSqlText.of(practice.id().toString())).stream().findFirst()
                     .orElseThrow(() -> new GuestAccessException(DENIED));
             require(evidence.legacyExpiresAt() == null || clock.instant().isBefore(evidence.legacyExpiresAt()), DENIED);
             return evidence;
