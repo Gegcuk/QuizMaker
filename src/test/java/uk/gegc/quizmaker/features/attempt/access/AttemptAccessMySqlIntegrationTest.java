@@ -603,7 +603,8 @@ class AttemptAccessMySqlIntegrationTest {
                     .filter(query -> query.contains("FROM attempt_participant_subject")).findFirst().orElseThrow();
             var plan = sql.queryForMap("EXPLAIN " + bindingRead, ownerId.toString(), attempts.get(2).attemptId().toString());
             assertThat(plan.get("key")).isEqualTo("ix_attempt_subject_user");
-            assertThat(plan.get("key_len")).isEqualTo("32"); // Both BINARY(16) keys, not an attempt-only lookup.
+            // Both BINARY(16) key parts and the nullable user_id marker introduced by V228.
+            assertThat(plan.get("key_len")).isEqualTo("33");
         }
         assertThat(totals.get(1)).isEqualTo(totals.get(0)).isLessThanOrEqualTo(18);
     }

@@ -4,22 +4,18 @@ import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.dao.PessimisticLockingFailureException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.attempt.application.AttemptLifecycleService;
@@ -31,6 +27,7 @@ import uk.gegc.quizmaker.features.result.application.ResultSelectionService;
 import uk.gegc.quizmaker.features.result.domain.model.ResultSelection.*;
 import uk.gegc.quizmaker.features.result.domain.repository.ResultSelectionRepository;
 import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
+import uk.gegc.quizmaker.shared.transaction.TransactionCallbacks;
 
 import static uk.gegc.quizmaker.features.result.domain.model.ResultSelection.require;
 import static uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Reason.*;
@@ -88,7 +85,7 @@ public class ResultSelectionServiceImpl implements ResultSelectionService {
             var original = new Version(release.id(), resultId, 1, Disposition.RELEASED, grade.basisPoints());
             results.insertFirst(scopeId, original, grade);
             if (risk.isPresent()) results.settleRisk(grade.attemptId());
-            afterCommit(() -> {
+            TransactionCallbacks.afterCommit(() -> {
                 count("release", "applied");
                 releaseLag(release.releasedAt());
             });
@@ -333,32 +330,7 @@ public class ResultSelectionServiceImpl implements ResultSelectionService {
     }
 
     private void committed(String operation, String outcome) {
-        afterCommit(() -> count(operation, outcome));
-    }
-
-    private static void afterCommit(Runnable action) {
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            private Set<Object> laterSavepoints;
-            private boolean discarded;
-
-            @Override public void savepoint(Object savepoint) {
-                if (discarded) return;
-                if (laterSavepoints == null) laterSavepoints = Collections.newSetFromMap(new IdentityHashMap<>());
-                laterSavepoints.add(savepoint);
-            }
-
-            @Override public void savepointRollback(Object savepoint) {
-                // Only savepoints created after registration include this action's work.
-                if (laterSavepoints == null || !laterSavepoints.contains(savepoint)) {
-                    discarded = true;
-                    laterSavepoints = null;
-                }
-            }
-
-            @Override public void afterCommit() {
-                if (!discarded) action.run();
-            }
-        });
+        TransactionCallbacks.afterCommit(() -> count(operation, outcome));
     }
 
     private void releaseLag(Instant releasedAt) {

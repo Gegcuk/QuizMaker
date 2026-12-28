@@ -27,6 +27,36 @@ protected caller effect. The production repository uses scalar JDBC projections,
 JPA relationship loading to measure. Existing shared-link HTTP tests still cover the legacy success
 contract. Public guest HTTP and Postman checks belong to the integration issues.
 
+## Guest attempt identity (#624)
+
+```sh
+python3 -B tools/agent/verify.py test GuestCapabilityMySqlIntegrationTest GuestCredentialTest \
+  AttemptSubjectTest AttemptSubjectMySqlIntegrationTest AttemptSubjectSchemaMySqlIntegrationTest \
+  AttemptAccessMySqlIntegrationTest
+```
+
+The full migration fixture builds through V227, commits an authenticated binding and applies
+V228. It validates Flyway history, the real Hibernate mapping and the retained user foreign key.
+The subject fixtures also exercise Hibernate create-drop and confirm that legacy user, sentinel
+and null identity evidence stays unbound.
+
+The guest fixtures use real #611 capabilities and the application binding service. They exercise
+separate guests under a shared practice or exam entry, rotation and replay, mismatched publication,
+wrong operation, mixed credentials and expiry. Independent transactions reach real MySQL wait
+points on the capability or the attempt's primary key. Exact replay returns the winner and a
+different guest fails without committing first-use evidence. An authenticated and a guest
+writer also contend for the same slot in both orders. A trigger proves the insert was
+reached before injecting failure. Fresh reads verify the rollback, then a separate caller rollback
+and retry prove both effects use the same transaction. The user access path denies a guest row.
+The schema also rejects mixed or incomplete identity columns. The JDBC trace fixture checks
+redacted parameters for exam, ordinary practice and legacy practice, including the reached
+legacy link lookup. The `created` and `replayed` counters advance when the outer transaction
+commits. Rollback of a creation or replay contributes neither outcome, including when a waiting
+guest takes the slot after the first writer rolls back. Rollback to a Spring-managed savepoint
+discards observations for work after that savepoint. Earlier committed work and a subsequent
+successful retry are counted. Guest lookup uses one primary-key scalar projection across both
+guest rows without loading a JPA relationship. This slice has no public HTTP or Postman scenario.
+
 ## Formal exam opportunity and early score (#836)
 
 An omitted or false `formalExam.earlyScore` leaves the current total private until the official
