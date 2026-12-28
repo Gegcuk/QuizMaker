@@ -1,5 +1,25 @@
 # QuizMaker Testing Guide
 
+## Guest participant resolution (#625)
+
+```sh
+python3 -B tools/agent/verify.py test ParticipantSubjectResolverTest \
+  GuestCapabilityMySqlIntegrationTest GuestCredentialTest AttemptSubjectMySqlIntegrationTest \
+  AuthenticatedSubjectResolverTest AuthenticatedSubjectResolverMySqlIntegrationTest \
+  AuthenticatedSubjectResolverWiringTest
+```
+
+The MySQL fixture resolves already issued START credentials for practice and exams through either
+dedicated transport. It checks two guests under one entry, mismatched scope and publication, a
+credential issued for an incompatible guest binding, an unbound attempt, and separately scoped
+result access. It rechecks rotation, the entry closure and withdrawal of execution access through
+the same resolver, and verifies that reads create no subject or first-use evidence. The existing
+JDBC trace fixture checks redaction after reaching real resolution queries. Both delegated lookups
+use indexed scalar JDBC projections. Unit tests cover a single transport read, ambiguous guest and
+registered identities, current signed-in resolution, dependency outages, safe failure messages
+and bounded metrics. The contract is internal; public HTTP and Postman checks belong to the
+consuming operations.
+
 ## Scoped guest access (#611)
 
 Use disposable MySQL 8.4 with the test administrator configured according to the local verification

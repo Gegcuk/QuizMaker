@@ -1,0 +1,37 @@
+package uk.gegc.quizmaker.features.attempt.application;
+
+import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess.Resource;
+import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess.Subject;
+import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess.Target;
+import uk.gegc.quizmaker.features.attempt.domain.model.subject.AttemptSubject;
+
+import java.util.UUID;
+
+/** Current online identity evidence. Consumers own authorization, writes and disclosure. */
+public interface ParticipantSubjectResolver {
+    /** Resolves issued START credentials for a server-established resource before an attempt exists. */
+    Guest resolveGuestStart(Resource resource, GuestCredentialTransport transport);
+
+    /**
+     * The caller supplies the existing attempt and exact operation target from trusted server facts.
+     * For result and review, the caller establishes which attempt owns the target before calling.
+     * Resolution must be repeated on subsequent requests and cannot authorize offline replay.
+     */
+    ResolvedSubject resolveAttempt(UUID serverAttemptId, Target target, GuestCredentialTransport transport);
+
+    sealed interface ResolvedSubject permits Authenticated, Guest { }
+
+    record Authenticated(AttemptSubject subject) implements ResolvedSubject {
+        @Override
+        public String toString() {
+            return "ResolvedAuthenticatedSubject[redacted]";
+        }
+    }
+
+    record Guest(Subject subject, Target target) implements ResolvedSubject {
+        @Override
+        public String toString() {
+            return "ResolvedGuestSubject[redacted]";
+        }
+    }
+}
