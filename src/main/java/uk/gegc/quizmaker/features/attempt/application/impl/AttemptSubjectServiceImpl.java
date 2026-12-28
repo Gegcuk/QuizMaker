@@ -59,7 +59,9 @@ public class AttemptSubjectServiceImpl implements AttemptSubjectService {
         String outcome = "persistence_unavailable";
         try {
             T result = transaction.execute(status -> action.get());
-            outcome = result instanceof AttemptSubjectLookup.LegacyOrUnbound ? "legacy_or_unbound" : "success";
+            if (result instanceof AttemptSubjectLookup.LegacyOrUnbound) outcome = "legacy_or_unbound";
+            else if (result instanceof AttemptSubjectLookup.GuestBound) outcome = "guest_bound";
+            else outcome = "success";
             return result;
         } catch (DatabaseConflictException failure) {
             outcome = failure.outcome();

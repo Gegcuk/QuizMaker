@@ -1,6 +1,11 @@
 package uk.gegc.quizmaker.features.attempt.guest;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -13,29 +18,43 @@ import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
 import org.springframework.aop.framework.ProxyFactory;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
 import org.springframework.transaction.interceptor.TransactionInterceptor;
 import org.springframework.transaction.support.TransactionTemplate;
+import uk.gegc.quizmaker.features.attempt.application.GuestAttemptSubjectService;
 import uk.gegc.quizmaker.features.attempt.application.GuestCapabilityService;
 import uk.gegc.quizmaker.features.attempt.application.GuestCredentialTransport;
 import uk.gegc.quizmaker.features.attempt.application.GuestCredentialTransport.Presentation;
 import uk.gegc.quizmaker.features.attempt.application.LegacyGuestPracticeLink;
+import uk.gegc.quizmaker.features.attempt.application.impl.AttemptSubjectServiceImpl;
+import uk.gegc.quizmaker.features.attempt.application.impl.GuestAttemptSubjectServiceImpl;
 import uk.gegc.quizmaker.features.attempt.application.impl.GuestCapabilityServiceImpl;
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions;
 import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccessException;
 import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestCredential;
+import uk.gegc.quizmaker.features.attempt.domain.model.subject.AttemptSubject;
+import uk.gegc.quizmaker.features.attempt.domain.model.subject.AttemptSubjectException;
+import uk.gegc.quizmaker.features.attempt.domain.model.subject.AttemptSubjectLookup;
+import uk.gegc.quizmaker.features.attempt.domain.model.subject.GuestAttemptSubject;
+import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptSubjectRepository;
 import uk.gegc.quizmaker.features.attempt.domain.repository.GuestCapabilityRepository;
+import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcAttemptAccessRepository;
+import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcAttemptSubjectRepository;
 import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcGuestCapabilityRepository;
 import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcLegacyGuestPracticeLink;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestCredential.Kind.*;
+import static uk.gegc.quizmaker.features.attempt.domain.model.subject.AttemptSubjectException.Reason.*;
 
 @Tag("db-serial")
 class GuestCapabilityMySqlIntegrationTest {
@@ -72,12 +91,20 @@ class GuestCapabilityMySqlIntegrationTest {
                 """);
         sql.execute("INSERT INTO share_links VALUES (UUID_TO_BIN(UUID()), UUID_TO_BIN(UUID()), 'QUIZ_VIEW', TRUE, NULL, NULL)");
         sql.execute("CREATE TABLE caller_effect (id BINARY(16) PRIMARY KEY)");
+        sql.execute("""
+                CREATE TABLE users (user_id BINARY(16) PRIMARY KEY, username VARCHAR(50) NOT NULL,
+                    is_active BOOLEAN NOT NULL, is_deleted BOOLEAN NOT NULL) ENGINE=InnoDB
+                """);
+        Flyway.configure().dataSource(dataSource).table("flyway_subject_fixture_history").locations("classpath:db/migration")
+                .baselineOnMigrate(true).baselineVersion("85").target("86").load().migrate();
         Flyway.configure().dataSource(dataSource).locations("classpath:db/migration")
                 .baselineOnMigrate(true).baselineVersion("225").target("226").load().migrate();
         assertThat(sql.queryForObject("SELECT COUNT(*) FROM share_links", Integer.class)).isEqualTo(1);
         assertThat(count("guest_entry_capabilities")).isZero();
         assertThat(count("guest_access_capabilities")).isZero();
         upgradeV226(dataSource);
+        assertThat(Flyway.configure().dataSource(dataSource).locations("classpath:db/migration")
+                .target("228").load().migrate().migrationsExecuted).isOne();
         sql.update("DELETE FROM share_links");
     }
 
@@ -140,11 +167,244 @@ class GuestCapabilityMySqlIntegrationTest {
     @AfterEach void reset() {
         if (sql != null) {
             sql.execute("DROP TRIGGER IF EXISTS reject_exchange");
-            for (var table : new String[]{"guest_access_capabilities", "guest_entry_capabilities", "caller_effect", "share_links"}) {
+            sql.execute("DROP TRIGGER IF EXISTS reject_guest_subject");
+            for (var table : new String[]{"attempt_participant_subject", "users", "guest_access_capabilities",
+                    "guest_entry_capabilities", "caller_effect", "share_links"}) {
                 sql.update("DELETE FROM " + table);
             }
         }
         metrics.close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void attemptGuestEvidenceSeparatesInvitedLearnersAndReplaysAfterCredentialRotation(boolean practice) {
+        var resource = practice ? new Resource(Family.PRACTICE, UUID.randomUUID(), UUID.randomUUID()) : exam;
+        var entry = issue(resource, practice ? EntryMode.PRACTICE_SHARED : EntryMode.EXAM_SHARED);
+        var firstCredential = GuestCredential.generate(ACCESS);
+        var secondCredential = GuestCredential.generate(ACCESS);
+        var first = service.exchange(resource, entry.credential(), UUID.randomUUID(), firstCredential);
+        var second = service.exchange(resource, entry.credential(), UUID.randomUUID(), secondCredential);
+        var bindings = guestSubjects(service);
+        var firstAttempt = UUID.randomUUID();
+        var secondAttempt = UUID.randomUUID();
+        var firstBinding = tx.execute(status -> bindings.bindOrReplay(firstAttempt, resource, web(firstCredential)));
+        var secondBinding = tx.execute(status -> bindings.bindOrReplay(secondAttempt, resource, web(secondCredential)));
+        assertThat(firstBinding).isEqualTo(new GuestAttemptSubject(firstAttempt, 1, first.subject(),
+                entry.entry().id(), resource, entry.entry().expiresAt()));
+        assertThat(secondBinding.guest()).isEqualTo(second.subject()).isNotEqualTo(firstBinding.guest());
+        assertThat(count("attempt_participant_subject")).isEqualTo(2);
+        assertThat(count("users")).isZero();
+
+        var replacement = GuestCredential.generate(ACCESS);
+        service.rotate(first.target(), web(firstCredential), replacement);
+        var restarted = guestSubjects(newService());
+        rejectSubject(SUBJECT_UNAVAILABLE,
+                () -> tx.execute(status -> restarted.bindOrReplay(firstAttempt, resource, web(firstCredential))));
+        var replay = tx.execute(status -> restarted.bindOrReplay(firstAttempt, resource, web(replacement)));
+        assertThat(replay).isEqualTo(firstBinding);
+        assertThat(attemptSubjects().read(firstAttempt)).isEqualTo(new AttemptSubjectLookup.GuestBound(firstBinding));
+        assertThat(attemptSubjects().read(secondAttempt)).isEqualTo(new AttemptSubjectLookup.GuestBound(secondBinding));
+        assertThat(sql.queryForMap("""
+                EXPLAIN SELECT guest_subject_id FROM attempt_participant_subject WHERE attempt_id=UUID_TO_BIN(?)
+                """, firstAttempt.toString())).containsEntry("key", "PRIMARY").containsEntry("type", "const");
+    }
+
+    @Test void guestBindingRequiresAnOnlineStartCredentialForTheExactPublicationAndOwningTransaction() {
+        var entry = issue(exam, EntryMode.EXAM_PERSONAL);
+        var credential = GuestCredential.generate(ACCESS);
+        var grant = service.exchange(exam, entry.credential(), UUID.randomUUID(), credential);
+        var bindings = guestSubjects(service);
+        var attempt = UUID.randomUUID();
+        var changedPublication = new Resource(exam.family(), exam.id(), UUID.randomUUID());
+        rejectSubject(PERSISTENCE_UNAVAILABLE, () -> bindings.bindOrReplay(attempt, exam, web(credential)));
+        rejectSubject(SUBJECT_UNAVAILABLE,
+                () -> tx.execute(status -> bindings.bindOrReplay(attempt, changedPublication, web(credential))));
+        rejectSubject(SUBJECT_UNAVAILABLE,
+                () -> tx.execute(status -> bindings.bindOrReplay(attempt, exam, web(entry.credential()))));
+        rejectSubject(SUBJECT_UNAVAILABLE, () -> tx.execute(status -> bindings.bindOrReplay(attempt, exam,
+                () -> new Presentation(credential.valueForTransport(), null, true))));
+        assertThat(firstUse(grant)).isNull();
+        assertThat(count("attempt_participant_subject")).isZero();
+
+        var accepted = tx.execute(status -> bindings.bindOrReplay(attempt, exam, web(credential)));
+        var execution = GuestCredential.generate(ACCESS);
+        service.issueAccess(grant.id(), grant.subject(), new Target(exam, Scope.EXECUTE, attempt),
+                INITIAL.plusSeconds(3000), execution);
+        rejectSubject(SUBJECT_UNAVAILABLE,
+                () -> tx.execute(status -> bindings.bindOrReplay(attempt, exam, web(execution))));
+        clock.set(grant.expiresAt());
+        rejectSubject(SUBJECT_UNAVAILABLE,
+                () -> tx.execute(status -> bindings.bindOrReplay(attempt, exam, web(credential))));
+        assertThat(attemptSubjects().read(attempt)).isEqualTo(new AttemptSubjectLookup.GuestBound(accepted));
+        assertThat(count("attempt_participant_subject")).isOne();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void guestBindingSerializesExactReplayAndConflictingFirstWriters(boolean sameGuest) throws Exception {
+        var entry = issue(exam, EntryMode.EXAM_SHARED);
+        var first = GuestCredential.generate(ACCESS);
+        var second = sameGuest ? first : GuestCredential.generate(ACCESS);
+        var firstGrant = service.exchange(exam, entry.credential(), UUID.randomUUID(), first);
+        var secondGrant = sameGuest ? firstGrant : service.exchange(exam, entry.credential(), UUID.randomUUID(), second);
+        var attempt = UUID.randomUUID();
+        var bindings = guestSubjects(service);
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var contender = tx.execute(status -> {
+                bindings.bindOrReplay(attempt, exam, web(first));
+                var pending = pool.submit(() -> {
+                    if (sameGuest) return tx.execute(other -> bindings.bindOrReplay(attempt, exam, web(second)));
+                    rejectSubject(SUBJECT_CONFLICT,
+                            () -> tx.execute(other -> bindings.bindOrReplay(attempt, exam, web(second))));
+                    return null;
+                });
+                checked(() -> awaitWaiter(sameGuest ? "guest_access_capabilities" : "attempt_participant_subject", pending));
+                return pending;
+            });
+            var retained = new GuestAttemptSubject(attempt, 1, firstGrant.subject(), firstGrant.entryId(), exam, firstGrant.expiresAt());
+            assertThat(contender.get(10, SECONDS)).isEqualTo(sameGuest ? retained : null);
+            assertThat(attemptSubjects().read(attempt)).isEqualTo(new AttemptSubjectLookup.GuestBound(retained));
+            assertThat(firstUse(secondGrant)).isEqualTo(sameGuest ? INITIAL : null);
+            assertThat(count("attempt_participant_subject")).isOne();
+        } finally {
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(10, SECONDS)).isTrue();
+        }
+    }
+
+    @Test void neitherSubtypeCanOverwriteTheOtherOrGrantGuestAccessAsAUser() {
+        var user = UUID.randomUUID();
+        sql.update("INSERT INTO users VALUES (UUID_TO_BIN(?),'registered',TRUE,FALSE)", user.toString());
+        var entry = issue(exam, EntryMode.EXAM_SHARED);
+        var credential = GuestCredential.generate(ACCESS);
+        var grant = service.exchange(exam, entry.credential(), UUID.randomUUID(), credential);
+        var authenticated = AttemptSubject.authenticated(UUID.randomUUID(), user);
+        var subjects = attemptSubjects();
+        var guests = guestSubjects(service);
+        subjects.bindOrReplay(user, authenticated);
+        rejectSubject(SUBJECT_CONFLICT, () -> tx.execute(status ->
+                guests.bindOrReplay(authenticated.attemptId(), exam, web(credential))));
+        assertThat(firstUse(grant)).isNull();
+        assertThat(subjects.read(authenticated.attemptId())).isEqualTo(new AttemptSubjectLookup.Bound(authenticated));
+
+        var guestAttempt = UUID.randomUUID();
+        tx.execute(status -> guests.bindOrReplay(guestAttempt, exam, web(credential)));
+        rejectSubject(SUBJECT_CONFLICT, () -> subjects.bindOrReplay(user, AttemptSubject.authenticated(guestAttempt, user)));
+        var access = new JdbcAttemptAccessRepository(new NamedParameterJdbcTemplate(sql));
+        var restricted = tx.execute(status -> access.lockEvidence(guestAttempt, user));
+        assertThat(restricted).isEmpty();
+        rejectInvalidIdentityShape(() -> sql.update("""
+                UPDATE attempt_participant_subject SET user_id=UUID_TO_BIN(?) WHERE attempt_id=UUID_TO_BIN(?)
+                """, user.toString(), guestAttempt.toString()));
+        rejectInvalidIdentityShape(() -> sql.update("""
+                UPDATE attempt_participant_subject SET guest_resource_family=NULL WHERE attempt_id=UUID_TO_BIN(?)
+                """, guestAttempt.toString()));
+        assertThat(count("attempt_participant_subject")).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void guestAndUserFirstWritersUseOneAttemptSlot(boolean guestFirst) throws Exception {
+        var user = UUID.randomUUID();
+        sql.update("INSERT INTO users VALUES (UUID_TO_BIN(?),'registered',TRUE,FALSE)", user.toString());
+        var entry = issue(exam, EntryMode.EXAM_SHARED);
+        var credential = GuestCredential.generate(ACCESS);
+        var grant = service.exchange(exam, entry.credential(), UUID.randomUUID(), credential);
+        var attempt = UUID.randomUUID();
+        var users = attemptSubjects();
+        var guests = guestSubjects(service);
+        var userSubject = AttemptSubject.authenticated(attempt, user);
+        Runnable guestWrite = () -> guests.bindOrReplay(attempt, exam, web(credential));
+        Runnable userWrite = () -> users.bindOrReplay(user, userSubject);
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var contender = tx.execute(status -> {
+                (guestFirst ? guestWrite : userWrite).run();
+                var pending = pool.submit(() -> rejectSubject(SUBJECT_CONFLICT, () ->
+                        tx.executeWithoutResult(other -> (guestFirst ? userWrite : guestWrite).run())));
+                checked(() -> awaitWaiter("attempt_participant_subject", pending));
+                return pending;
+            });
+            contender.get(10, SECONDS);
+            var expected = guestFirst
+                    ? new AttemptSubjectLookup.GuestBound(new GuestAttemptSubject(attempt, 1, grant.subject(), grant.entryId(), exam, grant.expiresAt()))
+                    : new AttemptSubjectLookup.Bound(userSubject);
+            assertThat(users.read(attempt)).isEqualTo(expected);
+            assertThat(firstUse(grant)).isEqualTo(guestFirst ? INITIAL : null);
+            assertThat(count("attempt_participant_subject")).isOne();
+        } finally {
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(10, SECONDS)).isTrue();
+        }
+    }
+
+    @Test void reachedGuestInsertFailureAndCallerRollbackLeaveNeitherSubjectNorFirstUse() {
+        var entry = issue(exam, EntryMode.EXAM_SHARED);
+        var credential = GuestCredential.generate(ACCESS);
+        var grant = service.exchange(exam, entry.credential(), UUID.randomUUID(), credential);
+        var attempt = UUID.randomUUID();
+        var guestSubjects = guestSubjects(service);
+        sql.execute("""
+                CREATE TRIGGER reject_guest_subject AFTER INSERT ON attempt_participant_subject FOR EACH ROW
+                BEGIN
+                    SET @guest_subject_insert_reached = (NEW.subject_type = 'CAPABILITY_GUEST');
+                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'private fixture diagnostic';
+                END
+                """);
+        rejectSubject(PERSISTENCE_UNAVAILABLE, () -> tx.execute(status -> {
+            try {
+                return guestSubjects.bindOrReplay(attempt, exam, web(credential));
+            } catch (AttemptSubjectException failure) {
+                assertThat(sql.queryForObject("SELECT @guest_subject_insert_reached", Integer.class)).isOne();
+                assertThat(status.isRollbackOnly()).isTrue();
+                throw failure;
+            }
+        }));
+        assertThat(firstUse(grant)).isNull();
+        assertThat(attemptSubjects().read(attempt)).isInstanceOf(AttemptSubjectLookup.LegacyOrUnbound.class);
+        sql.execute("DROP TRIGGER reject_guest_subject");
+        tx.executeWithoutResult(status -> {
+            guestSubjects.bindOrReplay(attempt, exam, web(credential));
+            assertThat(firstUse(grant)).isEqualTo(INITIAL);
+            assertThat(count("attempt_participant_subject")).isOne();
+            status.setRollbackOnly();
+        });
+        assertThat(firstUse(grant)).isNull();
+        assertThat(count("attempt_participant_subject")).isZero();
+        var retried = tx.execute(status -> guestSubjects(newService()).bindOrReplay(attempt, exam, web(credential)));
+        assertThat(retried).isNotNull();
+        assertThat(firstUse(grant)).isEqualTo(INITIAL);
+        assertThat(count("attempt_participant_subject")).isOne();
+    }
+
+    @Test void guestSubjectDiagnosticsUseRedactedJdbcParametersAndBoundedMetrics() {
+        var entry = issue(exam, EntryMode.EXAM_SHARED);
+        var credential = GuestCredential.generate(ACCESS);
+        var grant = service.exchange(exam, entry.credential(), UUID.randomUUID(), credential);
+        var attempt = UUID.randomUUID();
+        var logger = (Logger) LoggerFactory.getLogger("org.springframework.jdbc.core.StatementCreatorUtils");
+        var originalLevel = logger.getLevel();
+        var appender = new ListAppender<ILoggingEvent>();
+        appender.start();
+        logger.addAppender(appender);
+        logger.setLevel(Level.TRACE);
+        try {
+            var binding = tx.execute(status -> guestSubjects(service).bindOrReplay(attempt, exam, web(credential)));
+            var read = attemptSubjects().read(attempt);
+            var messages = String.join("\n", appender.list.stream().map(ILoggingEvent::getFormattedMessage).toList());
+            assertThat(messages).contains("[private SQL text]").doesNotContain(credential.valueForTransport(),
+                    attempt.toString(), grant.id().toString(), grant.entryId().toString(),
+                    grant.subject().id().toString(), exam.id().toString(), exam.publication().toString());
+            assertThat(read.toString()).contains(binding.toString()).doesNotContain(attempt.toString());
+            assertThat(metrics.get("quizmaker.attempt.guest.subject.bindings").tags("outcome", "bound_or_replayed")
+                    .counter().count()).isEqualTo(1);
+        } finally {
+            logger.detachAppender(appender);
+            logger.setLevel(originalLevel);
+            appender.stop();
+        }
     }
 
     @Test void sharedEntryProducesIndependentGuestsAndLostResponseReplaysIntoFreshService() {
@@ -519,6 +779,39 @@ class GuestCapabilityMySqlIntegrationTest {
         var repo = transactional(new JdbcGuestCapabilityRepository(sql), GuestCapabilityRepository.class);
         var legacy = transactional(new JdbcLegacyGuestPracticeLink(sql, clock), LegacyGuestPracticeLink.class);
         return new GuestCapabilityServiceImpl(repo, legacy, clock, manager, metrics);
+    }
+
+    private GuestAttemptSubjectService guestSubjects(GuestCapabilityService capabilities) {
+        return new GuestAttemptSubjectServiceImpl(capabilities, subjectRepository(), manager, metrics);
+    }
+
+    private AttemptSubjectServiceImpl attemptSubjects() {
+        return new AttemptSubjectServiceImpl(subjectRepository(), manager, metrics);
+    }
+
+    private AttemptSubjectRepository subjectRepository() {
+        var repository = new JdbcAttemptSubjectRepository(new NamedParameterJdbcTemplate(sql));
+        return transactional(repository, AttemptSubjectRepository.class);
+    }
+
+    private static Instant firstUse(Grant grant) {
+        return sql.queryForObject("""
+                SELECT first_used_at FROM guest_access_capabilities WHERE id=UUID_TO_BIN(?)
+                """, (row, index) -> {
+                    var time = row.getObject("first_used_at", LocalDateTime.class);
+                    return time == null ? null : time.toInstant(ZoneOffset.UTC);
+                }, grant.id().toString());
+    }
+
+    private static void rejectSubject(AttemptSubjectException.Reason reason, Runnable action) {
+        assertThatThrownBy(action::run).isInstanceOfSatisfying(AttemptSubjectException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(reason)).hasNoCause();
+    }
+
+    private static void rejectInvalidIdentityShape(Runnable action) {
+        assertThatExceptionOfType(DataAccessException.class).isThrownBy(action::run).satisfies(failure ->
+                assertThat(failure.getMostSpecificCause()).isInstanceOfSatisfying(SQLException.class,
+                        sqlFailure -> assertThat(sqlFailure.getErrorCode()).isEqualTo(3819)));
     }
 
     private static <T> T transactional(Object target, Class<T> contract) {

@@ -23,6 +23,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccessExceptio
 import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestCredential.Fingerprint;
 import uk.gegc.quizmaker.features.attempt.domain.repository.GuestCapabilityRepository;
 import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
+import uk.gegc.quizmaker.shared.util.PrivateSqlText;
 
 import static uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccessException.Reason.UNAVAILABLE;
 
@@ -201,7 +202,7 @@ public class JdbcGuestCapabilityRepository implements GuestCapabilityRepository 
     }
 
     private static Object[] sqlParams(Object[] params) {
-        return Arrays.stream(params).map(value -> value instanceof UUID id ? id.toString() : value).toArray();
+        return Arrays.stream(params).map(value -> value instanceof UUID id ? PrivateSqlText.of(id.toString()) : value).toArray();
     }
 
     private static <T> T safe(Supplier<T> action) {

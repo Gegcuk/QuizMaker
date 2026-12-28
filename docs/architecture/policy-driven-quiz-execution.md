@@ -3384,6 +3384,29 @@ throttling belong to #801, typed attempt subject persistence to #624, and partic
 purposes. Recovery and cleanup before guest activation belong to #1049. This feature runs only on
 the server and adds no HTTP routes or offline grants.
 
+### Guest attempt identity (#624)
+
+A target attempt has one participant slot. V228 preserves the primary key, existing user
+bindings and the user foreign key. A `CAPABILITY_GUEST/v1` row has a pseudonym, the original
+entry reference, the exact quiz/revision or assignment/publication, and the admission expiry.
+Only an `AUTHENTICATED_USER/v1` row can have a user ID. Guest rows store no names, email
+addresses or credential material. Rotation preserves the guest, entry, publication and expiry.
+
+The trusted start owner allocates the attempt ID and supplies the exact resource in its
+writable READ COMMITTED transaction. `GuestAttemptSubjectService` validates current
+`START` access through #611, holds its admission locks through commit, and binds the
+participant in that same transaction. Exact replay returns the original binding. A different
+guest or user cannot claim the same slot. An unsuccessful binding rolls back first-use
+evidence along with the caller's writes. This boundary records identity. Eligibility,
+attempt creation and capacity belong to the start owner, and current attempt access
+belongs to #625/#626.
+
+The internal subject lookup distinguishes guest and user bindings. Unbound and historical
+sentinel attempts retain their existing legacy projection and are never backfilled. A binding
+can remain as evidence after admission ends and grants no offline permission. #1049 uses
+the original expiry and retained scope to apply A30 and reconcile restored records before
+guest activation. The #623 adapter owns the first public start integration.
+
 ### Authenticated subject resolution (#536)
 
 `AuthenticatedSubjectResolver` is an internal application interface returning the existing

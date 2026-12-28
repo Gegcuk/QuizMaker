@@ -44,6 +44,7 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.subject.AttemptSub
 @Tag("db-serial")
 class AttemptSubjectMySqlIntegrationTest {
     private static final String HISTORY = "flyway_attempt_subject_history";
+    private static final String UPGRADE_HISTORY = "flyway_attempt_subject_upgrade_history";
     private static SubjectDataSource source;
     private static JdbcTemplate sql;
     private static DataSourceTransactionManager manager;
@@ -87,8 +88,7 @@ class AttemptSubjectMySqlIntegrationTest {
         // This asserts source preservation, not that current APIs can create a null-user attempt.
         sql.execute("CREATE TABLE subject_legacy_fixture (id BINARY(16) PRIMARY KEY,user_id BINARY(16) NULL,marker VARCHAR(30))");
         sql.update("INSERT INTO subject_legacy_fixture VALUES (?,NULL,'unchanged')", bytes(id("legacy-null")));
-        Flyway.configure().dataSource(source).table(HISTORY).locations("classpath:db/migration")
-                .baselineOnMigrate(true).baselineVersion("85").target("86").load().migrate();
+        migrateSubjectTable();
         metrics = new SimpleMeterRegistry();
         service = service(manager);
         source.reset();
@@ -109,9 +109,17 @@ class AttemptSubjectMySqlIntegrationTest {
 
     private static void dropOwnedTables() {
         source.reset();
-        for (String table : List.of("attempt_trace_identity", "attempt_trace_event", "attempt_trace_stream", "attempt_participant_subject", HISTORY, "subject_legacy_fixture")) {
+        for (String table : List.of("attempt_trace_identity", "attempt_trace_event", "attempt_trace_stream",
+                "attempt_participant_subject", HISTORY, UPGRADE_HISTORY, "subject_legacy_fixture")) {
             sql.execute("DROP TABLE IF EXISTS " + table);
         }
+    }
+
+    private static void migrateSubjectTable() {
+        Flyway.configure().dataSource(source).table(HISTORY).locations("classpath:db/migration")
+                .baselineOnMigrate(true).baselineVersion("85").target("86").load().migrate();
+        Flyway.configure().dataSource(source).table(UPGRADE_HISTORY).locations("classpath:db/migration")
+                .baselineOnMigrate(true).baselineVersion("227").target("228").load().migrate();
     }
 
     @Test
@@ -171,8 +179,8 @@ class AttemptSubjectMySqlIntegrationTest {
         // Re-running the real migration must not backfill any source shape.
         sql.execute("DROP TABLE attempt_participant_subject");
         sql.execute("DROP TABLE " + HISTORY);
-        Flyway.configure().dataSource(source).table(HISTORY).locations("classpath:db/migration")
-                .baselineOnMigrate(true).baselineVersion("85").target("86").load().migrate();
+        sql.execute("DROP TABLE " + UPGRADE_HISTORY);
+        migrateSubjectTable();
         source.selects.clear();
         for (String key : List.of("legacy-user", "legacy-sentinel", "legacy-null", "absent")) {
             assertThat(service.read(id(key))).isEqualTo(new AttemptSubjectLookup.LegacyOrUnbound());
@@ -302,13 +310,13 @@ class AttemptSubjectMySqlIntegrationTest {
         var binding = AttemptSubject.authenticated(id("corrupt"), user);
         service.bindOrReplay(user, binding);
         boolean version = column.equals("schema_version");
-        sql.execute("ALTER TABLE attempt_participant_subject DROP CHECK " + (version ? "chk_attempt_subject_version" : "chk_attempt_subject_type"));
-        sql.update("UPDATE attempt_participant_subject SET " + column + "=?", version ? 2 : "CAPABILITY_GUEST");
+        sql.execute("ALTER TABLE attempt_participant_subject DROP CHECK " + (version ? "chk_attempt_subject_version" : "chk_attempt_subject_identity"));
+        sql.update("UPDATE attempt_participant_subject SET " + column + "=?", version ? 2 : "UNKNOWN_SUBTYPE");
         var reason = version ? UNSUPPORTED_VERSION : UNSUPPORTED_TYPE;
         rejected(() -> service.read(binding.attemptId()), reason);
         rejected(() -> service.bindOrReplay(user, binding), reason);
         assertThat(sql.queryForObject("SELECT " + column + " FROM attempt_participant_subject", String.class))
-                .isEqualTo(version ? "2" : "CAPABILITY_GUEST");
+                .isEqualTo(version ? "2" : "UNKNOWN_SUBTYPE");
         assertThat(count()).isEqualTo(1);
     }
 
@@ -451,7 +459,9 @@ class AttemptSubjectMySqlIntegrationTest {
     }
 
     private static void insert(UUID attempt, int version, String type, UUID user) {
-        sql.update("INSERT INTO attempt_participant_subject VALUES (?,?,?,?)", bytes(attempt), version, type, bytes(user));
+        sql.update("""
+                INSERT INTO attempt_participant_subject (attempt_id,schema_version,subject_type,user_id) VALUES (?,?,?,?)
+                """, bytes(attempt), version, type, bytes(user));
     }
 
     private Outcome bindOutcome(AttemptSubject subject, String isolation) {

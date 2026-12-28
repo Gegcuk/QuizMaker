@@ -22,7 +22,7 @@ public interface AttemptSubjectService {
      * Internal evidence read, not an authorization check. Never infers a subject from legacy
      * user/sentinel/null rows. An ordinary read honors the caller's transaction isolation;
      * use bindOrReplay's return value after a replay in an older REPEATABLE_READ snapshot.
-     * Retained bindings remain readable as evidence after a user is deactivated/soft-deleted.
+     * Retained bindings may outlast account eligibility or guest admission.
      */
     AttemptSubjectLookup read(UUID attemptId);
 }

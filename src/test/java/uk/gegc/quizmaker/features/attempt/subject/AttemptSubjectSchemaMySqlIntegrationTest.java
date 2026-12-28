@@ -35,11 +35,21 @@ import static org.assertj.core.api.Assertions.*;
 @Tag("db-serial")
 class AttemptSubjectSchemaMySqlIntegrationTest {
     @Test
-    void fullFlywayV86SchemaValidatesRealMappingsWithoutRecreatingLegacyTables() {
+    void upgradeFromV227PreservesAnExistingUserBindingAndValidatesRealMappings() {
         try (var schema = new OwnedSchema()) {
-            Flyway.configure().dataSource(schema.source).locations("classpath:db/migration")
-                    .target("86").load().migrate();
-            assertThat(schema.sql.queryForObject("SELECT version FROM flyway_schema_history WHERE success=1 ORDER BY installed_rank DESC LIMIT 1", String.class)).isEqualTo("86");
+            var flyway = Flyway.configure().dataSource(schema.source).locations("classpath:db/migration");
+            flyway.target("227").load().migrate();
+            var user = insertUser(schema.sql);
+            var attempt = UUID.randomUUID();
+            insertBinding(schema.sql, user, attempt);
+            var upgrade = flyway.target("228").load();
+            assertThat(upgrade.migrate().migrationsExecuted).isOne();
+            upgrade.validate();
+            assertThat(schema.sql.queryForObject("""
+                    SELECT COUNT(*) FROM attempt_participant_subject WHERE attempt_id=UUID_TO_BIN(?)
+                        AND schema_version=1 AND subject_type='AUTHENTICATED_USER' AND user_id=UUID_TO_BIN(?)
+                        AND guest_subject_id IS NULL
+                    """, Integer.class, attempt.toString(), user.toString())).isOne();
             assertThat(foreignKeyCount(schema.sql, "fk_quiz_creator")).isEqualTo(1);
             assertThat(foreignKeyCount(schema.sql, "fk_attempt_subject_user")).isEqualTo(1);
             var before = schema.sql.queryForMap("SHOW CREATE TABLE users");
@@ -101,10 +111,16 @@ class AttemptSubjectSchemaMySqlIntegrationTest {
         Flyway.configure().dataSource(schema.source).locations("classpath:db/migration")
                 .baselineOnMigrate(true).baselineVersion("85").target("86").load().migrate();
         UUID user = insertUser(schema.sql);
-        schema.sql.update("INSERT INTO attempt_participant_subject VALUES (UUID_TO_BIN(?),1,'AUTHENTICATED_USER',UUID_TO_BIN(?))",
-                UUID.randomUUID().toString(), user.toString());
+        insertBinding(schema.sql, user, UUID.randomUUID());
         assertThat(foreignKeyCount(schema.sql, "fk_attempt_subject_user")).isEqualTo(1);
         assertThat(schema.sql.queryForObject("SELECT COUNT(*) FROM attempt_participant_subject", Integer.class)).isEqualTo(1);
+    }
+
+    private static void insertBinding(JdbcTemplate sql, UUID user, UUID attempt) {
+        sql.update("""
+                INSERT INTO attempt_participant_subject (attempt_id,schema_version,subject_type,user_id)
+                VALUES (UUID_TO_BIN(?),1,'AUTHENTICATED_USER',UUID_TO_BIN(?))
+                """, attempt.toString(), user.toString());
     }
 
     private static LocalContainerEntityManagerFactoryBean factory(DriverManagerDataSource source, String action, boolean withSubject) {

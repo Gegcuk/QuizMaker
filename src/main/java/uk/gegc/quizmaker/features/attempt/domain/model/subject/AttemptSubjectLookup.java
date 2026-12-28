@@ -8,5 +8,9 @@ public sealed interface AttemptSubjectLookup {
         public Bound { Objects.requireNonNull(subject); }
     }
 
+    record GuestBound(GuestAttemptSubject subject) implements AttemptSubjectLookup {
+        public GuestBound { Objects.requireNonNull(subject); }
+    }
+
     record LegacyOrUnbound() implements AttemptSubjectLookup { }
 }
