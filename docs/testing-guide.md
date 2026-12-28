@@ -3,8 +3,10 @@
 ## Scoped guest access (#611)
 
 Use disposable MySQL 8.4 with the test administrator configured according to the local verification
-guide. The focused test uses its own catalog with a pre-V226 legacy link fixture and applies the
-actual V226 migration.
+guide. The focused test uses its own catalog with a pre-V226 legacy link fixture. It applies
+V226, seeds an existing legacy mapping and rotated credential, and then applies V227. The test
+verifies that the earlier use time is carried to the root and the legacy mapping and receipts
+survive without the extra fingerprint.
 
 ```sh
 python3 -B tools/agent/verify.py test GuestCredentialTest GuestCapabilityMySqlIntegrationTest
@@ -13,8 +15,11 @@ python3 -B tools/agent/verify.py test GuestCredentialTest GuestCapabilityMySqlIn
 The tests exercise current authority on both dedicated transports, malformed and conflicting inputs,
 scope/publication boundaries, exact expiry, historical exchange and rotation receipts, and legacy
 link withdrawal. The MySQL tests check the fingerprint index, separately committed guests, real
-entry row-lock waits in both use/withdrawal orders, and an independent exchange while a contender
-waits. A synthetic trigger reaches a write between the new credential and personal invitation
+entry row-lock waits in both use/withdrawal orders, a second start on the same shared entry
+while the first transaction holds its lock, and an independent exchange while a contender
+waits. Multiple rotations preserve the original seven-day boundary and a rolled-back first use
+leaves no timestamp. Reusable and one-time legacy mappings both reconcile after service
+reconstruction with the original exchange receipt. A synthetic trigger reaches a write between the new credential and personal invitation
 consumption. A fresh connection checks rollback before exact retry. First use commits with the
 protected caller effect. The production repository uses scalar JDBC projections, so there is no
 JPA relationship loading to measure. Existing shared-link HTTP tests still cover the legacy success

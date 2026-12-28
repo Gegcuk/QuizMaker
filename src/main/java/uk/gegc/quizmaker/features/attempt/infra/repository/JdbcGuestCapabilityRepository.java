@@ -59,6 +59,29 @@ public class JdbcGuestCapabilityRepository implements GuestCapabilityRepository 
                 entry.legacyLinkId());
     }
 
+    @Override public void insertLegacyEntryIfMissing(Entry entry, Instant now) {
+        safe(() -> jdbc.update("""
+                INSERT INTO guest_entry_capabilities
+                    (id, schema_version, family, resource_id, publication_id, mode, issued_at, expires_at, legacy_link_id)
+                VALUES (UUID_TO_BIN(?), ?, ?, UUID_TO_BIN(?), UUID_TO_BIN(?), ?, ?, ?, UUID_TO_BIN(?))
+                ON DUPLICATE KEY UPDATE id=guest_entry_capabilities.id
+                """, sqlParams(new Object[]{entry.id(), GuestAccess.VERSION, entry.resource().family().name(),
+                entry.resource().id(), entry.resource().publication(), entry.mode().name(), dbTime(now),
+                dbTime(entry.expiresAt()), entry.legacyLinkId()})));
+    }
+
+    @Override public Optional<EntryRow> shareEntry(UUID id) {
+        return one(ENTRY + "WHERE id=UUID_TO_BIN(?) FOR SHARE", JdbcGuestCapabilityRepository::entry, id);
+    }
+
+    @Override public Optional<EntryRow> findLegacyEntry(UUID linkId) {
+        return one(ENTRY + "WHERE legacy_link_id=UUID_TO_BIN(?)", JdbcGuestCapabilityRepository::entry, linkId);
+    }
+
+    @Override public Optional<EntryRow> lockLegacyEntry(UUID linkId) {
+        return one(ENTRY + "WHERE legacy_link_id=UUID_TO_BIN(?) FOR UPDATE", JdbcGuestCapabilityRepository::entry, linkId);
+    }
+
     @Override public Optional<EntryRow> lockEntry(UUID id) {
         return one(ENTRY + "WHERE id=UUID_TO_BIN(?) FOR UPDATE", JdbcGuestCapabilityRepository::entry, id);
     }
@@ -118,8 +141,11 @@ public class JdbcGuestCapabilityRepository implements GuestCapabilityRepository 
         update("UPDATE guest_access_capabilities SET withdrawn_at=? WHERE id=UUID_TO_BIN(?)", dbTime(now), root);
     }
 
-    @Override public void markUsed(UUID id, Instant now) {
-        update("UPDATE guest_access_capabilities SET first_used_at=? WHERE id=UUID_TO_BIN(?)", dbTime(now), id);
+    @Override public void markRootUsed(UUID root, Instant now) {
+        update("""
+                UPDATE guest_access_capabilities SET first_used_at=?
+                WHERE id=UUID_TO_BIN(?) AND id=root_id AND first_used_at IS NULL
+                """, dbTime(now), root);
     }
 
     private static EntryRow entry(ResultSet row, int index) throws SQLException {
@@ -127,7 +153,8 @@ public class JdbcGuestCapabilityRepository implements GuestCapabilityRepository 
         String legacyLink = row.getString("legacy_link");
         var entry = new Entry(id(row, "id"), resource(row), EntryMode.valueOf(row.getString("mode")),
                 instant(row, "expires_at"), legacyLink == null ? null : UUID.fromString(legacyLink));
-        return new EntryRow(entry, digest(row), instant(row, "revoked_at"), instant(row, "exchanged_at"));
+        return new EntryRow(entry, legacyLink == null ? digest(row) : null,
+                instant(row, "revoked_at"), instant(row, "exchanged_at"));
     }
 
     private static AccessRow access(ResultSet row, int index) throws SQLException {

@@ -3347,24 +3347,35 @@ A personal exam invitation supports one committed exchange. A shared exam link c
 guests through distinct exchanges. Personal invitations expire within 30 days and exam entries
 respect the earlier assignment deadline. A downstream issuer supplies the applicable execution
 or disclosure deadline after verifying the specific admission, attempt or released result.
-Untimed practice execution cannot extend beyond seven days from the start grant's first use.
+Untimed practice execution is bounded by seven days from the first committed use of the root
+start grant. All rotated credentials share this timestamp. A rolled-back use leaves the anchor
+unset. V227 projects the earliest existing use across each V226 rotation chain onto its root.
 An exchange only issues start rights. Closing the entry blocks new admission, while existing
 execution and result grants have their own lifetime and withdrawal checks.
 
 Resource owners establish current authority for issue and withdrawal. The transport port accepts
 one dedicated guest cookie or header from a trusted adapter. Mixed authenticated and guest inputs
 are denied. Use the transactional service boundary for operations whose authority must hold
-through commit. It locks the entry for admission, then the original credential row for the logical
-grant, then the current credential when rotated. A competing entry withdrawal either commits
-before admission and denies it or follows a committed admission. A one-time exchange, its
+through commit. Admission takes a shared lock on the entry, then locks the root grant and the
+current credential when rotated. Distinct guests of the same shared link can commit independent
+starts. Entry withdrawal takes an exclusive lock and either closes admission before the start,
+or follows a committed start. Exchange uses a short exclusive entry lock to serialize receipt
+creation, including for personal invitations. A one-time exchange, its
 credential insert, and the consumption marker commit together. A failure rolls them back together.
 First successful use is bounded evidence and writes in the same transaction as the caller's effect.
 The owning operation still reconciles its own command identity.
 
-The internal legacy adapter locks the exact existing link and accepts its documented practice
-scopes, preserving one-time versus reusable mode and any earlier expiry. The new entry remembers
-the legacy link and checks it again before admission. Historical attempts that use the anonymous
-sentinel stay in the legacy inventory. Route ownership remains with #623. Public exchange and
+The internal legacy adapter keeps one entry mapping per validated legacy link, bound to the
+authorized practice revision, one-time or reusable mode and captured expiry. The legacy link's earlier
+expiry still bounds access. V227 preserves existing mapping identities and receipts and removes
+the now-unused separate entry fingerprints. The owning adapter validates the original legacy
+bearer before each invocation and passes the trusted link ID to the internal exchange. After a
+restart the adapter can reuse the existing mapping within its captured window. An exact exchange
+reconciles with its original replacement credential and command ID. A fresh exchange of an active
+reusable link uses a fresh command ID and prepared access credential and yields a separate guest.
+Personal-mode consumption remains attached to the mapping. The service rechecks the current
+legacy link under a shared lock before exchange or admission. Historical attempts that use the
+anonymous sentinel stay in the legacy inventory. Route ownership remains with #623. Public exchange and
 throttling belong to #801, typed attempt subject persistence to #624, and participant access to
 #625/#626. The dedicated expiry indices and original timestamps support the two A30 retention
 purposes. Recovery and cleanup before guest activation belong to #1049. This feature runs only on

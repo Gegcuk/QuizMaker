@@ -19,7 +19,11 @@ public interface GuestCapabilityRepository {
     }
 
     void insertEntry(Entry entry, Fingerprint fingerprint, Instant now);
+    void insertLegacyEntryIfMissing(Entry entry, Instant now);
+    Optional<EntryRow> shareEntry(UUID id);
     Optional<EntryRow> lockEntry(UUID id);
+    Optional<EntryRow> findLegacyEntry(UUID linkId);
+    Optional<EntryRow> lockLegacyEntry(UUID linkId);
     Optional<EntryRow> lockEntry(Fingerprint fingerprint);
     void closeEntry(UUID id, Instant now);
     void markExchanged(UUID id, Instant now);
@@ -32,5 +36,5 @@ public interface GuestCapabilityRepository {
     void insertAccess(Grant grant, Fingerprint fingerprint, Instant now, UUID exchangeId, UUID predecessor, UUID root);
     void closeAccess(UUID id, Instant now);
     void withdrawAccess(UUID rootId, Instant now);
-    void markUsed(UUID id, Instant now);
+    void markRootUsed(UUID root, Instant now);
 }

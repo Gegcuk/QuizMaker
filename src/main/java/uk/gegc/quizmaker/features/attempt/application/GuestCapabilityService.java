@@ -11,8 +11,11 @@ public interface GuestCapabilityService {
     Entry issueEntry(Resource resource, EntryMode mode, Instant expiresAt, Instant accessDeadline,
                      GuestCredential preparedEntry);
 
-    /** The compatibility adapter must supply a validated legacy link and authorized quiz revision. */
-    Entry issueLegacyEntry(Resource practice, UUID trustedLinkId, Instant expiresAt, GuestCredential preparedEntry);
+    /** Attach or recover the mapping for an already validated legacy link and authorized quiz revision. */
+    Entry issueLegacyEntry(Resource practice, UUID trustedLinkId, Instant expiresAt);
+
+    /** The trusted adapter validates the original legacy bearer again before every exchange or replay. */
+    Grant exchangeLegacy(Resource practice, UUID trustedLinkId, UUID exchangeId, GuestCredential replacement);
 
     /**
      * Replacement is generated with secure randomness by the trusted adapter. Retain it privately

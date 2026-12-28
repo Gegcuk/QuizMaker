@@ -5,7 +5,6 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Locale;
-import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Supplier;
 import org.springframework.dao.DataAccessException;
@@ -52,74 +51,99 @@ public class GuestCapabilityServiceImpl implements GuestCapabilityService {
 
     @Override public Entry issueEntry(Resource resource, EntryMode mode, Instant expiresAt, Instant accessDeadline,
                                       GuestCredential preparedEntry) {
-        return execute("issue_entry", () -> storeEntry(resource, mode, expiresAt, accessDeadline, preparedEntry, null));
-    }
-
-    @Override public Entry issueLegacyEntry(Resource practice, UUID trustedLinkId, Instant expiresAt,
-                                             GuestCredential preparedEntry) {
-        return execute("issue_legacy", () -> {
-            require(trustedLinkId != null, DENIED);
-            return storeEntry(practice, null, expiresAt, null, preparedEntry, trustedLinkId);
+        return execute("issue_entry", () -> {
+            require(resource != null && mode != null && resource.family() == mode.family(), DENIED);
+            var fingerprint = fingerprint(preparedEntry, ENTRY);
+            var old = repository.lockEntry(fingerprint).orElse(null);
+            var expires = time(expiresAt);
+            var now = now();
+            validateEntryLifetime(mode, expires, accessDeadline, now);
+            if (old != null) {
+                require(old.entry().legacyLinkId() == null && fingerprint.matches(old.fingerprint()), DENIED);
+                require(old.entry().mode() == mode && old.entry().expiresAt().equals(expires), CONFLICT);
+                activeEntry(old, resource);
+                return old.entry();
+            }
+            var entry = new Entry(UUID.randomUUID(), resource, mode, expires, null);
+            repository.insertEntry(entry, fingerprint, now);
+            return entry;
         });
     }
 
-    private Entry storeEntry(Resource resource, EntryMode mode, Instant expiresAt, Instant accessDeadline,
-                             GuestCredential prepared, UUID legacyId) {
-        var fingerprint = fingerprint(prepared, ENTRY);
-        var old = repository.lockEntry(fingerprint).orElse(null);
-        if (legacyId != null) {
-            var evidence = legacy.lock(legacyId, resource);
-            mode = evidence.mode();
-            accessDeadline = evidence.legacyExpiresAt();
-        }
-        require(resource != null && mode != null && resource.family() == mode.family(), DENIED);
-        var expires = time(expiresAt);
-        var now = now();
+    @Override public Entry issueLegacyEntry(Resource practice, UUID trustedLinkId, Instant expiresAt) {
+        return execute("issue_legacy", () -> {
+            require(trustedLinkId != null, DENIED);
+            // The usual path finds the immutable link mapping before locking either authority row.
+            var found = repository.findLegacyEntry(trustedLinkId).orElse(null);
+            if (found != null) return existingLegacy(found.entry().id(), practice, expiresAt);
+
+            var evidence = legacy.lock(trustedLinkId, practice);
+            var now = now();
+            var expires = time(expiresAt);
+            validateEntryLifetime(evidence.mode(), expires, evidence.legacyExpiresAt(), now);
+            repository.insertLegacyEntryIfMissing(new Entry(UUID.randomUUID(), practice, evidence.mode(),
+                    expires, trustedLinkId), now);
+            var stored = repository.findLegacyEntry(trustedLinkId).orElseThrow(GuestCapabilityServiceImpl::denied);
+            return existingLegacy(stored.entry().id(), practice, expiresAt);
+        });
+    }
+
+    private Entry existingLegacy(UUID entryId, Resource practice, Instant expiresAt) {
+        var row = repository.shareEntry(entryId).orElseThrow(GuestCapabilityServiceImpl::denied);
+        activeEntry(row, practice);
+        require(row.entry().expiresAt().equals(time(expiresAt)), CONFLICT);
+        return row.entry();
+    }
+
+    private static void validateEntryLifetime(EntryMode mode, Instant expires, Instant deadline, Instant now) {
         require(now.isBefore(expires), DENIED);
-        require(accessDeadline == null ? mode.family() != Family.EXAM : !expires.isAfter(time(accessDeadline)), DENIED);
+        require(deadline == null ? mode.family() != Family.EXAM : !expires.isAfter(time(deadline)), DENIED);
         require(!mode.singleExchange() || !expires.isAfter(now.plus(Duration.ofDays(30))), DENIED);
-        if (old != null) {
-            require(fingerprint.matches(old.fingerprint()), DENIED);
-            require(old.entry().mode() == mode && old.entry().expiresAt().equals(expires)
-                    && Objects.equals(legacyId, old.entry().legacyLinkId()), CONFLICT);
-            activeEntry(old, resource);
-            return old.entry();
-        }
-        var entry = new Entry(UUID.randomUUID(), resource, mode, expires, legacyId);
-        repository.insertEntry(entry, fingerprint, now);
-        return entry;
     }
 
     @Override public Grant exchange(Resource resource, GuestCredential entry, UUID exchangeId,
                                     GuestCredential replacement) {
         return execute("exchange", () -> {
-            require(exchangeId != null, DENIED);
             var presented = fingerprint(entry, ENTRY);
-            var next = fingerprint(replacement, ACCESS);
             var row = repository.lockEntry(presented).orElseThrow(GuestCapabilityServiceImpl::denied);
-            require(presented.matches(row.fingerprint()), DENIED);
-            var now = activeEntry(row, resource);
-            var receipt = repository.findExchange(row.entry().id(), exchangeId).orElse(null);
-            if (receipt != null) {
-                // A known exchange ID alone cannot disclose the historical grant.
-                require(next.matches(receipt.fingerprint()), DENIED);
-                replay("exchange");
-                return receipt.grant();
-            }
-            require(row.exchangedAt() == null, DENIED);
-            var grant = new Grant(UUID.randomUUID(), row.entry().id(), new Subject(UUID.randomUUID()),
-                    Target.start(resource), row.entry().expiresAt());
-            repository.insertAccess(grant, next, now, exchangeId, null, grant.id());
-            if (row.entry().mode().singleExchange()) repository.markExchanged(row.entry().id(), now);
-            return grant;
+            require(row.entry().legacyLinkId() == null && presented.matches(row.fingerprint()), DENIED);
+            return exchange(row, resource, exchangeId, replacement);
         });
+    }
+
+    @Override public Grant exchangeLegacy(Resource practice, UUID trustedLinkId, UUID exchangeId,
+                                          GuestCredential replacement) {
+        return execute("exchange_legacy", () -> {
+            require(trustedLinkId != null, DENIED);
+            var row = repository.lockLegacyEntry(trustedLinkId).orElseThrow(GuestCapabilityServiceImpl::denied);
+            return exchange(row, practice, exchangeId, replacement);
+        });
+    }
+
+    private Grant exchange(EntryRow row, Resource resource, UUID exchangeId, GuestCredential replacement) {
+        require(exchangeId != null, DENIED);
+        var next = fingerprint(replacement, ACCESS);
+        var now = activeEntry(row, resource);
+        var receipt = repository.findExchange(row.entry().id(), exchangeId).orElse(null);
+        if (receipt != null) {
+            // A known exchange ID alone cannot disclose the historical grant.
+            require(next.matches(receipt.fingerprint()), DENIED);
+            replay("exchange");
+            return receipt.grant();
+        }
+        require(row.exchangedAt() == null, DENIED);
+        var grant = new Grant(UUID.randomUUID(), row.entry().id(), new Subject(UUID.randomUUID()),
+                Target.start(resource), row.entry().expiresAt());
+        repository.insertAccess(grant, next, now, exchangeId, null, grant.id());
+        if (row.entry().mode().singleExchange()) repository.markExchanged(row.entry().id(), now);
+        return grant;
     }
 
     @Override public Grant issueAccess(UUID startGrant, Subject admittedGuest, Target target, Instant accessDeadline,
                                       GuestCredential preparedAccess) {
         return execute("issue_access", () -> {
             require(startGrant != null && admittedGuest != null && target != null && target.scope() != Scope.START, DENIED);
-            var source = repository.lockAccess(startGrant).orElseThrow(GuestCapabilityServiceImpl::denied);
+            var source = root(repository.findAccess(startGrant).orElseThrow(GuestCapabilityServiceImpl::denied));
             var parent = source.grant();
             require(parent.target().equals(Target.start(target.resource())) && parent.subject().equals(admittedGuest)
                     && source.firstUsedAt() != null, DENIED);
@@ -202,7 +226,7 @@ public class GuestCapabilityServiceImpl implements GuestCapabilityService {
             var locked = lock(target, transport);
             var time = activeAccess(locked);
             var row = locked.access();
-            if (row.firstUsedAt() == null) repository.markUsed(row.grant().id(), time);
+            if (locked.root().firstUsedAt() == null) repository.markRootUsed(locked.root().rootId(), time);
             return work.run(row.grant());
         });
     }
@@ -223,7 +247,7 @@ public class GuestCapabilityServiceImpl implements GuestCapabilityService {
         var located = repository.findAccess(fingerprint).orElseThrow(GuestCapabilityServiceImpl::denied);
         require(fingerprint.matches(located.fingerprint()) && located.grant().target().equals(target), DENIED);
         var entry = target.scope() == Scope.START
-                ? repository.lockEntry(located.grant().entryId()).orElseThrow(GuestCapabilityServiceImpl::denied)
+                ? repository.shareEntry(located.grant().entryId()).orElseThrow(GuestCapabilityServiceImpl::denied)
                 : null;
         if (entry != null) activeEntry(entry, target.resource());
         var root = root(located);

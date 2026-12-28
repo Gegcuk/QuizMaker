@@ -4,6 +4,7 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.UUID;
@@ -76,7 +77,54 @@ class GuestCapabilityMySqlIntegrationTest {
         assertThat(sql.queryForObject("SELECT COUNT(*) FROM share_links", Integer.class)).isEqualTo(1);
         assertThat(count("guest_entry_capabilities")).isZero();
         assertThat(count("guest_access_capabilities")).isZero();
+        upgradeV226(dataSource);
         sql.update("DELETE FROM share_links");
+    }
+
+    private static void upgradeV226(DriverManagerDataSource dataSource) {
+        String entry = UUID.randomUUID().toString();
+        String link = UUID.randomUUID().toString();
+        String quiz = UUID.randomUUID().toString();
+        String revision = UUID.randomUUID().toString();
+        String root = UUID.randomUUID().toString();
+        String subject = UUID.randomUUID().toString();
+        String credential = UUID.randomUUID().toString();
+        sql.update("""
+                INSERT INTO guest_entry_capabilities
+                    (id, fingerprint, schema_version, family, resource_id, publication_id, legacy_link_id,
+                     mode, issued_at, expires_at, exchanged_at)
+                VALUES (UUID_TO_BIN(?), RANDOM_BYTES(32), 1, 'PRACTICE', UUID_TO_BIN(?), UUID_TO_BIN(?),
+                        UUID_TO_BIN(?), 'PRACTICE_ONE_TIME', '2026-12-27 12:00:00',
+                        '2026-12-27 13:00:00', '2026-12-27 12:00:00')
+                """, entry, quiz, revision, link);
+        sql.update("""
+                INSERT INTO guest_access_capabilities
+                    (id, fingerprint, schema_version, entry_id, root_id, subject_id, family, resource_id,
+                     publication_id, scope, target_id, issued_at, expires_at, exchange_id, predecessor_id, first_used_at)
+                VALUES (UUID_TO_BIN(?), RANDOM_BYTES(32), 1, UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?),
+                        'PRACTICE', UUID_TO_BIN(?), UUID_TO_BIN(?), 'START', UUID_TO_BIN(?),
+                        '2026-12-27 12:00:00', '2026-12-27 13:00:00', UUID_TO_BIN(UUID()), NULL, NULL),
+                       (UUID_TO_BIN(?), RANDOM_BYTES(32), 1, UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?),
+                        'PRACTICE', UUID_TO_BIN(?), UUID_TO_BIN(?), 'START', UUID_TO_BIN(?),
+                        '2026-12-27 12:00:30', '2026-12-27 13:00:00', NULL, UUID_TO_BIN(?), '2026-12-27 12:01:00')
+                """, root, entry, root, subject, quiz, revision, quiz,
+                credential, entry, root, subject, quiz, revision, quiz, root);
+
+        Flyway.configure().dataSource(dataSource).locations("classpath:db/migration")
+                .baselineOnMigrate(true).baselineVersion("225").target("227").load().migrate();
+        assertThat(sql.queryForObject("""
+                SELECT first_used_at FROM guest_access_capabilities WHERE id=UUID_TO_BIN(?)
+                """, LocalDateTime.class, root)).isEqualTo(LocalDateTime.parse("2026-12-27T12:01:00"));
+        assertThat(sql.queryForObject("""
+                SELECT COUNT(*) FROM guest_entry_capabilities WHERE id=UUID_TO_BIN(?) AND legacy_link_id=UUID_TO_BIN(?)
+                    AND fingerprint IS NULL AND exchanged_at IS NOT NULL
+                """, Integer.class, entry, link)).isEqualTo(1);
+        assertThat(sql.queryForObject("""
+                SELECT COUNT(*) FROM guest_access_capabilities WHERE entry_id=UUID_TO_BIN(?)
+                    AND root_id=UUID_TO_BIN(?) AND (exchange_id IS NOT NULL OR predecessor_id=UUID_TO_BIN(?))
+                """, Integer.class, entry, root, root)).isEqualTo(2);
+        sql.update("DELETE FROM guest_access_capabilities");
+        sql.update("DELETE FROM guest_entry_capabilities");
     }
 
     @AfterAll static void cleanup() {
@@ -211,25 +259,101 @@ class GuestCapabilityMySqlIntegrationTest {
         deny(() -> service.resolve(target, web(candidate)));
     }
 
-    @Test void adaptsActiveLegacyPracticeLinksAndRechecksTheirAuthority() {
+    @Test void rotationAndRolledBackUseCannotRenewThePracticeWindow() {
         var practice = new Resource(Family.PRACTICE, UUID.randomUUID(), UUID.randomUUID());
-        var id = UUID.randomUUID();
-        sql.update("INSERT INTO share_links VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), 'QUIZ_VIEW', FALSE, NULL, NULL)",
-                id.toString(), practice.id().toString());
-        var prepared = GuestCredential.generate(ENTRY);
-        deny(() -> service.issueLegacyEntry(exam, id, INITIAL.plusSeconds(600), prepared));
+        var link = issue(practice, EntryMode.PRACTICE_SHARED);
+        var original = GuestCredential.generate(ACCESS);
+        var initial = service.exchange(practice, link.credential(), UUID.randomUUID(), original);
+        var target = new Target(practice, Scope.EXECUTE, UUID.randomUUID());
+        var execution = GuestCredential.generate(ACCESS);
+        var originalCandidate = INITIAL.plusSeconds(1);
+        clock.set(originalCandidate);
+        assertThatThrownBy(() -> service.withAccess(initial.target(), web(original), accepted -> {
+            sql.update("INSERT INTO caller_effect VALUES (UUID_TO_BIN(?))", target.id().toString());
+            throw new IllegalStateException("rollback first use");
+        })).hasMessage("rollback first use");
+        assertThat(count("caller_effect")).isZero();
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM guest_access_capabilities WHERE first_used_at IS NOT NULL",
+                Integer.class)).isZero();
+
+        var firstCommit = INITIAL.plusSeconds(2);
+        clock.set(firstCommit);
+        service.withAccess(initial.target(), web(original), accepted -> accepted);
+        var sevenDayLimit = firstCommit.plus(Duration.ofDays(7));
+        deny(() -> service.issueAccess(initial.id(), initial.subject(), target, sevenDayLimit.plusSeconds(1), execution));
+
+        var rotated = GuestCredential.generate(ACCESS);
+        clock.set(INITIAL.plusSeconds(60));
+        service.rotate(initial.target(), web(original), rotated);
+        service.withAccess(initial.target(), web(rotated), accepted -> accepted);
+        var latest = GuestCredential.generate(ACCESS);
+        clock.set(INITIAL.plusSeconds(120));
+        var descendant = service.rotate(initial.target(), web(rotated), latest);
+        service.withAccess(initial.target(), web(latest), accepted -> accepted);
+        deny(() -> service.issueAccess(descendant.id(), descendant.subject(), target, sevenDayLimit.plusSeconds(1), execution));
+        var result = service.issueAccess(descendant.id(), descendant.subject(), target, sevenDayLimit, execution);
+        assertThat(result.expiresAt()).isEqualTo(sevenDayLimit);
+        assertThat(service.issueAccess(initial.id(), initial.subject(), target, sevenDayLimit, execution)).isEqualTo(result);
+        assertThat(sql.queryForObject("""
+                SELECT COUNT(*) FROM guest_access_capabilities
+                WHERE root_id=UUID_TO_BIN(?) AND first_used_at IS NOT NULL AND id<>root_id
+                """, Integer.class, initial.id().toString())).isZero();
+    }
+
+    @Test void reusableLegacyLinkRecoversAfterRestartWithoutAnEntryBearerAndRechecksAuthority() {
+        var practice = new Resource(Family.PRACTICE, UUID.randomUUID(), UUID.randomUUID());
+        var id = legacyLink(practice, false);
+        var expires = INITIAL.plusSeconds(600);
+        deny(() -> service.issueLegacyEntry(exam, id, expires));
         var wrongQuiz = new Resource(Family.PRACTICE, UUID.randomUUID(), practice.publication());
-        deny(() -> service.issueLegacyEntry(wrongQuiz, id, INITIAL.plusSeconds(600), prepared));
-        var link = service.issueLegacyEntry(practice, id, INITIAL.plusSeconds(600), prepared);
+        deny(() -> service.issueLegacyEntry(wrongQuiz, id, expires));
+        var link = service.issueLegacyEntry(practice, id, expires);
         assertThat(link.mode()).isEqualTo(EntryMode.PRACTICE_SHARED);
         assertThat(link.legacyLinkId()).isEqualTo(id);
+        var key = UUID.randomUUID();
         var access = GuestCredential.generate(ACCESS);
-        var grant = service.exchange(practice, prepared, UUID.randomUUID(), access);
-        assertThat(service.resolve(grant.target(), web(access))).isEqualTo(grant);
+        var grant = service.exchangeLegacy(practice, id, key, access);
+
+        var restarted = newService();
+        assertThat(restarted.issueLegacyEntry(practice, id, expires)).isEqualTo(link);
+        assertThatThrownBy(() -> restarted.issueLegacyEntry(practice, id, expires.plusSeconds(1))).hasMessage("CONFLICT");
+        assertThat(restarted.exchangeLegacy(practice, id, key, access)).isEqualTo(grant);
+        deny(() -> restarted.exchangeLegacy(practice, id, key, GuestCredential.generate(ACCESS)));
+        deny(() -> restarted.exchangeLegacy(wrongQuiz, id, UUID.randomUUID(), GuestCredential.generate(ACCESS)));
+        var next = GuestCredential.generate(ACCESS);
+        var second = restarted.exchangeLegacy(practice, id, UUID.randomUUID(), next);
+        assertThat(second.subject()).isNotEqualTo(grant.subject());
+        assertThat(restarted.resolve(second.target(), web(next))).isEqualTo(second);
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM guest_entry_capabilities WHERE fingerprint IS NULL",
+                Integer.class)).isEqualTo(1);
         sql.update("UPDATE share_links SET revoked_at=UTC_TIMESTAMP() WHERE id=UUID_TO_BIN(?)", id.toString());
-        deny(() -> service.resolve(grant.target(), web(access)));
-        deny(() -> service.exchange(practice, prepared, UUID.randomUUID(), GuestCredential.generate(ACCESS)));
+        deny(() -> restarted.resolve(grant.target(), web(access)));
+        deny(() -> restarted.exchangeLegacy(practice, id, key, access));
+        deny(() -> restarted.exchangeLegacy(practice, id, UUID.randomUUID(), GuestCredential.generate(ACCESS)));
         assertThat(count("share_links")).isEqualTo(1);
+    }
+
+    @Test void oneTimeLegacyLinkKeepsTheSameConsumptionAndReceiptAfterRestart() {
+        var practice = new Resource(Family.PRACTICE, UUID.randomUUID(), UUID.randomUUID());
+        var id = legacyLink(practice, true);
+        var expires = INITIAL.plusSeconds(600);
+        var link = service.issueLegacyEntry(practice, id, expires);
+        assertThat(link.mode()).isEqualTo(EntryMode.PRACTICE_ONE_TIME);
+        var candidate = GuestCredential.generate(ACCESS);
+        var key = UUID.randomUUID();
+        var first = service.exchangeLegacy(practice, id, key, candidate);
+        var restarted = newService();
+        assertThat(restarted.issueLegacyEntry(practice, id, expires)).isEqualTo(link);
+        assertThat(restarted.exchangeLegacy(practice, id, key, candidate)).isEqualTo(first);
+        deny(() -> restarted.exchangeLegacy(practice, id, UUID.randomUUID(), GuestCredential.generate(ACCESS)));
+        assertThat(count("guest_access_capabilities")).isEqualTo(1);
+    }
+
+    private static UUID legacyLink(Resource practice, boolean oneTime) {
+        var id = UUID.randomUUID();
+        sql.update("INSERT INTO share_links VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), 'QUIZ_VIEW', ?, NULL, NULL)",
+                id.toString(), practice.id().toString(), oneTime);
+        return id;
     }
 
     @Test void failureAfterCredentialInsertRollsBackTheWholeExchangeAndCanBeRetried() {
@@ -298,6 +422,32 @@ class GuestCapabilityMySqlIntegrationTest {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    @Test void independentGuestsCanStartFromTheSameQrWhileTheFirstTransactionIsOpen() {
+        var entry = issue(exam, EntryMode.EXAM_SHARED);
+        var a = GuestCredential.generate(ACCESS);
+        var b = GuestCredential.generate(ACCESS);
+        var first = service.exchange(exam, entry.credential(), UUID.randomUUID(), a);
+        var second = service.exchange(exam, entry.credential(), UUID.randomUUID(), b);
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            tx.executeWithoutResult(status -> {
+                service.withAccess(first.target(), web(a), GuestCapabilityMySqlIntegrationTest::recordStart);
+                var other = pool.submit(() ->
+                        service.withAccess(second.target(), web(b), GuestCapabilityMySqlIntegrationTest::recordStart));
+                checked(() -> assertThat(other.get(10, SECONDS)).isEqualTo(1));
+                // The worker returned after committing while the first guest still holds the shared entry lock.
+                assertThat(count("caller_effect")).isEqualTo(2);
+            });
+            assertThat(count("caller_effect")).isEqualTo(2);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private static int recordStart(Grant grant) {
+        return sql.update("INSERT INTO caller_effect VALUES (UUID_TO_BIN(?))", grant.id().toString());
     }
 
     @ParameterizedTest
