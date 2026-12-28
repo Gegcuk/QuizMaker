@@ -52,9 +52,10 @@ The schema also rejects mixed or incomplete identity columns. The JDBC trace fix
 redacted parameters for exam, ordinary practice and legacy practice, including the reached
 legacy link lookup. The `created` and `replayed` counters advance when the outer transaction
 commits. Rollback of a creation or replay contributes neither outcome, including when a waiting
-guest takes the slot after the first writer rolls back. Guest lookup uses one primary-key
-scalar projection across both guest rows without loading a JPA relationship. This slice has
-no public HTTP or Postman scenario.
+guest takes the slot after the first writer rolls back. Rollback to a Spring-managed savepoint
+discards observations for work after that savepoint. Earlier committed work and a subsequent
+successful retry are counted. Guest lookup uses one primary-key scalar projection across both
+guest rows without loading a JPA relationship. This slice has no public HTTP or Postman scenario.
 
 ## Formal exam opportunity and early score (#836)
 

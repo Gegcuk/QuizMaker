@@ -453,6 +453,61 @@ class GuestCapabilityMySqlIntegrationTest {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rollbackToEarlierSavepointDiscardsGuestBindingMetricEvenWhenTheOwnerCommits(boolean replay) {
+        var entry = issue(exam, EntryMode.EXAM_SHARED);
+        var credential = GuestCredential.generate(ACCESS);
+        var grant = service.exchange(exam, entry.credential(), UUID.randomUUID(), credential);
+        var bindings = guestSubjects(service);
+        var attempt = UUID.randomUUID();
+        if (replay) tx.execute(status -> bindings.bindOrReplay(attempt, exam, web(credential)));
+
+        tx.executeWithoutResult(status -> {
+            var savepoint = status.createSavepoint();
+            var binding = bindings.bindOrReplay(attempt, exam, web(credential));
+            assertThat(binding.guest()).isEqualTo(grant.subject());
+            assertThat(count("attempt_participant_subject")).isOne();
+            assertThat(firstUse(grant)).isEqualTo(INITIAL);
+            status.rollbackToSavepoint(savepoint);
+            status.releaseSavepoint(savepoint);
+            assertThat(recordStart(grant)).isOne();
+        });
+
+        assertThat(count("caller_effect")).isOne();
+        assertThat(count("attempt_participant_subject")).isEqualTo(replay ? 1 : 0);
+        assertThat(firstUse(grant)).isEqualTo(replay ? INITIAL : null);
+        assertThat(bindingCount("created")).isEqualTo(replay ? 1 : 0);
+        assertThat(bindingCount("replayed")).isZero();
+    }
+
+    @Test void rollbackToLaterSavepointsKeepsEarlierMetricsAndCountsACommittedRetryOnce() {
+        var entry = issue(exam, EntryMode.EXAM_SHARED);
+        var credential = GuestCredential.generate(ACCESS);
+        var grant = service.exchange(exam, entry.credential(), UUID.randomUUID(), credential);
+        var bindings = guestSubjects(service);
+        var attempt = UUID.randomUUID();
+
+        tx.executeWithoutResult(status -> {
+            var created = bindings.bindOrReplay(attempt, exam, web(credential));
+            var first = status.createSavepoint();
+            assertThat(bindings.bindOrReplay(attempt, exam, web(credential))).isEqualTo(created);
+            status.rollbackToSavepoint(first);
+            status.releaseSavepoint(first);
+
+            assertThat(bindings.bindOrReplay(attempt, exam, web(credential))).isEqualTo(created);
+            var second = status.createSavepoint();
+            assertThat(bindings.bindOrReplay(attempt, exam, web(credential))).isEqualTo(created);
+            status.rollbackToSavepoint(second);
+            status.releaseSavepoint(second);
+        });
+
+        assertThat(count("attempt_participant_subject")).isOne();
+        assertThat(firstUse(grant)).isEqualTo(INITIAL);
+        assertThat(bindingCount("created")).isEqualTo(1);
+        assertThat(bindingCount("replayed")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"exam", "practice", "legacy"})
     void guestSubjectDiagnosticsRedactIdentifiersIncludingTheLegacyLink(String entryKind) {
         var resource = entryKind.equals("exam") ? exam : new Resource(Family.PRACTICE, UUID.randomUUID(), UUID.randomUUID());

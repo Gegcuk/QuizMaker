@@ -5,7 +5,6 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionException;
-import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.attempt.application.GuestAttemptSubjectService;
@@ -17,6 +16,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccessExceptio
 import uk.gegc.quizmaker.features.attempt.domain.model.subject.AttemptSubjectException;
 import uk.gegc.quizmaker.features.attempt.domain.model.subject.GuestAttemptSubject;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptSubjectRepository;
+import uk.gegc.quizmaker.shared.transaction.TransactionCallbacks;
 
 import java.util.Locale;
 import java.util.UUID;
@@ -71,9 +71,7 @@ public class GuestAttemptSubjectServiceImpl implements GuestAttemptSubjectServic
 
     private void observeAfterCommit(String outcome) {
         if (!TransactionSynchronizationManager.isSynchronizationActive()) return;
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override public void afterCommit() { observe(outcome); }
-        });
+        TransactionCallbacks.afterCommit(() -> observe(outcome));
     }
 
     private void observe(String outcome) {
