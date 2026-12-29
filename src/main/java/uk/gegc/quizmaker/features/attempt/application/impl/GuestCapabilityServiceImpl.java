@@ -27,6 +27,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.receipt.ReceiptException;
 import uk.gegc.quizmaker.features.attempt.domain.repository.GuestCapabilityRepository;
 import uk.gegc.quizmaker.features.attempt.domain.repository.GuestCapabilityRepository.AccessRow;
 import uk.gegc.quizmaker.features.attempt.domain.repository.GuestCapabilityRepository.EntryRow;
+import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
 
 import static uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccessException.Reason.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccessException.require;
@@ -327,7 +328,12 @@ public class GuestCapabilityServiceImpl implements GuestCapabilityService {
         } catch (DuplicateKeyException failure) {
             outcome = "conflict";
             throw new GuestAccessException(CONFLICT);
-        } catch (DataAccessException | TransactionException | AttemptTransactionException failure) {
+        } catch (DatabaseConflictException | DataAccessException | TransactionException | AttemptTransactionException failure) {
+            var conflict = DatabaseConflictException.from(failure);
+            if (conflict.isPresent()) {
+                outcome = conflict.get().outcome();
+                throw conflict.get();
+            }
             throw new GuestAccessException(UNAVAILABLE);
         } finally {
             try {

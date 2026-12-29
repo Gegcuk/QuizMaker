@@ -1,11 +1,36 @@
 package uk.gegc.quizmaker.features.attempt.application;
 
 import java.util.UUID;
+import java.util.function.Function;
+import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess.Scope;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.LifecycleState;
 
-/** Dark authenticated self-attempt boundary; no legacy, guest, operator or HTTP activation. */
+/** Current self-attempt authority for authenticated participants and explicitly bound guests. */
 public interface AttemptAccessService {
     enum Operation { VIEW, ANSWER, RESULT }
+
+    enum GuestOperation {
+        VIEW(Scope.EXECUTE), ANSWER(Scope.EXECUTE), RESULT(Scope.RESULT), REVIEW(Scope.REVIEW);
+
+        private final Scope scope;
+        GuestOperation(Scope scope) { this.scope = scope; }
+        public Scope scope() { return scope; }
+    }
+
+    /**
+     * Authorizes one online guest operation and runs its local work in the same writable
+     * READ COMMITTED transaction. Invoke before locking the attempt lifecycle row. The caller
+     * owns command/replay rules and must enforce current release and disclosure separately.
+     * Any returned evidence is invocation-local and grants no offline or later access.
+     */
+    <T> T withGuestAccess(UUID attemptId, GuestOperation operation, GuestCredentialTransport transport,
+                         Function<GuestAccess, T> work);
+
+    record GuestAccess(GuestOperation operation, ParticipantSubjectResolver.Guest guest, UUID attemptId,
+                       UUID quizId, UUID quizRevisionId, UUID formId, UUID policySnapshotId,
+                       UUID contentOwnerId, LifecycleState lifecycle) {
+        @Override public String toString() { return "GuestAttemptAccess[operation=" + operation + "]"; }
+    }
 
     /**
      * Checks current identity, immutable target binding, resource authority and the exact operation.

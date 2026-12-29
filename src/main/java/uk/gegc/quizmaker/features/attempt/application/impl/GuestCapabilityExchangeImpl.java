@@ -28,6 +28,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.subject.ParticipantResolu
 import uk.gegc.quizmaker.features.auth.application.AuthRateLimitStore;
 import uk.gegc.quizmaker.features.auth.application.AuthRateLimitStore.Quota;
 import uk.gegc.quizmaker.features.auth.config.AuthRateLimitProperties;
+import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
 import uk.gegc.quizmaker.shared.transaction.TransactionCallbacks;
 
 import static uk.gegc.quizmaker.features.attempt.application.GuestCapabilityExchange.Rejected.Reason.*;
@@ -87,7 +88,7 @@ public class GuestCapabilityExchangeImpl implements GuestCapabilityExchange {
             if (failure.reason() == ParticipantResolutionException.Reason.UNAVAILABLE) throw new Rejected(UNAVAILABLE);
             outcome = "denied";
             throw new Rejected(DENIED);
-        } catch (DataAccessException | TransactionException | AttemptTransactionException failure) {
+        } catch (DatabaseConflictException | DataAccessException | TransactionException | AttemptTransactionException failure) {
             throw new Rejected(UNAVAILABLE);
         } finally {
             if (outcome != null) observe(started, outcome);

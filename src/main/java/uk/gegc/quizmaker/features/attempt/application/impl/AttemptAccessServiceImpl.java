@@ -2,6 +2,7 @@ package uk.gegc.quizmaker.features.attempt.application.impl;
 
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -12,8 +13,14 @@ import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.Sco
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Verification;
 import uk.gegc.quizmaker.features.attempt.application.AttemptAccessService;
 import uk.gegc.quizmaker.features.attempt.application.AuthenticatedSubjectResolver;
+import uk.gegc.quizmaker.features.attempt.application.GuestCredentialTransport;
+import uk.gegc.quizmaker.features.attempt.application.ParticipantSubjectResolver;
+import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactionException;
 import uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAccessException;
+import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess.Grant;
+import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccessException;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle.Execution;
+import uk.gegc.quizmaker.features.attempt.domain.model.subject.ParticipantResolutionException;
 import uk.gegc.quizmaker.features.attempt.domain.model.subject.SubjectResolutionException;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptAccessRepository;
 import uk.gegc.quizmaker.features.quiz.application.QuizPracticeSourceService;
@@ -23,7 +30,9 @@ import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
 
 import java.util.List;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Function;
 
 import static uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAccessException.Reason.*;
 
@@ -35,13 +44,81 @@ public class AttemptAccessServiceImpl implements AttemptAccessService {
     private final List<AssignmentParticipantAuthority> assignmentAuthorities;
     private final MeterRegistry metrics;
     private final TransactionTemplate transaction;
+    private final Optional<ParticipantSubjectResolver> participants;
 
     public AttemptAccessServiceImpl(AuthenticatedSubjectResolver subjects, AttemptAccessRepository attempts,
                                     QuizPracticeSourceService quizzes, PlatformTransactionManager transactions,
                                     MeterRegistry metrics, List<AssignmentParticipantAuthority> assignmentAuthorities) {
+        this(subjects, attempts, quizzes, transactions, metrics, assignmentAuthorities, Optional.empty());
+    }
+
+    @Autowired
+    public AttemptAccessServiceImpl(AuthenticatedSubjectResolver subjects, AttemptAccessRepository attempts,
+                                    QuizPracticeSourceService quizzes, PlatformTransactionManager transactions,
+                                    MeterRegistry metrics, List<AssignmentParticipantAuthority> assignmentAuthorities,
+                                    Optional<ParticipantSubjectResolver> participants) {
         this.subjects = subjects; this.attempts = attempts; this.quizzes = quizzes; this.metrics = metrics;
         this.assignmentAuthorities = List.copyOf(assignmentAuthorities);
+        this.participants = participants;
         this.transaction = new TransactionTemplate(transactions);
+    }
+
+    @Override
+    public <T> T withGuestAccess(UUID attemptId, GuestOperation operation, GuestCredentialTransport transport,
+                                 Function<GuestAccess, T> work) {
+        String outcome = "work_failed";
+        try {
+            if (attemptId == null || operation == null || transport == null || work == null) {
+                throw new AttemptAccessException(DENIED);
+            }
+            var resolver = participants.orElseThrow(() -> new AttemptAccessException(UNAVAILABLE));
+            var result = resolver.withGuestAttempt(attemptId, transport,
+                    () -> attempts.guestTarget(attemptId, operation.scope())
+                            .orElseThrow(() -> new AttemptAccessException(DENIED)),
+                    grant -> {
+                        var authorized = authorizeGuest(attemptId, operation, grant);
+                        try {
+                            return work.apply(authorized);
+                        } catch (TransactionException | DataAccessException | DatabaseConflictException failure) {
+                            throw translate(failure);
+                        }
+                    });
+            outcome = "allowed";
+            return result;
+        } catch (AttemptTransactionException failure) {
+            outcome = "invalid_transaction";
+            throw failure;
+        } catch (AttemptAccessException failure) {
+            outcome = failure.reason().name().toLowerCase(Locale.ROOT);
+            throw failure;
+        } catch (ParticipantResolutionException | GuestAccessException | TransactionException
+                 | DataAccessException | DatabaseConflictException failure) {
+            var safe = translate(failure);
+            outcome = safe.reason().name().toLowerCase(Locale.ROOT);
+            throw safe;
+        } finally {
+            try {
+                metrics.counter("quizmaker.attempt.guest.access", "operation",
+                        operation == null ? "invalid" : operation.name().toLowerCase(Locale.ROOT),
+                        "outcome", outcome).increment();
+            } catch (RuntimeException ignored) { /* Best-effort telemetry contains only bounded labels. */ }
+        }
+    }
+
+    private GuestAccess authorizeGuest(UUID attemptId, GuestOperation operation, Grant grant) {
+        try {
+            var command = operation == GuestOperation.ANSWER;
+            var evidence = attempts.lockGuestEvidence(attemptId, grant, command)
+                    .orElseThrow(() -> new AttemptAccessException(DENIED));
+            if (command && evidence.lifecycle().state().execution() == Execution.CANCELLED) {
+                throw new AttemptAccessException(DENIED);
+            }
+            var guest = new ParticipantSubjectResolver.Guest(grant.subject(), grant.target());
+            return new GuestAccess(operation, guest, attemptId, evidence.quizId(), evidence.revisionId(),
+                    evidence.formId(), evidence.policySnapshotId(), evidence.contentOwnerId(), evidence.lifecycle());
+        } catch (RuntimeException failure) {
+            throw translate(failure);
+        }
     }
 
     @Override public Access requireAccess(UUID attemptId, Operation operation) {
@@ -142,6 +219,14 @@ public class AttemptAccessServiceImpl implements AttemptAccessService {
 
     private static AttemptAccessException translate(RuntimeException failure) {
         if (failure instanceof AttemptAccessException access) return new AttemptAccessException(access.reason());
+        if (failure instanceof ParticipantResolutionException participant) {
+            return new AttemptAccessException(participant.reason() == ParticipantResolutionException.Reason.UNAVAILABLE
+                    ? UNAVAILABLE : DENIED);
+        }
+        if (failure instanceof GuestAccessException guest) {
+            return new AttemptAccessException(guest.reason() == GuestAccessException.Reason.UNAVAILABLE
+                    ? UNAVAILABLE : DENIED);
+        }
         if (failure instanceof SubjectResolutionException identity) {
             return new AttemptAccessException(switch (identity.reason()) {
                 case UNAUTHENTICATED -> UNAUTHENTICATED;

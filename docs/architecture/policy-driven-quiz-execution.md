@@ -3445,6 +3445,41 @@ owners. #801 consumes pre-attempt resolution for the public exchange and #626 ow
 access boundary. Guest resolution provides no enduring or offline authority. Credential and binding
 denials are non-enumerating, while dependency outages raise a bounded unavailable outcome.
 
+### Guest attempt operation access (#626)
+
+`AttemptAccessService.withGuestAccess` authorizes one operation against an already bound guest
+attempt. The operation owner chooses VIEW, ANSWER, RESULT or REVIEW. VIEW and ANSWER require the
+attempt's EXECUTE grant. RESULT and REVIEW each require their own scope for the result associated
+with that attempt by saved server evidence. The operation accepts no client-supplied identity,
+resource, publication or result identifier. It supplies bounded attempt metadata to local work
+after authorization. The result owner applies the saved release and disclosure rules.
+
+The service locates the target without taking locks on an unverified attempt. The participant
+resolver locks and verifies current guest authority in a writable READ COMMITTED transaction.
+The first successful use of the grant is recorded in that transaction.
+The attempt read then checks the guest binding, exact quiz/revision or assignment/publication,
+and the captured flat graded form and policy. The command path locks the lifecycle row for
+writing and rejects a cancelled attempt. Operation owners acquire guest authority before the
+lifecycle lock and complete local reads, commands and receipt replay in the same transaction.
+A failure rolls back the owner's writes. Every request, including replay, checks current access.
+Contention on either the guest grant or the attempt preserves the same bounded classification.
+MySQL 1205 becomes `IN_PROGRESS` (HTTP 409) and 1213 becomes `RETRYABLE` (HTTP 503).
+The caller may retry the original operation after rollback. Database diagnostics stay private.
+
+Closing the original invitation affects future admission. Explicitly withdrawing an execution,
+result or review grant affects operations using that grant. A retained admission timestamp or
+binding cannot extend current access. The formal assignment schema still restricts public guest
+admission. Synthetic admitted guests exercise this access boundary. #623 owns the real start
+binding and publication eligibility. #1064 owns the participant flow and result access on devices.
+Public guest activation requires the separate #1049 and #710 evidence.
+
+Consuming HTTP adapters use one issuer-scoped cookie or the dedicated `X-Guest-Access` header.
+Use the established `attempts-v2` operation and DTO when an operation owner connects this adapter.
+Document its exact scope and apply the route's CSRF protection for cookie-authenticated writes.
+`GuestAttemptAccessHttp` rejects repeated guest evidence and mixed authorization and maps
+unavailable targets to the same 404 ProblemDetail. Responses use `Cache-Control: no-store`.
+Offline packages and replay use their separately authorized scope.
+
 ### Public guest invitation exchange (#801)
 
 `POST /api/v2/attempts/guest-capabilities/exchange` takes a prepared invitation, its exact

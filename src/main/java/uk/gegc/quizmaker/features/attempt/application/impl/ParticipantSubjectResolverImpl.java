@@ -11,6 +11,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.attempt.application.AttemptSubjectService;
 import uk.gegc.quizmaker.features.attempt.application.AuthenticatedSubjectResolver;
 import uk.gegc.quizmaker.features.attempt.application.GuestCapabilityService;
+import uk.gegc.quizmaker.features.attempt.application.GuestCapabilityService.AuthorizedWork;
 import uk.gegc.quizmaker.features.attempt.application.GuestCredentialTransport;
 import uk.gegc.quizmaker.features.attempt.application.GuestCredentialTransport.Presentation;
 import uk.gegc.quizmaker.features.attempt.application.ParticipantSubjectResolver;
@@ -72,8 +73,7 @@ public class ParticipantSubjectResolverImpl implements ParticipantSubjectResolve
     @Override
     public ResolvedSubject resolveAttempt(UUID serverAttemptId, Target target, GuestCredentialTransport transport) {
         return resolve(() -> {
-            require(serverAttemptId != null && target != null && target.scope() != Scope.START);
-            require(target.scope() != Scope.EXECUTE || serverAttemptId.equals(target.id()));
+            requireAttemptTarget(serverAttemptId, target);
             var presentation = presentation(transport);
             if (!hasGuestEvidence(presentation)) {
                 return inReadCommitted(authenticatedRead, () -> new Authenticated(authenticated.resolve(serverAttemptId)));
@@ -85,6 +85,30 @@ public class ParticipantSubjectResolverImpl implements ParticipantSubjectResolve
                 return new Guest(grant.subject(), grant.target());
             });
         });
+    }
+
+    @Override
+    public <T> T withGuestAttempt(UUID serverAttemptId, GuestCredentialTransport transport, Supplier<Target> target,
+                                  AuthorizedWork<T> work) {
+        return resolve(() -> {
+            require(serverAttemptId != null && target != null && work != null);
+            var presentation = presentation(transport);
+            require((presentation.cookie() == null) != (presentation.header() == null));
+            require(!hasAuthenticatedContext(presentation));
+            return inReadCommitted(guestRead, () -> {
+                var expected = target.get();
+                requireAttemptTarget(serverAttemptId, expected);
+                return capabilities.withAccess(expected, () -> presentation, grant -> {
+                    requireMatchingBinding(serverAttemptId, grant);
+                    return work.run(grant);
+                });
+            });
+        });
+    }
+
+    private static void requireAttemptTarget(UUID attemptId, Target target) {
+        require(attemptId != null && target != null && target.scope() != Scope.START);
+        require(target.scope() != Scope.EXECUTE || attemptId.equals(target.id()));
     }
 
     private static <T> T inReadCommitted(TransactionTemplate transaction, Supplier<T> work) {
@@ -148,6 +172,11 @@ public class ParticipantSubjectResolverImpl implements ParticipantSubjectResolve
             observe("invalid_transaction");
             throw failure;
         } catch (DatabaseConflictException | DataAccessException | TransactionException failure) {
+            var conflict = DatabaseConflictException.from(failure);
+            if (conflict.isPresent()) {
+                observe(conflict.get().outcome());
+                throw conflict.get();
+            }
             throw rejected(UNAVAILABLE);
         }
     }
