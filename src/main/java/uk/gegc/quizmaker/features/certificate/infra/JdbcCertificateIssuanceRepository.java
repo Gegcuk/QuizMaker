@@ -15,6 +15,8 @@ import org.springframework.jdbc.support.SqlValue;
 import org.springframework.stereotype.Repository;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Reference;
 import uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService.Proof;
+import uk.gegc.quizmaker.features.attempt.domain.model.activity.ActivityContract;
+import uk.gegc.quizmaker.features.attempt.domain.model.activity.ActivityContractException;
 import uk.gegc.quizmaker.features.attempt.domain.model.subject.AttemptSubject;
 import uk.gegc.quizmaker.features.certificate.application.CertificateIssuanceService.Cursor;
 import uk.gegc.quizmaker.features.certificate.domain.repository.CertificateIssuanceRepository;
@@ -74,7 +76,7 @@ public class JdbcCertificateIssuanceRepository implements CertificateIssuanceRep
         return sql.query("""
                 SELECT BIN_TO_UUID(o.assignment_id) assignment_id, BIN_TO_UUID(o.publication_id) publication_id,
                        v.version publication_number, BIN_TO_UUID(b.attempt_id) attempt_id,
-                       BIN_TO_UUID(o.participant_id) participant_id
+                       BIN_TO_UUID(o.participant_id) participant_id, BIN_TO_UUID(r.result_id) result_id
                 """ + RELEASE_SCOPE + """
                 JOIN formal_exam_certificate_work w ON w.release_id=r.id
                 JOIN assignment_versions v ON v.id=o.publication_id AND v.assignment_id=o.assignment_id
@@ -83,8 +85,28 @@ public class JdbcCertificateIssuanceRepository implements CertificateIssuanceRep
                 WHERE r.id=UUID_TO_BIN(:release) AND r.schema_version=1 AND w.due_at<=:now
                 """, Map.of("release", key(releaseId), "now", local(now)), (row, index) -> new Candidate(
                 new Reference(id(row, "assignment_id"), id(row, "publication_id"), row.getInt("publication_number")),
-                AttemptSubject.authenticated(id(row, "attempt_id"), id(row, "participant_id"))))
+                AttemptSubject.authenticated(id(row, "attempt_id"), id(row, "participant_id")), id(row, "result_id")))
                 .stream().findFirst();
+    }
+
+    @Override public ResultActivity resultActivity(UUID resultId) {
+        return sql.query("""
+                SELECT l.lifecycle_version, l.activity_kind
+                FROM attempt_automatic_result g
+                JOIN attempt_lifecycle_state l ON l.attempt_id=g.attempt_id
+                WHERE g.id=UUID_TO_BIN(:result)
+                """, Map.of("result", key(resultId)), (row, index) -> {
+            try {
+                return switch (ActivityContract.classify(row.getObject("lifecycle_version", Integer.class),
+                        row.getString("activity_kind"))) {
+                    case GRADED -> ResultActivity.GRADED;
+                    case UNGRADED -> ResultActivity.UNGRADED;
+                    case LEGACY -> ResultActivity.UNKNOWN;
+                };
+            } catch (ActivityContractException invalidEvidence) {
+                return ResultActivity.UNKNOWN;
+            }
+        }).stream().findFirst().orElse(ResultActivity.UNKNOWN);
     }
 
     @Override public boolean exists(UUID assignmentId, UUID participantId) {

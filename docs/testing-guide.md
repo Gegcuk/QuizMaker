@@ -97,6 +97,24 @@ reads use scalar JDBC projections. The local formal-flow fixtures provide the sc
 and operator authority adapters. Public certificate verification and correction-driven lifecycle
 changes belong to #558 and #635.
 
+### Certificate eligibility for ungraded activity (#643)
+
+```sh
+python3 -B tools/agent/verify.py test AttemptStartMySqlIntegrationTest AttemptSubmissionMySqlIntegrationTest
+```
+
+Check that both ungraded response-retention modes can complete and replay without creating a
+numeric result, release, certificate or issuance work. The issuer fixtures commit real formal
+results and releases, then simulate ungraded or missing attempt evidence in the disposable
+catalog. Processing and redelivery clear the excluded work and preserve the participant's
+separate valid certificate. Outcome metrics use fixed labels and omit identifiers.
+
+An ordinary retake's release can wake issuance for a previously selected result. The worker
+checks the stored activity kind of both results when they differ. The MySQL test injects a
+failure at the selected result's classification read and verifies that retry issues exactly
+one certificate for the selected result. A database failure keeps the committed release and
+pending work available. Each classification is a scalar lookup by result and attempt keys.
+
 ## Guest participant resolution (#625)
 
 ```sh

@@ -19,6 +19,7 @@ import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransac
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
 import uk.gegc.quizmaker.features.certificate.application.CertificateIssuanceService;
 import uk.gegc.quizmaker.features.certificate.domain.repository.CertificateIssuanceRepository;
+import uk.gegc.quizmaker.features.certificate.domain.repository.CertificateIssuanceRepository.ResultActivity;
 import uk.gegc.quizmaker.features.result.application.FormalResultReleased;
 import uk.gegc.quizmaker.features.result.domain.model.ResultReleaseException;
 
@@ -87,13 +88,21 @@ public class CertificateIssuanceServiceImpl implements CertificateIssuanceServic
         var assignment = candidate.publication().assignmentId();
         var participant = candidate.subject().userId();
         if (repository.exists(assignment, participant)) return complete(releaseId, Outcome.REPLAYED);
+        var releasedActivity = repository.resultActivity(candidate.resultId());
+        if (releasedActivity != ResultActivity.GRADED) return exclude(releaseId, releasedActivity);
 
         // Finality, selection and the release are rechecked under the same guard
         // used by competing starts. Do not acquire the work row before this guard.
         var eligibility = opportunities.evaluateIssuance(candidate.publication(), candidate.subject(), null);
         if (repository.exists(assignment, participant)) return complete(releaseId, Outcome.REPLAYED);
         if (eligibility instanceof IssuanceEligibility.Eligible eligible) {
-            repository.insert(UUID.randomUUID(), eligible.proof(), now());
+            var proof = eligible.proof();
+            // An ordinary retake can wake issuance for a previously selected result.
+            if (!proof.resultId().equals(candidate.resultId())) {
+                var selectedActivity = repository.resultActivity(proof.resultId());
+                if (selectedActivity != ResultActivity.GRADED) return exclude(releaseId, selectedActivity);
+            }
+            repository.insert(UUID.randomUUID(), proof, now());
             return complete(releaseId, Outcome.ISSUED);
         }
         if (eligibility instanceof IssuanceEligibility.Deferred deferred) {
@@ -105,6 +114,11 @@ public class CertificateIssuanceServiceImpl implements CertificateIssuanceServic
             return complete(releaseId, Outcome.APPROVAL_REQUIRED);
         }
         return complete(releaseId, Outcome.INELIGIBLE);
+    }
+
+    private Outcome exclude(UUID releaseId, ResultActivity activity) {
+        return complete(releaseId, activity == ResultActivity.UNGRADED
+                ? Outcome.EXCLUDED_UNGRADED : Outcome.EXCLUDED_UNKNOWN_ACTIVITY);
     }
 
     private Outcome complete(UUID releaseId, Outcome outcome) {
@@ -129,5 +143,8 @@ public class CertificateIssuanceServiceImpl implements CertificateIssuanceServic
         return new ResultReleaseException(ResultReleaseException.Reason.UNAVAILABLE);
     }
 
-    private enum Outcome { ISSUED, REPLAYED, INELIGIBLE, APPROVAL_REQUIRED, PENDING, DEFERRED, NO_CANDIDATE, UNAVAILABLE }
+    private enum Outcome {
+        ISSUED, REPLAYED, INELIGIBLE, EXCLUDED_UNGRADED, EXCLUDED_UNKNOWN_ACTIVITY,
+        APPROVAL_REQUIRED, PENDING, DEFERRED, NO_CANDIDATE, UNAVAILABLE
+    }
 }
