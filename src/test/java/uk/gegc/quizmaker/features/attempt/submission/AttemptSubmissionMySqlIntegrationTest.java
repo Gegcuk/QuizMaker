@@ -1368,7 +1368,8 @@ class AttemptSubmissionMySqlIntegrationTest {
 
     private void assertNoUngradedAssessment() {
         for (String table : List.of("attempt_submission", "attempt_finalization_intent", "attempt_automatic_result",
-                "attempt_automatic_grade", "attempt_result_created")) assertThat(count(table)).as(table).isZero();
+                "attempt_automatic_grade", "attempt_result_created", "attempt_result_release",
+                "formal_exam_certificates", "formal_exam_certificate_work")) assertThat(count(table)).as(table).isZero();
     }
 
     private static void rejectUngraded(Runnable action, String reason) {

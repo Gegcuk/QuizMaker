@@ -1033,7 +1033,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
     private ResultSelectionService reconstructedSelection(PlatformTransactionManager independent) {
         return new ResultSelectionServiceImpl(new JdbcResultSelectionRepository(named()),
                 transactional(ResultReleaseRepository.class, new JdbcResultReleaseRepository(named()), independent),
-                lifecycle, fixtureClock, independent, metrics);
+                lifecycle, fixtureClock, independent, metrics, context);
     }
 
     private AutomaticResult selectionAttemptWithDuration(UUID revision, long seconds) {

@@ -10,17 +10,20 @@ import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
-import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService;
 import uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService.IssuanceEligibility;
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
+import uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException.AssignmentClassificationUnavailable;
 import uk.gegc.quizmaker.features.certificate.application.CertificateIssuanceService;
 import uk.gegc.quizmaker.features.certificate.domain.repository.CertificateIssuanceRepository;
+import uk.gegc.quizmaker.features.certificate.domain.repository.CertificateIssuanceRepository.ResultActivity;
 import uk.gegc.quizmaker.features.result.application.FormalResultReleased;
+import uk.gegc.quizmaker.features.result.application.ResultSelectionVersionApplied;
 import uk.gegc.quizmaker.features.result.domain.model.ResultReleaseException;
+import uk.gegc.quizmaker.shared.transaction.TransactionCallbacks;
 
 @Service
 public class CertificateIssuanceServiceImpl implements CertificateIssuanceService {
@@ -49,28 +52,50 @@ public class CertificateIssuanceServiceImpl implements CertificateIssuanceServic
         safely(() -> {
             var release = event.release();
             if (repository.enqueue(release)) {
-                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                    @Override public void afterCommit() {
-                        attempt(release.id());
-                    }
-                });
+                wakeAfterCommit(release.id());
             }
             return null;
         });
     }
 
+    @EventListener
+    public void recordResultVersion(ResultSelectionVersionApplied event) {
+        if (!TransactionSynchronizationManager.isActualTransactionActive()) throw unavailable();
+        safely(() -> {
+            repository.enqueueUpdatedResult(event.resultId());
+            return null;
+        });
+    }
+
+    private void wakeAfterCommit(UUID releaseId) {
+        TransactionCallbacks.afterCommit(() -> attempt(releaseId));
+    }
+
     @Override public Cursor runBatch(int limit, Cursor after) {
         if (limit < 1 || limit > 100) throw new IllegalArgumentException("Invalid certificate work batch size");
         var page = safely(() -> read.execute(status -> safely(() -> repository.due(now(), limit, after))));
-        for (var candidate : page) attempt(candidate.releaseId());
-        return page.size() == limit ? page.get(page.size() - 1) : null;
+        for (var item : page) {
+            if (item.runnable()) attempt(item.cursor().releaseId());
+        }
+        return page.size() == limit ? page.get(page.size() - 1).cursor() : null;
     }
 
     private void attempt(UUID releaseId) {
         Outcome outcome;
         try {
-            outcome = safely(() -> write.execute(status -> safely(() -> issue(releaseId))));
-        } catch (ResultReleaseException failure) {
+            outcome = write.execute(status -> {
+                try {
+                    return issue(releaseId);
+                } catch (AssignmentClassificationUnavailable blocked) {
+                    throw blocked;
+                } catch (RuntimeException failure) {
+                    throw unavailable();
+                }
+            });
+        } catch (AssignmentClassificationUnavailable blocked) {
+            // Roll the eligibility transaction back before recording why this work is parked.
+            outcome = waitForActivity(releaseId, blocked);
+        } catch (RuntimeException failure) {
             // The release has committed. Pending work is still present after rollback.
             outcome = Outcome.UNAVAILABLE;
         }
@@ -87,13 +112,17 @@ public class CertificateIssuanceServiceImpl implements CertificateIssuanceServic
         var assignment = candidate.publication().assignmentId();
         var participant = candidate.subject().userId();
         if (repository.exists(assignment, participant)) return complete(releaseId, Outcome.REPLAYED);
+        requireGraded(candidate.resultId());
 
         // Finality, selection and the release are rechecked under the same guard
         // used by competing starts. Do not acquire the work row before this guard.
         var eligibility = opportunities.evaluateIssuance(candidate.publication(), candidate.subject(), null);
         if (repository.exists(assignment, participant)) return complete(releaseId, Outcome.REPLAYED);
         if (eligibility instanceof IssuanceEligibility.Eligible eligible) {
-            repository.insert(UUID.randomUUID(), eligible.proof(), now());
+            var proof = eligible.proof();
+            // An ordinary retake can wake issuance for a previously selected result.
+            if (!proof.resultId().equals(candidate.resultId())) requireGraded(proof.resultId());
+            repository.insert(UUID.randomUUID(), proof, now());
             return complete(releaseId, Outcome.ISSUED);
         }
         if (eligibility instanceof IssuanceEligibility.Deferred deferred) {
@@ -105,6 +134,24 @@ public class CertificateIssuanceServiceImpl implements CertificateIssuanceServic
             return complete(releaseId, Outcome.APPROVAL_REQUIRED);
         }
         return complete(releaseId, Outcome.INELIGIBLE);
+    }
+
+    private void requireGraded(UUID resultId) {
+        var result = repository.resultActivity(resultId).orElseThrow(CertificateIssuanceServiceImpl::unavailable);
+        if (result.activity() != ResultActivity.GRADED) {
+            throw new AssignmentClassificationUnavailable(result.attemptId(), result.activity() == ResultActivity.UNGRADED);
+        }
+    }
+
+    private Outcome waitForActivity(UUID releaseId, AssignmentClassificationUnavailable blocked) {
+        try {
+            boolean parked = Boolean.TRUE.equals(write.execute(status ->
+                    safely(() -> repository.waitForActivity(releaseId, blocked.attemptId()))));
+            if (!parked) return Outcome.NO_CANDIDATE;
+            return blocked.ungraded() ? Outcome.EXCLUDED_UNGRADED : Outcome.EXCLUDED_UNKNOWN_ACTIVITY;
+        } catch (RuntimeException failure) {
+            return Outcome.UNAVAILABLE;
+        }
     }
 
     private Outcome complete(UUID releaseId, Outcome outcome) {
@@ -129,5 +176,8 @@ public class CertificateIssuanceServiceImpl implements CertificateIssuanceServic
         return new ResultReleaseException(ResultReleaseException.Reason.UNAVAILABLE);
     }
 
-    private enum Outcome { ISSUED, REPLAYED, INELIGIBLE, APPROVAL_REQUIRED, PENDING, DEFERRED, NO_CANDIDATE, UNAVAILABLE }
+    private enum Outcome {
+        ISSUED, REPLAYED, INELIGIBLE, EXCLUDED_UNGRADED, EXCLUDED_UNKNOWN_ACTIVITY,
+        APPROVAL_REQUIRED, PENDING, DEFERRED, NO_CANDIDATE, UNAVAILABLE
+    }
 }
