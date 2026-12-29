@@ -654,6 +654,8 @@ public class AttemptStartServiceImpl implements AttemptStartService {
             });
         }
         require(reference.equals(decision.eligibleVersion()), ELIGIBILITY_UNAVAILABLE);
+        var exam = context.assignment().definition().policy().formalExam();
+        require(exam == null || !exam.requiresCertificateApproval(), UNSUPPORTED_CAPABILITY);
     }
 
     private AttemptSubject resolveSubject() {

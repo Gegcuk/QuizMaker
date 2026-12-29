@@ -57,7 +57,8 @@ public class FormalExamStartController {
                     starting. To accept the disclosed risk of replacing the selected score, send its server-issued
                     riskOfferId. Omitting it starts an ordinary attempt. No client policy or timing overrides are accepted.
                     Fresh starts also require current ATTEMPT_READ for that scope, the current publication and an open
-                    window. Repeat the original key and body after a lost acknowledgement. With current start access,
+                    window. Certificate policies with separate approval return 422 START_UNSUPPORTED_CAPABILITY for a new start.
+                    Repeat the original key and body after a lost acknowledgement. With current start access,
                     exact replay works during a new-start pause
                     and after publication replacement. Disabling the flow removes this operation from discovery.
                     """)

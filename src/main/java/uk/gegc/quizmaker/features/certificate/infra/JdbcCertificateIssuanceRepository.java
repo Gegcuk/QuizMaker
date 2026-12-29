@@ -49,6 +49,7 @@ public class JdbcCertificateIssuanceRepository implements CertificateIssuanceRep
         sql.update("""
                 INSERT INTO formal_exam_certificate_work (release_id, due_at)
                 VALUES (UUID_TO_BIN(:release), :due)
+                ON DUPLICATE KEY UPDATE due_at=formal_exam_certificate_work.due_at
                 """, parameters);
         return true;
     }
@@ -69,7 +70,7 @@ public class JdbcCertificateIssuanceRepository implements CertificateIssuanceRep
                 (row, index) -> new Cursor(time(row, "due_at"), id(row, "release_id")));
     }
 
-    @Override public Optional<Candidate> candidate(UUID releaseId) {
+    @Override public Optional<Candidate> dueCandidate(UUID releaseId, Instant now) {
         return sql.query("""
                 SELECT BIN_TO_UUID(o.assignment_id) assignment_id, BIN_TO_UUID(o.publication_id) publication_id,
                        v.version publication_number, BIN_TO_UUID(b.attempt_id) attempt_id,
@@ -79,8 +80,8 @@ public class JdbcCertificateIssuanceRepository implements CertificateIssuanceRep
                 JOIN assignment_versions v ON v.id=o.publication_id AND v.assignment_id=o.assignment_id
                 JOIN attempt_participant_subject s ON s.attempt_id=b.attempt_id AND s.user_id=o.participant_id
                     AND s.schema_version=1 AND BINARY s.subject_type='AUTHENTICATED_USER'
-                WHERE r.id=UUID_TO_BIN(:release) AND r.schema_version=1
-                """, Map.of("release", key(releaseId)), (row, index) -> new Candidate(
+                WHERE r.id=UUID_TO_BIN(:release) AND r.schema_version=1 AND w.due_at<=:now
+                """, Map.of("release", key(releaseId), "now", local(now)), (row, index) -> new Candidate(
                 new Reference(id(row, "assignment_id"), id(row, "publication_id"), row.getInt("publication_number")),
                 AttemptSubject.authenticated(id(row, "attempt_id"), id(row, "participant_id"))))
                 .stream().findFirst();

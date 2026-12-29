@@ -39,6 +39,7 @@ import uk.gegc.quizmaker.features.attempt.domain.repository.FormalExamOpportunit
 import uk.gegc.quizmaker.features.attempt.domain.repository.FormalExamOpportunityRepository.GradedAttempt;
 import uk.gegc.quizmaker.features.attempt.domain.repository.FormalExamOpportunityRepository.Offer;
 import uk.gegc.quizmaker.features.attempt.domain.repository.FormalExamOpportunityRepository.State;
+import uk.gegc.quizmaker.features.result.application.CapturedResultRelease;
 import uk.gegc.quizmaker.features.result.application.ResultSelectionService;
 import uk.gegc.quizmaker.features.result.application.ResultSelectionService.FormalScore;
 import uk.gegc.quizmaker.features.result.domain.model.ResultSelection;
@@ -195,14 +196,17 @@ public class FormalExamOpportunityServiceImpl implements FormalExamOpportunitySe
         if (selected == null || selected.basisPoints() < FormalExamPolicy.RULES.passBasisPoints()) {
             return IssuanceEligibility.Waiting.INELIGIBLE;
         }
-        if (current.grades().stream().noneMatch(g -> g.officiallyReleased() && g.resultId().equals(selected.resultId()))) {
-            return IssuanceEligibility.Waiting.PENDING;
-        }
+        var grade = current.grades().stream()
+                .filter(g -> g.officiallyReleased() && g.resultId().equals(selected.resultId())).findFirst();
+        if (grade.isEmpty()) return IssuanceEligibility.Waiting.PENDING;
         if (terms.approvalRequired() && (approval == null || !selected.resultId().equals(approval.resultId())
                 || selected.version() != approval.resultVersion())) {
             return IssuanceEligibility.Waiting.APPROVAL_REQUIRED;
         }
-        var release = releases.find(selected.resultId()).orElseThrow(() -> new AttemptStartException(ELIGIBILITY_UNAVAILABLE));
+        // A projection can predate damage to the release evidence or originate from an early score.
+        var release = CapturedResultRelease.find(releases, selected.resultId(), grade.get().gradedAt(), () -> true)
+                .filter(captured -> captured.formalRule().filter(current.exam().release().rule()::equals).isPresent())
+                .orElseThrow(() -> new AttemptStartException(ELIGIBILITY_UNAVAILABLE)).release();
         var dueAt = terms.notBefore() == null || terms.notBefore().isBefore(release.releasedAt())
                 ? release.releasedAt() : terms.notBefore();
         if (current.now().isBefore(dueAt)) return new IssuanceEligibility.Deferred(dueAt);
@@ -330,6 +334,7 @@ public class FormalExamOpportunityServiceImpl implements FormalExamOpportunitySe
         boolean learnerClosed = snapshot.closure() == Closure.LEARNER;
         boolean windowOpen = snapshot.now().isBefore(snapshot.close());
         boolean continuationAllowedWithoutResult = windowOpen && !learnerClosed
+                && !snapshot.exam().requiresCertificateApproval()
                 && snapshot.assessment().decision().outcome() == RetakeEligibility.Outcome.ALLOW
                 && assignments.evaluateFreshStart(context).outcome() == AssignmentEligibility.Outcome.ALLOW;
         boolean finalizationAllowedWithoutResult = windowOpen && !learnerClosed && !snapshot.active() && snapshot.state() != null

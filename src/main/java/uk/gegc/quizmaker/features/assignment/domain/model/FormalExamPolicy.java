@@ -87,6 +87,10 @@ public record FormalExamPolicy(long attemptLimit, long cooldownSeconds, String e
         return supportsD38() || (certificate != null || earlyScore != null) && release != null;
     }
 
+    public boolean requiresCertificateApproval() {
+        return certificate != null && certificate.approvalRequired();
+    }
+
     public enum CompletionMode { AUTOMATIC_SUCCESS, LEARNER_CHOICE }
 
     public record CertificateTerms(CompletionMode completionMode, long windowSeconds, boolean riskRetake,

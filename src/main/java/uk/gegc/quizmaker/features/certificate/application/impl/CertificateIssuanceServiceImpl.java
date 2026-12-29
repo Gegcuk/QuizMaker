@@ -81,7 +81,7 @@ public class CertificateIssuanceServiceImpl implements CertificateIssuanceServic
     }
 
     private Outcome issue(UUID releaseId) {
-        var found = repository.candidate(releaseId);
+        var found = repository.dueCandidate(releaseId, now());
         if (found.isEmpty()) return Outcome.NO_CANDIDATE;
         var candidate = found.get();
         var assignment = candidate.publication().assignmentId();

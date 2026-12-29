@@ -15,11 +15,20 @@ version and official release version. Replaying release leaves that certificate 
 manual release scenario uses the existing scoped operator contract. Check the denial before the
 successful control. Formal result release keeps its existing schedule and authorization.
 
+Redeliver the same official release event while work waits for a future date. The handler keeps
+one row and the original due time. Before issuing, the worker validates the selected result's
+official release and its captured rule through the same check as participant disclosure.
+Removing the scheduled release record or corrupting its captured hash leaves the work pending,
+including when an early score already created the projection. Restoring the original evidence
+allows issuance. Capture JDBC parameter TRACE during the real worker call and assert that the
+participant, result, release and certificate identifiers are absent.
+
 Verify that a failing result and an unsettled retake produce no certificate, that the certificate
-date is inclusive and leaves the exam deadline intact, and that an exam requiring a separate
-certificate approval is withheld. This slice consumes the existing finality and versioned
-approval checks. An approved result version still needs a trusted certificate approval producer
-before approval-required issuance can be enabled.
+date is inclusive and leaves the exam deadline intact. Fresh starts for certificate policies
+requiring separate approval return 422 `START_UNSUPPORTED_CAPABILITY` before recording a start.
+Keep exact replay and finality proof coverage for retained exams with that policy. The
+approval-required portion of CERTIFICATE_FINALITY-03 needs a trusted producer of approval for the
+exact result version and a durable wake-up when that approval becomes available.
 
 V229 adds certificate evidence and a pending row written with each applicable official release.
 The first attempt to issue runs after release commits. The existing formal result scheduler

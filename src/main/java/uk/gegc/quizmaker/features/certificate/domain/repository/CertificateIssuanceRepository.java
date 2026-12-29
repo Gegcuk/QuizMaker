@@ -13,7 +13,7 @@ import uk.gegc.quizmaker.features.result.domain.model.ResultRelease;
 public interface CertificateIssuanceRepository {
     boolean enqueue(ResultRelease release);
     List<Cursor> due(Instant now, int limit, Cursor after);
-    Optional<Candidate> candidate(UUID releaseId);
+    Optional<Candidate> dueCandidate(UUID releaseId, Instant now);
     boolean exists(UUID assignmentId, UUID participantId);
     void insert(UUID id, Proof proof, Instant issuedAt);
     void defer(UUID releaseId, Instant dueAt);
