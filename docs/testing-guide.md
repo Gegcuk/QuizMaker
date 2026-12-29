@@ -130,6 +130,39 @@ reads use scalar JDBC projections. The local formal-flow fixtures provide the sc
 and operator authority adapters. Public certificate verification and correction-driven lifecycle
 changes belong to #558 and #635.
 
+### Certificate eligibility for ungraded activity (#643)
+
+```sh
+python3 -B tools/agent/verify.py test AttemptStartMySqlIntegrationTest AttemptSubmissionMySqlIntegrationTest
+```
+
+Check that both ungraded response-retention modes can complete and replay without creating a
+numeric result, release, certificate or issuance work. The issuer fixtures commit real formal
+results and releases, then simulate ungraded or missing attempt evidence in the disposable
+catalog. Excluded work retains the blocking attempt while another valid certificate remains
+available. With a page size of one, the worker advances across blocked work without repeating
+eligibility checks. Restoring the original evidence makes the work runnable through the
+existing scheduler. Outcome metrics use fixed labels and omit identifiers.
+
+Publish a failing examination result and confirm there is no certificate or remaining work.
+Apply a passing result version through the real projection, first in a transaction that
+rolls back and then successfully. The rollback leaves both the grade version and work
+unchanged. The committed correction queues the original release once, and processing
+issues one certificate for the current result version. Replay of the correction has the
+same outcome. V230 adds the nullable blocker to existing work without changing its due time.
+
+For a risk retake with only an early score, a confirmed technical invalidation also makes the
+recorded predecessor's official release eligible for reprocessing. Exercise both event orders
+through the result projection and manual release services. A rollback of the technical
+invalidation leaves no queued work. Both committed orders issue once for the same released
+predecessor after the worker checks current selection, finality and eligibility.
+
+An ordinary retake's release can wake issuance for a previously selected result. The worker
+checks the stored activity kind of both results when they differ. The MySQL test injects a
+failure at the selected result's classification read and verifies that retry issues exactly
+one certificate for the selected result. A database failure keeps the committed release and
+pending work available. Each classification is a scalar lookup by result and attempt keys.
+
 ## Guest participant resolution (#625)
 
 ```sh
