@@ -21,7 +21,6 @@ import uk.gegc.quizmaker.features.certificate.application.CertificateLifecycleSe
 import uk.gegc.quizmaker.features.certificate.application.CertificateLifecycleService.ReasonCode;
 import uk.gegc.quizmaker.features.certificate.application.CertificateLifecycleService.Transition;
 import uk.gegc.quizmaker.features.certificate.domain.repository.CertificateLifecycleRepository;
-import uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Version;
 import uk.gegc.quizmaker.shared.util.PrivateSqlText;
 
 @Repository
@@ -31,10 +30,11 @@ public class JdbcCertificateLifecycleRepository implements CertificateLifecycleR
                    BIN_TO_UUID(c.publication_id) publication_id, BIN_TO_UUID(c.participant_id) participant_id,
                    v.scope_kind, BIN_TO_UUID(v.organization_id) organization_id, BIN_TO_UUID(c.result_id) result_id,
                    c.result_version, c.expires_at, (c.current_slot=1) is_current,
-                   BIN_TO_UUID(t.replacement_id) replacement_id, (t.event_id IS NOT NULL) has_transition
+                   BIN_TO_UUID(t.replacement_id) replacement_id, BIN_TO_UUID(t.event_id) terminal_event_id,
+                   BIN_TO_UUID(t.result_id) terminal_result_id, t.result_version terminal_result_version
             FROM formal_exam_certificates c
             JOIN assignment_versions v ON v.id=c.publication_id AND v.assignment_id=c.assignment_id
-            LEFT JOIN formal_certificate_transitions t ON t.certificate_id=c.id
+            LEFT JOIN formal_certificate_transitions t ON t.certificate_id=c.id AND t.terminal_slot=1
             """;
     private final NamedParameterJdbcTemplate sql;
 
@@ -55,12 +55,12 @@ public class JdbcCertificateLifecycleRepository implements CertificateLifecycleR
                 JdbcCertificateLifecycleRepository::certificate).stream().findFirst();
     }
 
-    @Override public boolean isCurrent(Version version) {
-        return !sql.query("""
-                SELECT 1 FROM result_selection_entry
-                WHERE result_id=UUID_TO_BIN(:result) AND current_version=:version
-                """, Map.of("result", key(version.resultId()), "version", version.number()),
-                (row, index) -> true).isEmpty();
+    @Override public Optional<Certificate> latest(Binding binding) {
+        return sql.query(CERTIFICATE + """
+                WHERE c.assignment_id=UUID_TO_BIN(:assignment) AND c.participant_id=UUID_TO_BIN(:participant)
+                  AND c.latest_slot=1
+                """, Map.of("assignment", key(binding.assignmentId()), "participant", key(binding.participantId())),
+                JdbcCertificateLifecycleRepository::certificate).stream().findFirst();
     }
 
     @Override public boolean hasGradedActivity(UUID resultId) {
@@ -80,15 +80,19 @@ public class JdbcCertificateLifecycleRepository implements CertificateLifecycleR
         return sql.query("""
                 SELECT BIN_TO_UUID(requested_certificate_id) requested_id, BIN_TO_UUID(certificate_id) certificate_id,
                        BIN_TO_UUID(result_id) result_id, result_version, BIN_TO_UUID(replacement_id) replacement_id,
-                       reason_code, recorded_at
+                       reason_code, recorded_at, BIN_TO_UUID(restored_from_event_id) restored_from_event_id
                 FROM formal_certificate_transitions WHERE event_id=UUID_TO_BIN(:event)
                 """, Map.of("event", key(eventId)), (row, index) -> {
                     var replacement = id(row, "replacement_id");
                     var reason = row.getString("reason_code");
-                    var transition = new Transition(replacement == null ? Outcome.REVOKED : Outcome.SUPERSEDED,
+                    var restoredFrom = id(row, "restored_from_event_id");
+                    var outcome = replacement == null ? Outcome.REVOKED
+                            : restoredFrom == null ? Outcome.SUPERSEDED : Outcome.REISSUED;
+                    var transition = new Transition(outcome,
                             id(row, "certificate_id"), replacement, time(row, "recorded_at"));
                     return new RecordedTransition(id(row, "requested_id"), id(row, "result_id"),
-                            row.getLong("result_version"), transition, reason == null ? null : ReasonCode.valueOf(reason));
+                            row.getLong("result_version"), transition, reason == null ? null : ReasonCode.valueOf(reason),
+                            restoredFrom);
                 }).stream().findFirst();
     }
 
@@ -99,6 +103,13 @@ public class JdbcCertificateLifecycleRepository implements CertificateLifecycleR
                 """, Map.of("id", key(certificateId))) == 1;
     }
 
+    @Override public boolean retireLatest(UUID certificateId) {
+        return sql.update("""
+                UPDATE formal_exam_certificates SET latest_slot=NULL
+                WHERE id=UUID_TO_BIN(:id) AND latest_slot=1 AND current_slot IS NULL
+                """, Map.of("id", key(certificateId))) == 1;
+    }
+
     @Override public void record(UUID eventId, RecordedTransition recorded) {
         var transition = recorded.transition();
         var parameters = new MapSqlParameterSource()
@@ -106,13 +117,14 @@ public class JdbcCertificateLifecycleRepository implements CertificateLifecycleR
                 .addValue("certificate", key(transition.certificateId())).addValue("result", key(recorded.resultId()))
                 .addValue("version", recorded.resultVersion()).addValue("replacement", key(transition.replacementId()))
                 .addValue("reason", recorded.reason() == null ? null : recorded.reason().name())
+                .addValue("restoredFrom", key(recorded.restoredFromEventId()))
                 .addValue("recorded", local(transition.recordedAt()));
         sql.update("""
                 INSERT INTO formal_certificate_transitions
                     (event_id, requested_certificate_id, certificate_id, result_id, result_version,
-                     replacement_id, reason_code, recorded_at)
+                     replacement_id, reason_code, recorded_at, restored_from_event_id)
                 VALUES (UUID_TO_BIN(:event), UUID_TO_BIN(:requested), UUID_TO_BIN(:certificate), UUID_TO_BIN(:result),
-                        :version, UUID_TO_BIN(:replacement), :reason, :recorded)
+                        :version, UUID_TO_BIN(:replacement), :reason, :recorded, UUID_TO_BIN(:restoredFrom))
                 """, parameters);
     }
 
@@ -139,9 +151,13 @@ public class JdbcCertificateLifecycleRepository implements CertificateLifecycleR
         var scope = new Scope(ScopeKind.valueOf(row.getString("scope_kind")), id(row, "organization_id"));
         var binding = new Binding(id(row, "assignment_id"), id(row, "publication_id"), id(row, "participant_id"), scope);
         boolean current = row.getBoolean("is_current");
-        if (current == row.getBoolean("has_transition")) throw new IllegalStateException("Inconsistent certificate state");
+        var terminal = id(row, "terminal_event_id");
+        var replacement = id(row, "replacement_id");
+        if (current == (terminal != null)) throw new IllegalStateException("Inconsistent certificate state");
+        var revocation = terminal != null && replacement == null
+                ? new Revocation(terminal, id(row, "terminal_result_id"), row.getLong("terminal_result_version")) : null;
         return new Certificate(id(row, "id"), binding, id(row, "result_id"), row.getLong("result_version"),
-                time(row, "expires_at"), current, id(row, "replacement_id"));
+                time(row, "expires_at"), current, replacement, revocation);
     }
 
     private static SqlValue key(UUID id) {

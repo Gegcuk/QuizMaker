@@ -18,7 +18,7 @@ public interface CertificateLifecycleService {
         @Override public String toString() { return "CertificateClarification[redacted]"; }
     }
 
-    enum Outcome { REVOKED, SUPERSEDED, STALE }
+    enum Outcome { REVOKED, SUPERSEDED, REISSUED, UNCHANGED, STALE }
     enum ReasonCode { NO_LONGER_ELIGIBLE_AFTER_RECALCULATION, RESULT_TECHNICALLY_INVALIDATED, RESULT_INVALIDATED }
     enum Rejection { INVALID_INPUT, UNSUPPORTED_VERSION, DENIED, CONFLICT, NOT_READY, IN_PROGRESS, RETRYABLE, UNAVAILABLE }
 

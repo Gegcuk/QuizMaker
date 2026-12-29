@@ -22,11 +22,20 @@ replay. Repeat the lifecycle with a disabled holder and a retained expiry. Check
 clarification commits once and preserves the original revocation and validity.
 
 V231 preserves V229 issuance rows and the one-initial-certificate guarantee. It allows one
-current certificate per opportunity and retains older rows. The migration check applies the
-production DDL to a V229-shaped table with a real issuance row. When both changes ship, V230
-must be applied before V231 because production Flyway uses ordered migrations. The lifecycle
-uses indexed JDBC reads by certificate, opportunity, result or event key, without loading JPA
-relationships, audience rosters or the holder's profile.
+current certificate per opportunity and retains older rows. V232 indexes the last certificate
+in the chain, including a revoked certificate. It keeps the revocation receipt and links a
+later reissuance to it. With 80%, then 65%, then 75%, processing the failing correction early
+or after the passing correction leaves one current certificate for 75%. The earlier revocation
+remains recorded if it committed. Test both delivery orders and the application of V231 and V232
+to existing issuance and revocation data.
+
+While holding the result selection scope lock, compare the projection's version, disposition
+and score to the latest immutable versions. Drift returns `NOT_READY` before any certificate
+write or receipt. Rebuild the projection and repeat the same event. Exercise mismatched scores
+in both directions, a mismatched disposition and a projection that is one version behind.
+For a technically invalid risk retake, verify the exact captured predecessor and issue the
+replacement only when its current immutable version satisfies the usual finality and release
+rules. The nontechnical invalidation case exercises the revocation path.
 
 A correction source must supply one authoritative scoped adapter before using this consumer.
 The test adapter supplies source authority only. The certificate writes, result versions and

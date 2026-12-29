@@ -26,7 +26,12 @@ public interface ResultSelectionRepository {
     Optional<Location> officialProjection(UUID resultId);
     Map<UUID, Location> locations(List<UUID> resultIds);
     Optional<Version> version(UUID resultId, long number);
+    Optional<Version> latestVersion(UUID resultId);
     Optional<Version> event(UUID eventId);
+    /** Compare the projection with immutable facts while holding the exact selection scope lock. */
+    boolean matchesCurrentVersions(UUID scopeId);
+    /** Predecessor captured by the latest settled risk retake, if its projected result is technically invalid. */
+    Optional<UUID> restoredRiskPredecessor(UUID scopeId, UUID invalidatedResultId);
     boolean earlyScoreEnabled(UUID attemptId);
     List<UUID> earlyScoreAttempts(List<UUID> attemptIds);
     void recordEarlyScore(UUID resultId, UUID disclosureId);

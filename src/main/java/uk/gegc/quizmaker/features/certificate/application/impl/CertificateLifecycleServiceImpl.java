@@ -101,34 +101,57 @@ public class CertificateLifecycleServiceImpl implements CertificateLifecycleServ
                 && scope.contextId().equals(binding.publicationId()) && scope.contextVersion() == publication.version()
                 && scope.revisionId().equals(publication.quizRevisionId())
                 && publication.scope().equals(binding.scope()), DENIED);
-        var current = lifecycle.current(binding).orElse(null);
-        if (current == null || !current.resultId().equals(version.resultId())
-                || current.resultVersion() >= version.number() || !lifecycle.isCurrent(version)) {
+        require(results.matchesCurrentVersions(location.scopeId()), NOT_READY);
+        var authoritative = results.latestVersion(version.resultId()).orElseThrow(() -> new Rejected(NOT_READY));
+        if (!authoritative.equals(version)) return stale(requested);
+
+        var latest = lifecycle.latest(binding).orElseThrow(() -> new Rejected(NOT_READY));
+        require(latest.binding().equals(binding), CONFLICT);
+        if (!latest.resultId().equals(version.resultId()) || latest.resultVersion() >= version.number()) {
             return stale(requested);
         }
-        require(current.binding().equals(binding), CONFLICT);
+        var revocation = latest.revocation();
+        if (!latest.current()) {
+            require(revocation != null && revocation.resultId().equals(version.resultId()), NOT_READY);
+            if (revocation.resultVersion() >= version.number()) return stale(requested);
+        }
 
         Proof proof = null;
-        if (version.disposition() == ResultSelection.Disposition.RELEASED) {
-            require(lifecycle.hasGradedActivity(version.resultId()), NOT_READY);
-            proof = replacement(opportunities.evaluateReplacement(publication, entrant), version);
+        var candidate = replacementCandidate(version, location.scopeId());
+        if (candidate != null) {
+            require(lifecycle.hasGradedActivity(candidate.resultId()), NOT_READY);
+            proof = replacement(opportunities.evaluateReplacement(publication, entrant), candidate);
+        }
+        if (revocation != null && proof == null) {
+            return new Completion<>(new Transition(Outcome.UNCHANGED, latest.id(), null, null), "unchanged");
         }
         var now = CommandReceipt.time(clock.instant());
-        require(lifecycle.close(current.id()), CONFLICT);
+        if (latest.current()) require(lifecycle.close(latest.id()), CONFLICT);
         UUID replacementId = null;
         if (proof != null) {
             require(proof.assignmentId().equals(binding.assignmentId())
                     && proof.publicationId().equals(binding.publicationId())
                     && proof.participantId().equals(binding.participantId()), CONFLICT);
+            require(lifecycle.retireLatest(latest.id()), CONFLICT);
             replacementId = UUID.randomUUID();
-            issuance.insertReplacement(replacementId, proof, now, current.id(), current.expiresAt());
+            issuance.insertReplacement(replacementId, proof, now, latest.id(), latest.expiresAt());
         }
-        var transition = new Transition(replacementId == null ? Outcome.REVOKED : Outcome.SUPERSEDED,
-                current.id(), replacementId, now);
+        var outcome = replacementId == null ? Outcome.REVOKED : revocation == null ? Outcome.SUPERSEDED : Outcome.REISSUED;
+        var transition = new Transition(outcome, latest.id(), replacementId, now);
         var verifiedReason = replacementId == null && applies(reason, version) ? reason : null;
         lifecycle.record(command.resultEventId(), new RecordedTransition(requested.id(), version.resultId(),
-                version.number(), transition, verifiedReason));
+                version.number(), transition, verifiedReason, revocation == null ? null : revocation.eventId()));
         return new Completion<>(transition, transition.outcome().name().toLowerCase(Locale.ROOT));
+    }
+
+    private Version replacementCandidate(Version version, UUID scopeId) {
+        if (version.disposition() == ResultSelection.Disposition.RELEASED) return version;
+        if (version.disposition() != ResultSelection.Disposition.TECHNICALLY_INVALID) return null;
+        return results.restoredRiskPredecessor(scopeId, version.resultId())
+                .filter(predecessor -> results.location(predecessor).filter(location -> location.scopeId().equals(scopeId)).isPresent())
+                .flatMap(results::latestVersion)
+                .filter(predecessor -> predecessor.disposition() == ResultSelection.Disposition.RELEASED)
+                .orElse(null);
     }
 
     private static Completion<Transition> stale(Certificate requested) {

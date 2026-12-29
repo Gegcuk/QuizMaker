@@ -7,13 +7,16 @@ import uk.gegc.quizmaker.features.certificate.application.CertificateLifecycleSe
 import uk.gegc.quizmaker.features.certificate.application.CertificateLifecycleService.Clarified;
 import uk.gegc.quizmaker.features.certificate.application.CertificateLifecycleService.ReasonCode;
 import uk.gegc.quizmaker.features.certificate.application.CertificateLifecycleService.Transition;
-import uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Version;
 
 public interface CertificateLifecycleRepository {
     enum Status { VALID, EXPIRED, REVOKED, SUPERSEDED }
 
+    record Revocation(UUID eventId, UUID resultId, long resultVersion) {
+        @Override public String toString() { return "CertificateRevocation[redacted]"; }
+    }
+
     record Certificate(UUID id, Binding binding, UUID resultId, long resultVersion, Instant expiresAt,
-                       boolean current, UUID replacementId) {
+                       boolean current, UUID replacementId, Revocation revocation) {
         public Status statusAt(Instant now) {
             if (replacementId != null) return Status.SUPERSEDED;
             if (!current) return Status.REVOKED;
@@ -23,7 +26,7 @@ public interface CertificateLifecycleRepository {
     }
 
     record RecordedTransition(UUID requestedCertificateId, UUID resultId, long resultVersion,
-                              Transition transition, ReasonCode reason) {
+                              Transition transition, ReasonCode reason, UUID restoredFromEventId) {
         @Override public String toString() { return "RecordedCertificateTransition[redacted]"; }
     }
 
@@ -33,10 +36,11 @@ public interface CertificateLifecycleRepository {
 
     Optional<Certificate> find(UUID certificateId);
     Optional<Certificate> current(Binding binding);
-    boolean isCurrent(Version version);
+    Optional<Certificate> latest(Binding binding);
     boolean hasGradedActivity(UUID resultId);
     Optional<RecordedTransition> transition(UUID eventId);
     boolean close(UUID certificateId);
+    boolean retireLatest(UUID certificateId);
     void record(UUID eventId, RecordedTransition transition);
     Optional<RecordedClarification> clarification(UUID revocationEventId);
     void record(RecordedClarification clarification);
