@@ -3445,6 +3445,31 @@ owners. #801 consumes pre-attempt resolution for the public exchange and #626 ow
 access boundary. Guest resolution provides no enduring or offline authority. Credential and binding
 denials are non-enumerating, while dependency outages raise a bounded unavailable outcome.
 
+### Public guest invitation exchange (#801)
+
+`POST /api/v2/attempts/guest-capabilities/exchange` takes a prepared invitation, its exact
+quiz/revision or assignment/publication, and the requested `WEB` or `NATIVE` transport.
+Clients send the invitation in the JSON body and a fresh UUIDv4 in `Idempotency-Key`. A 200
+response carries the START credential in a host-only, resource-scoped `Secure`, `HttpOnly`,
+`SameSite=Lax` cookie for web, or in the acknowledgement body for native secure storage.
+Native clients use `X-Guest-Access` on a compatible start. The operation creates no attempt,
+subject binding or assignment membership. #623 owns adapting existing share links.
+
+The shared MySQL admission store enforces both rolling windows before checking invitation
+validity: 30 requests in 60 seconds per trusted client IP and 5 in 60 seconds per keyed
+invitation fingerprint. If either is full, the same 429 reports the time until both allow a
+request, rounded up to whole seconds. A limiter outage returns 503 for exchange. The ordinary
+resolver continues to validate previously issued credentials via the capability store.
+
+The exchange and current START resolution share a writable READ COMMITTED transaction.
+An exact retry recovers the same credential from the original receipt while it remains
+usable. The server reproduces the candidate with a purpose-separated key derived from
+the existing installation rate-limit secret. Replicas need the same installation key to
+recover the same receipt. An obsolete or withdrawn credential cannot be recovered through
+an old receipt. The database retains fingerprints, and exchange responses are non-cacheable.
+The route is controlled by `quizmaker.attempts.guest-exchange-enabled`, which defaults to off.
+Restore reconciliation and integration into guest starts remain activation prerequisites.
+
 ### Authenticated subject resolution (#536)
 
 `AuthenticatedSubjectResolver` is an internal application interface returning the existing

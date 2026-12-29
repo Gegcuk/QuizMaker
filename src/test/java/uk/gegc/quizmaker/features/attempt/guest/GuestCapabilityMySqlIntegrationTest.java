@@ -4,6 +4,7 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.sql.SQLException;
 import java.time.Clock;
@@ -12,6 +13,7 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.*;
 import org.flywaydb.core.Flyway;
@@ -22,15 +24,22 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.dao.DataAccessException;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
 import org.springframework.transaction.interceptor.TransactionInterceptor;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import uk.gegc.quizmaker.features.attempt.api.GuestCapabilityExchangeController;
 import uk.gegc.quizmaker.features.attempt.application.AttemptSubjectService;
 import uk.gegc.quizmaker.features.attempt.application.AuthenticatedSubjectResolver;
+import uk.gegc.quizmaker.features.attempt.application.GuestCapabilityExchange;
+import uk.gegc.quizmaker.features.attempt.application.GuestCapabilityExchange.Rejected;
+import uk.gegc.quizmaker.features.attempt.application.GuestCapabilityExchange.Transport;
 import uk.gegc.quizmaker.features.attempt.application.GuestAttemptSubjectService;
 import uk.gegc.quizmaker.features.attempt.application.GuestCapabilityService;
 import uk.gegc.quizmaker.features.attempt.application.GuestCredentialTransport;
@@ -39,6 +48,7 @@ import uk.gegc.quizmaker.features.attempt.application.LegacyGuestPracticeLink;
 import uk.gegc.quizmaker.features.attempt.application.ParticipantSubjectResolver;
 import uk.gegc.quizmaker.features.attempt.application.ParticipantSubjectResolver.Guest;
 import uk.gegc.quizmaker.features.attempt.application.impl.AttemptSubjectServiceImpl;
+import uk.gegc.quizmaker.features.attempt.application.impl.GuestCapabilityExchangeImpl;
 import uk.gegc.quizmaker.features.attempt.application.impl.GuestAttemptSubjectServiceImpl;
 import uk.gegc.quizmaker.features.attempt.application.impl.GuestCapabilityServiceImpl;
 import uk.gegc.quizmaker.features.attempt.application.impl.ParticipantSubjectResolverImpl;
@@ -58,10 +68,16 @@ import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcAttemptAccessRepo
 import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcAttemptSubjectRepository;
 import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcGuestCapabilityRepository;
 import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcLegacyGuestPracticeLink;
+import uk.gegc.quizmaker.features.auth.application.AuthRateLimitStore;
+import uk.gegc.quizmaker.features.auth.config.AuthRateLimitProperties;
+import uk.gegc.quizmaker.features.auth.infra.ratelimit.MySqlAuthRateLimitStore;
+import uk.gegc.quizmaker.shared.util.TrustedProxyUtil;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestCredential.Kind.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.subject.AttemptSubjectException.Reason.*;
 
@@ -115,6 +131,8 @@ class GuestCapabilityMySqlIntegrationTest {
         assertThat(Flyway.configure().dataSource(dataSource).locations("classpath:db/migration")
                 .target("228").load().migrate().migrationsExecuted).isOne();
         sql.update("DELETE FROM share_links");
+        new ResourceDatabasePopulator(new ClassPathResource("db/migration/V77__create_shared_auth_rate_limits.sql"))
+                .execute(dataSource);
     }
 
     private static void upgradeV226(DriverManagerDataSource dataSource) {
@@ -178,11 +196,232 @@ class GuestCapabilityMySqlIntegrationTest {
             sql.execute("DROP TRIGGER IF EXISTS reject_exchange");
             sql.execute("DROP TRIGGER IF EXISTS reject_guest_subject");
             for (var table : new String[]{"attempt_participant_subject", "users", "guest_access_capabilities",
-                    "guest_entry_capabilities", "caller_effect", "share_links"}) {
+                    "guest_entry_capabilities", "caller_effect", "share_links", "auth_rate_limits"}) {
                 sql.update("DELETE FROM " + table);
             }
         }
         metrics.close();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"EXAM,NATIVE", "PRACTICE,WEB"})
+    void publicExchangeResolvesTheSameGuestAfterACommittedResponseIsLost(Family family, Transport transport) {
+        var resource = new Resource(family, UUID.randomUUID(), UUID.randomUUID());
+        var entry = issue(resource, family == Family.EXAM ? EntryMode.EXAM_PERSONAL : EntryMode.PRACTICE_ONE_TIME);
+        var command = exchangeCommand(entry.credential(), resource, transport, "192.0.2.1");
+        var first = publicExchange().exchange(command);
+        var firstPresentation = present(first.credential(), transport);
+        var firstSubject = participantSubjects().resolveGuestStart(resource, firstPresentation);
+
+        var replayed = publicExchange().exchange(command);
+        assertThat(replayed.credential().fingerprint(ACCESS)).isEqualTo(first.credential().fingerprint(ACCESS));
+        assertThat(replayed.expiresAt()).isEqualTo(first.expiresAt());
+        assertThat(participantSubjects().resolveGuestStart(resource, present(replayed.credential(), transport)))
+                .isEqualTo(firstSubject);
+
+        var otherTransport = transport == Transport.WEB ? Transport.NATIVE : Transport.WEB;
+        rejectExchange(Rejected.Reason.DENIED, () -> publicExchange().exchange(new GuestCapabilityExchange.Command(
+                resource, command.invitation(), command.exchangeId(), otherTransport, "192.0.2.1", false)));
+        service.rotate(Target.start(resource), firstPresentation, GuestCredential.generate(ACCESS));
+        rejectExchange(Rejected.Reason.DENIED, () -> publicExchange().exchange(command));
+        assertThat(count("guest_access_capabilities")).isEqualTo(2); // Original plus the genuine rotation.
+        assertThat(count("attempt_participant_subject")).isZero();
+        assertThat(count("users")).isZero();
+    }
+
+    @Test void publicExchangeChecksAuthorityAndPreservesIssuedAccessDuringLimiterOutage() {
+        var entry = issue(exam, EntryMode.EXAM_PERSONAL);
+        var command = exchangeCommand(entry.credential(), exam, Transport.NATIVE, "192.0.2.1");
+        var wrongPublication = new Resource(Family.EXAM, exam.id(), UUID.randomUUID());
+        rejectExchange(Rejected.Reason.DENIED, () -> publicExchange().exchange(
+                exchangeCommand(GuestCredential.generate(ENTRY), exam, Transport.NATIVE, "192.0.2.1")));
+        rejectExchange(Rejected.Reason.DENIED, () -> publicExchange().exchange(
+                exchangeCommand(entry.credential(), wrongPublication, Transport.NATIVE, "192.0.2.1")));
+        rejectExchange(Rejected.Reason.DENIED, () -> publicExchange().exchange(new GuestCapabilityExchange.Command(
+                exam, command.invitation(), UUID.randomUUID(), Transport.NATIVE, "192.0.2.1", true)));
+        assertThat(count("guest_access_capabilities")).isZero();
+
+        var issued = publicExchange().exchange(command);
+        var unavailable = publicExchange((quotas, consume) -> { throw new IllegalStateException("private fixture"); });
+        var other = issue(exam, EntryMode.EXAM_PERSONAL);
+        rejectExchange(Rejected.Reason.UNAVAILABLE, () -> unavailable.exchange(
+                exchangeCommand(other.credential(), exam, Transport.NATIVE, "192.0.2.1")));
+        assertThat(participantSubjects().resolveGuestStart(exam, present(issued.credential(), Transport.NATIVE))
+                .target()).isEqualTo(Target.start(exam));
+        assertThat(count("guest_access_capabilities")).isOne();
+        service.revokeEntry(exam, other.entry().id());
+        rejectExchange(Rejected.Reason.DENIED, () -> publicExchange().exchange(
+                exchangeCommand(other.credential(), exam, Transport.NATIVE, "192.0.2.1")));
+        clock.set(issued.expiresAt());
+        rejectExchange(Rejected.Reason.DENIED, () -> publicExchange().exchange(command));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"WEB", "NATIVE"})
+    void actualHttpCredentialResolvesOnMySqlWithoutLeakingSqlParameters(Transport transport) throws Exception {
+        var entry = issue(exam, EntryMode.EXAM_PERSONAL);
+        var body = new ObjectMapper().writeValueAsString(Map.of("family", exam.family(), "resourceId", exam.id(),
+                "publicationId", exam.publication(), "transport", transport,
+                "invitation", entry.credential().valueForTransport()));
+        var mvc = MockMvcBuilders.standaloneSetup(
+                new GuestCapabilityExchangeController(publicExchange(), new TrustedProxyUtil(), clock)).build();
+        var parameters = (Logger) LoggerFactory.getLogger("org.springframework.jdbc.core.StatementCreatorUtils");
+        var statements = (Logger) LoggerFactory.getLogger(JdbcTemplate.class);
+        var parameterLevel = parameters.getLevel();
+        var statementLevel = statements.getLevel();
+        var log = new ListAppender<ILoggingEvent>();
+        log.start();
+        parameters.addAppender(log);
+        statements.addAppender(log);
+        parameters.setLevel(Level.TRACE);
+        statements.setLevel(Level.DEBUG);
+        try {
+            var response = mvc.perform(post(GuestCapabilityExchangeController.PATH).secure(true)
+                            .header(GuestCapabilityExchangeController.IDEMPOTENCY_KEY, UUID.randomUUID())
+                            .contentType("application/json").content(body))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.transport").value(transport.name()))
+                    .andReturn().getResponse();
+            var value = transport == Transport.WEB
+                    ? response.getCookie(GuestCapabilityExchangeController.ACCESS_COOKIE).getValue()
+                    : new ObjectMapper().readTree(response.getContentAsString()).path("credential").asText();
+            var credential = GuestCredential.parse(ACCESS, value);
+            var resolved = participantSubjects().resolveGuestStart(exam, present(credential, transport));
+            assertThat(resolved.target()).isEqualTo(Target.start(exam));
+            assertThat(count("guest_access_capabilities")).isOne();
+            assertThat(count("attempt_participant_subject")).isZero();
+            var logged = String.join("\n", log.list.stream().map(ILoggingEvent::getFormattedMessage).toList());
+            assertThat(logged).contains("auth_rate_limits", "guest_access_capabilities", "[private SQL text]")
+                    .doesNotContain(value, entry.credential().valueForTransport(), credential.fingerprint(ACCESS).hex(),
+                            resolved.subject().id().toString(), exam.id().toString(), exam.publication().toString());
+        } finally {
+            parameters.detachAppender(log);
+            statements.detachAppender(log);
+            parameters.setLevel(parameterLevel);
+            statements.setLevel(statementLevel);
+            log.stop();
+        }
+    }
+
+    @Test void publicExchangeUsesBothRollingLimitsAndSharesTheLastIpSlot() throws Exception {
+        var exchange = publicExchange();
+        var shared = issue(exam, EntryMode.EXAM_SHARED);
+        for (int student = 1; student <= 5; student++) {
+            exchange.exchange(exchangeCommand(shared.credential(), exam, Transport.NATIVE, "198.51.100." + student));
+        }
+        assertRateDenied(() -> exchange.exchange(
+                exchangeCommand(shared.credential(), exam, Transport.NATIVE, "198.51.100.6")), 60);
+
+        var classroomIp = "192.0.2.25";
+        for (int student = 0; student < 29; student++) {
+            exchange.exchange(exchangeCommand(issue(exam, EntryMode.EXAM_PERSONAL).credential(),
+                    exam, Transport.WEB, classroomIp));
+        }
+        var one = exchangeCommand(issue(exam, EntryMode.EXAM_PERSONAL).credential(), exam, Transport.WEB, classroomIp);
+        var two = exchangeCommand(issue(exam, EntryMode.EXAM_PERSONAL).credential(), exam, Transport.WEB, classroomIp);
+        var barrier = new CyclicBarrier(2);
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var a = workers.submit(() -> exchangeAtBarrier(exchange, one, barrier));
+            var b = workers.submit(() -> exchangeAtBarrier(publicExchange(), two, barrier));
+            assertThat(java.util.List.of(a.get(10, SECONDS), b.get(10, SECONDS))).containsExactlyInAnyOrder(0L, 60L);
+            assertThat(count("guest_access_capabilities")).isEqualTo(35);
+        } finally {
+            workers.shutdownNow();
+            assertThat(workers.awaitTermination(10, SECONDS)).isTrue();
+        }
+
+        clock.set(INITIAL.plusSeconds(59).plusMillis(200));
+        assertRateDenied(() -> exchange.exchange(exchangeCommand(shared.credential(), exam, Transport.NATIVE,
+                "198.51.100.6")), 1);
+        clock.set(INITIAL.plusSeconds(60));
+        exchange.exchange(exchangeCommand(shared.credential(), exam, Transport.NATIVE, "198.51.100.6"));
+    }
+
+    @Test void reachedWriteFailureAndCompetingExchangeLeaveOneCommittedPublicCredential() throws Exception {
+        var exchange = publicExchange();
+        var entry = issue(exam, EntryMode.EXAM_PERSONAL);
+        var one = exchangeCommand(entry.credential(), exam, Transport.WEB, "192.0.2.1");
+        var two = exchangeCommand(entry.credential(), exam, Transport.NATIVE, "192.0.2.2");
+        sql.execute("""
+                CREATE TRIGGER reject_exchange BEFORE UPDATE ON guest_entry_capabilities FOR EACH ROW
+                BEGIN
+                  IF EXISTS (SELECT 1 FROM guest_access_capabilities WHERE entry_id=OLD.id) THEN
+                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'reached private fixture';
+                  END IF;
+                END
+                """);
+        rejectExchange(Rejected.Reason.UNAVAILABLE, () -> exchange.exchange(one));
+        assertThat(count("guest_access_capabilities")).isZero();
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM guest_entry_capabilities WHERE exchanged_at IS NOT NULL",
+                Integer.class)).isZero();
+        sql.execute("DROP TRIGGER reject_exchange");
+
+        var workers = Executors.newSingleThreadExecutor();
+        try {
+            var waiting = tx.execute(status -> {
+                exchange.exchange(one);
+                var contender = workers.submit(() -> rejectExchange(Rejected.Reason.DENIED,
+                        () -> publicExchange().exchange(two)));
+                checked(() -> awaitWaiter("guest_entry_capabilities", contender));
+                return contender;
+            });
+            waiting.get(10, SECONDS);
+            var replayed = publicExchange().exchange(one);
+            assertThat(participantSubjects().resolveGuestStart(exam, present(replayed.credential(), Transport.WEB))
+                    .target()).isEqualTo(Target.start(exam));
+            assertThat(count("guest_access_capabilities")).isOne();
+        } finally {
+            workers.shutdownNow();
+            assertThat(workers.awaitTermination(10, SECONDS)).isTrue();
+        }
+    }
+
+    private static long exchangeAtBarrier(GuestCapabilityExchange exchange, GuestCapabilityExchange.Command command,
+                                          CyclicBarrier barrier) throws Exception {
+        barrier.await(10, SECONDS);
+        try {
+            exchange.exchange(command);
+            return 0;
+        } catch (Rejected failure) {
+            assertThat(failure.reason()).isEqualTo(Rejected.Reason.RATE_LIMITED);
+            return failure.retryAfterSeconds();
+        }
+    }
+
+    private static GuestCapabilityExchange.Command exchangeCommand(GuestCredential entry, Resource resource,
+                                                                  Transport transport, String ip) {
+        return new GuestCapabilityExchange.Command(resource, entry.valueForTransport(), UUID.randomUUID(),
+                transport, ip, false);
+    }
+
+    private static GuestCredentialTransport present(GuestCredential credential, Transport transport) {
+        return transport == Transport.WEB ? web(credential)
+                : () -> new Presentation(null, credential.valueForTransport(), false);
+    }
+
+    private static void assertRateDenied(Runnable work, long delay) {
+        assertThatThrownBy(work::run).isInstanceOfSatisfying(Rejected.class, failure -> {
+            assertThat(failure.reason()).isEqualTo(Rejected.Reason.RATE_LIMITED);
+            assertThat(failure.retryAfterSeconds()).isEqualTo(delay);
+        }).hasNoCause();
+    }
+
+    private static void rejectExchange(Rejected.Reason reason, Runnable work) {
+        assertThatThrownBy(work::run).isInstanceOfSatisfying(Rejected.class,
+                failure -> assertThat(failure.reason()).isEqualTo(reason)).hasNoCause();
+    }
+
+    private GuestCapabilityExchange publicExchange() {
+        var settings = new AuthRateLimitProperties();
+        return publicExchange(new MySqlAuthRateLimitStore(sql, new ObjectMapper(), manager, settings, clock));
+    }
+
+    private GuestCapabilityExchange publicExchange(AuthRateLimitStore limiter) {
+        var capabilities = newService();
+        var resolver = participantSubjects(capabilities, attemptSubjects());
+        var settings = new AuthRateLimitProperties();
+        settings.setKeySecret("fixture".repeat(8));
+        return new GuestCapabilityExchangeImpl(capabilities, resolver, limiter, settings, manager, metrics);
     }
 
     @ParameterizedTest

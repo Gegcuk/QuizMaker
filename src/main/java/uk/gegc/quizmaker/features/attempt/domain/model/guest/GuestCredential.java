@@ -37,6 +37,12 @@ public final class GuestCredential {
         return new GuestCredential(kind, kind.prefix + ENCODER.encodeToString(bytes));
     }
 
+    /** Encodes 256 bits of server-generated access material. */
+    public static GuestCredential fromAccessBytes(byte[] bytes) {
+        require(bytes != null && bytes.length == 32, DENIED);
+        return new GuestCredential(Kind.ACCESS, Kind.ACCESS.prefix + ENCODER.encodeToString(bytes));
+    }
+
     public static GuestCredential parse(Kind kind, String value) {
         require(kind != null && value != null && value.length() == 47 && value.startsWith(kind.prefix), DENIED);
         try {
