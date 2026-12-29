@@ -17,8 +17,12 @@ disclosure service and verify withheld and allowed fields.
 
 Race an operation against withdrawal in both orders. Wait for the actual MySQL capability row
 lock and verify that a separate guest operation can commit first. Check the caller's committed
-effects from a fresh transaction after failure or rollback. The gate uses bounded scalar JDBC
-lookups by attempt, publication and result keys. No JPA relationship loading is involved.
+effects from a fresh transaction after failure or rollback. Hold the guest grant and the
+attempt lifecycle row separately until MySQL reports a lock timeout. Both HTTP calls return 409
+and the same command succeeds after the lock is released. Inject a deadlock code at the guest
+grant read to verify that the service retains the retryable category. Exchange one shared
+invitation twice and use identical target and entry facts to isolate the guest identity check.
+The gate uses bounded scalar JDBC lookups by attempt, publication and result keys.
 
 Public HTTP scenarios for guest starts and operation flow belong to #623, #1064 and #710. For
 those local Postman scenarios, select requests from the running `attempts-v2` OpenAPI contract

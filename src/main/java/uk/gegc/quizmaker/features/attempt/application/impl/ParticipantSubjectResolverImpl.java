@@ -172,6 +172,11 @@ public class ParticipantSubjectResolverImpl implements ParticipantSubjectResolve
             observe("invalid_transaction");
             throw failure;
         } catch (DatabaseConflictException | DataAccessException | TransactionException failure) {
+            var conflict = DatabaseConflictException.from(failure);
+            if (conflict.isPresent()) {
+                observe(conflict.get().outcome());
+                throw conflict.get();
+            }
             throw rejected(UNAVAILABLE);
         }
     }

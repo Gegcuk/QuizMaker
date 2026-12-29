@@ -3462,6 +3462,9 @@ and the captured flat graded form and policy. The command path locks the lifecyc
 writing and rejects a cancelled attempt. Operation owners acquire guest authority before the
 lifecycle lock and complete local reads, commands and receipt replay in the same transaction.
 A failure rolls back the owner's writes. Every request, including replay, checks current access.
+Contention on either the guest grant or the attempt preserves the same bounded classification.
+MySQL 1205 becomes `IN_PROGRESS` (HTTP 409) and 1213 becomes `RETRYABLE` (HTTP 503).
+The caller may retry the original operation after rollback. Database diagnostics stay private.
 
 Closing the original invitation affects future admission. Explicitly withdrawing an execution,
 result or review grant affects operations using that grant. A retained admission timestamp or

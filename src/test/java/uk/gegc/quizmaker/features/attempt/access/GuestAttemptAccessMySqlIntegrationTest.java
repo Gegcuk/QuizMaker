@@ -10,8 +10,11 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.test.context.TestComponent;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
@@ -29,6 +32,7 @@ import uk.gegc.quizmaker.features.attempt.api.GuestAttemptAccessHttp;
 import uk.gegc.quizmaker.features.attempt.api.GuestCapabilityExchangeController;
 import uk.gegc.quizmaker.features.attempt.application.AttemptAccessService;
 import uk.gegc.quizmaker.features.attempt.application.AuthenticatedSubjectResolver;
+import uk.gegc.quizmaker.features.attempt.application.GuestCapabilityService;
 import uk.gegc.quizmaker.features.attempt.application.GuestCredentialTransport;
 import uk.gegc.quizmaker.features.attempt.application.GuestCredentialTransport.Presentation;
 import uk.gegc.quizmaker.features.attempt.application.LegacyGuestPracticeLink;
@@ -48,7 +52,9 @@ import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcGuestCapabilityRe
 import uk.gegc.quizmaker.features.quiz.application.QuizPracticeSourceService;
 import uk.gegc.quizmaker.features.result.application.impl.ResultDisclosureServiceImpl;
 import uk.gegc.quizmaker.features.result.domain.model.disclosure.ResultDisclosure;
+import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 
+import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -61,11 +67,15 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 import static uk.gegc.quizmaker.features.attempt.application.AttemptAccessService.GuestOperation.*;
@@ -118,16 +128,23 @@ class GuestAttemptAccessMySqlIntegrationTest {
     };
 
     private GuestCapabilityServiceImpl capabilities() {
-        return new GuestCapabilityServiceImpl(new JdbcGuestCapabilityRepository(sql),
-                mock(LegacyGuestPracticeLink.class), clock, manager, metrics);
+        return capabilities(new JdbcGuestCapabilityRepository(sql));
+    }
+
+    private GuestCapabilityServiceImpl capabilities(JdbcGuestCapabilityRepository repository) {
+        return new GuestCapabilityServiceImpl(repository, mock(LegacyGuestPracticeLink.class), clock, manager, metrics);
     }
 
     private AttemptAccessService access() {
+        return access(capabilities());
+    }
+
+    private AttemptAccessService access(GuestCapabilityService capabilities) {
         var subjects = new JdbcAttemptSubjectRepository(new NamedParameterJdbcTemplate(sql));
         var authenticated = mock(AuthenticatedSubjectResolver.class, invocation -> {
             throw new AssertionError("Guest operations must not enter signed-in resolution");
         });
-        var participants = new ParticipantSubjectResolverImpl(capabilities(),
+        var participants = new ParticipantSubjectResolverImpl(capabilities,
                 new AttemptSubjectServiceImpl(subjects, manager, metrics), authenticated, manager, metrics);
         return new AttemptAccessServiceImpl(authenticated, new JdbcAttemptAccessRepository(new NamedParameterJdbcTemplate(sql)),
                 mock(QuizPracticeSourceService.class), manager, metrics, List.of(), Optional.of(participants));
@@ -162,9 +179,12 @@ class GuestAttemptAccessMySqlIntegrationTest {
         SecurityContextHolder.clearContext();
 
         var wrongSubject = grant(other.start(), owner.execute().grant().target().id(), Scope.EXECUTE);
-        // Use the same publication with a different admitted guest to isolate the subject predicate.
-        var sibling = admit(owner.start().target().resource(), owner.entry());
-        var wrongGuest = grant(sibling.grant(), owner.id(), Scope.EXECUTE);
+        // Two guests exchanged the same shared invitation and are bound to the same publication.
+        var sibling = admitFromSharedInvitation(owner.start().target().resource(), owner.entryCredential());
+        var wrongGuest = grant(sibling, owner.id(), Scope.EXECUTE);
+        assertThat(wrongGuest.grant().entryId()).isEqualTo(owner.execute().grant().entryId());
+        assertThat(wrongGuest.grant().target()).isEqualTo(owner.execute().grant().target());
+        assertThat(wrongGuest.grant().subject()).isNotEqualTo(owner.execute().grant().subject());
         assertDenied(mvc.perform(get(view).header(HEADER, wrongSubject.credential().valueForTransport())));
         assertDenied(mvc.perform(get(view).header(HEADER, wrongGuest.credential().valueForTransport())));
         var unknown = UUID.randomUUID();
@@ -256,6 +276,79 @@ class GuestAttemptAccessMySqlIntegrationTest {
     }
 
     @ParameterizedTest
+    @EnumSource(ContendedRow.class)
+    void answerTimeoutReturnsBusyForEitherLockedRow(ContendedRow row) throws Exception {
+        var attempt = attempt(false);
+        var grant = attempt.execute();
+        var access = access();
+        var fixture = new OperationFixture(new GuestAttemptAccessHttp(access));
+        var mvc = MockMvcBuilders.standaloneSetup(fixture).build();
+        var path = "/fixture/attempts/" + attempt.id();
+        var credential = grant.credential().valueForTransport();
+        var tx = AttemptTransactions.readCommitted(manager);
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            tx.executeWithoutResult(holder -> {
+                if (row == ContendedRow.CAPABILITY) {
+                    access.withGuestAccess(attempt.id(), VIEW, grant.transport(), authorized -> null);
+                } else {
+                    sql.queryForObject("""
+                            SELECT row_version FROM attempt_lifecycle_state
+                            WHERE attempt_id=UUID_TO_BIN(?) FOR UPDATE
+                            """, Long.class, attempt.id().toString());
+                }
+                holder.setRollbackOnly();
+                var waiting = pool.submit(() -> tx.executeWithoutResult(contender -> {
+                    contender.setRollbackOnly();
+                    sql.execute("SET SESSION innodb_lock_wait_timeout=4");
+                    try {
+                        mvc.perform(post(path).header(HEADER, credential))
+                                .andExpect(status().isConflict())
+                                .andExpect(header().string("Cache-Control", "no-store"))
+                                .andExpect(jsonPath("$.code").value("GUEST_ATTEMPT_BUSY"));
+                    } catch (Exception failure) {
+                        throw new AssertionError(failure);
+                    }
+                }));
+                awaitRowWait(waiting, row.table);
+                try {
+                    waiting.get(10, SECONDS);
+                } catch (Exception failure) {
+                    throw new AssertionError(failure);
+                }
+            });
+        } finally {
+            pool.shutdownNow();
+        }
+        assertThat(fixture.answerCalls.get()).isZero();
+        assertThat(effect(attempt)).isZero();
+        assertThat(firstUse(grant.grant())).isNull();
+        mvc.perform(post(path).header(HEADER, credential)).andExpect(status().isOk());
+        assertThat(fixture.answerCalls.get()).isOne();
+        assertThat(effect(attempt)).isOne();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"1213,RETRYABLE", "2006,UNAVAILABLE"})
+    void capabilityStorageFailuresKeepOnlyTheirSafeCategory(int errorCode, AttemptAccessException.Reason expected) {
+        var attempt = attempt(false);
+        var grant = attempt.execute();
+        var repository = spy(new JdbcGuestCapabilityRepository(sql));
+        var databaseFailure = new DataAccessResourceFailureException("synthetic diagnostic",
+                new SQLException("synthetic driver diagnostic", "HY000", errorCode));
+        doThrow(SafeDataAccess.sanitize(databaseFailure)).when(repository).lockAccess(grant.grant().id());
+
+        var access = access(capabilities(repository));
+        assertThatThrownBy(() -> access.withGuestAccess(attempt.id(), ANSWER, grant.transport(),
+                GuestAttemptAccessMySqlIntegrationTest::unexpected))
+                .isInstanceOfSatisfying(AttemptAccessException.class,
+                        failure -> assertThat(failure.reason()).isEqualTo(expected))
+                .hasNoCause().hasMessageNotContaining("diagnostic");
+        verify(repository).lockAccess(grant.grant().id());
+        assertThat(firstUse(grant.grant())).isNull();
+    }
+
+    @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void revocationAndCommandSerializeThroughTheOwningCommit(boolean useFirst) throws Exception {
         var attempt = attempt(false);
@@ -271,7 +364,7 @@ class GuestAttemptAccessMySqlIntegrationTest {
             var contender = tx.execute(status -> {
                 if (useFirst) use.run(); else revoke.run();
                 var waiting = pool.submit(useFirst ? revoke : () -> deny(use));
-                awaitCapabilityWait(waiting);
+                awaitRowWait(waiting, ContendedRow.CAPABILITY.table);
                 var unrelated = pool.submit(() -> access.withGuestAccess(independent.id(), ANSWER,
                         independent.execute().transport(), GuestAttemptAccessMySqlIntegrationTest::writeEffect));
                 try {
@@ -335,7 +428,7 @@ class GuestAttemptAccessMySqlIntegrationTest {
                     VALUES(UUID_TO_BIN(?),1,UUID_TO_BIN(?),UUID_TO_BIN(?),2)
                     """, id.toString(), policy.toString(), form.toString());
         });
-        return new BoundAttempt(id, revision, policy, form, entry, start, startCredential,
+        return new BoundAttempt(id, revision, policy, form, entry, entryCredential, start, startCredential,
                 grant(start, id, Scope.EXECUTE));
     }
 
@@ -395,14 +488,10 @@ class GuestAttemptAccessMySqlIntegrationTest {
         return new ScopedGrant(grant, credential);
     }
 
-    private ScopedGrant admit(Resource resource, Entry entry) {
-        // Exchange another genuine guest on a separate entry and commit its admission.
-        var credential = GuestCredential.generate(ENTRY);
-        capabilities().issueEntry(resource, entry.mode(), entry.expiresAt(), entry.expiresAt(), credential);
+    private Grant admitFromSharedInvitation(Resource resource, GuestCredential invitation) {
         var access = GuestCredential.generate(ACCESS);
-        var grant = capabilities().exchange(resource, credential, UUID.randomUUID(), access);
-        capabilities().withAccess(grant.target(), transport(access), ignored -> null);
-        return new ScopedGrant(grant, access);
+        var grant = capabilities().exchange(resource, invitation, UUID.randomUUID(), access);
+        return capabilities().withAccess(grant.target(), transport(access), admitted -> admitted);
     }
 
     private ResultDisclosure.Decisions disclosure(AttemptAccessService.GuestAccess authority,
@@ -450,15 +539,15 @@ class GuestAttemptAccessMySqlIntegrationTest {
                 .andExpect(jsonPath("$.detail").value("Guest attempt operation could not be completed"));
     }
 
-    private static void awaitCapabilityWait(Future<?> waiter) {
+    private static void awaitRowWait(Future<?> waiter, String table) {
         var deadline = System.nanoTime() + SECONDS.toNanos(10);
         do {
             assertThat(waiter).isNotDone();
             var waiting = admin.queryForObject("""
                     SELECT COUNT(*) FROM performance_schema.data_lock_waits w
                     JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
-                    WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME='guest_access_capabilities'
-                    """, Integer.class, SCHEMA);
+                    WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME=?
+                    """, Integer.class, SCHEMA, table);
             if (waiting != null && waiting > 0) return;
             try {
                 Thread.sleep(20);
@@ -467,10 +556,19 @@ class GuestAttemptAccessMySqlIntegrationTest {
                 throw new AssertionError(interrupted);
             }
         } while (System.nanoTime() < deadline);
-        fail("Expected a capability row lock wait");
+        fail("Expected a row lock wait in " + table);
     }
 
-    private record BoundAttempt(UUID id, UUID revision, UUID policy, UUID form, Entry entry, Grant start,
+    private enum ContendedRow {
+        CAPABILITY("guest_access_capabilities"), LIFECYCLE("attempt_lifecycle_state");
+
+        private final String table;
+
+        ContendedRow(String table) { this.table = table; }
+    }
+
+    private record BoundAttempt(UUID id, UUID revision, UUID policy, UUID form, Entry entry,
+                                GuestCredential entryCredential, Grant start,
                                 GuestCredential startCredential, ScopedGrant execute) { }
 
     private record ScopedGrant(Grant grant, GuestCredential credential) {
@@ -481,6 +579,7 @@ class GuestAttemptAccessMySqlIntegrationTest {
     @RestController
     static class OperationFixture {
         private final GuestAttemptAccessHttp adapter;
+        private final AtomicInteger answerCalls = new AtomicInteger();
         OperationFixture(GuestAttemptAccessHttp adapter) { this.adapter = adapter; }
 
         @GetMapping("/fixture/attempts/{attemptId}")
@@ -490,8 +589,10 @@ class GuestAttemptAccessMySqlIntegrationTest {
 
         @PostMapping("/fixture/attempts/{attemptId}")
         ResponseEntity<?> answer(@PathVariable UUID attemptId, HttpServletRequest request) {
-            return adapter.execute(request, COOKIE, attemptId, ANSWER,
-                    GuestAttemptAccessMySqlIntegrationTest::writeEffect);
+            return adapter.execute(request, COOKIE, attemptId, ANSWER, access -> {
+                answerCalls.incrementAndGet();
+                return writeEffect(access);
+            });
         }
     }
 }

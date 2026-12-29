@@ -16,6 +16,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccessExceptio
 import uk.gegc.quizmaker.features.attempt.domain.model.subject.AttemptSubjectException;
 import uk.gegc.quizmaker.features.attempt.domain.model.subject.GuestAttemptSubject;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptSubjectRepository;
+import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
 import uk.gegc.quizmaker.shared.transaction.TransactionCallbacks;
 
 import java.util.Locale;
@@ -63,7 +64,7 @@ public class GuestAttemptSubjectServiceImpl implements GuestAttemptSubjectServic
         } catch (AttemptSubjectException failure) {
             observe(failure.reason().name().toLowerCase(Locale.ROOT));
             throw failure;
-        } catch (TransactionException failure) {
+        } catch (DatabaseConflictException | TransactionException failure) {
             observe("persistence_unavailable");
             throw new AttemptSubjectException(PERSISTENCE_UNAVAILABLE);
         }
