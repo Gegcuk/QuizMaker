@@ -1,6 +1,9 @@
 package uk.gegc.quizmaker.features.attempt.domain.repository;
 
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Binding;
+import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess.Grant;
+import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess.Scope;
+import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess.Target;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.LifecycleState;
 
 import java.util.Optional;
@@ -14,6 +17,12 @@ public interface AttemptAccessRepository {
     Optional<Evidence> lockBranchEvidence(UUID attemptId, UUID trustedUserId);
     Optional<Evidence> lockSectionEvidence(UUID attemptId, UUID trustedUserId);
     Optional<Evidence> lockNavigationEvidence(UUID attemptId, UUID trustedUserId);
+
+    /** Non-locking lookup for the server-owned authorization target. Grants no authority. */
+    Optional<Target> guestTarget(UUID attemptId, Scope scope);
+
+    /** Called after locking current capability authority, then rechecks the bound attempt and target. */
+    Optional<Evidence> lockGuestEvidence(UUID attemptId, Grant grant, boolean command);
 
     record Evidence(UUID quizId, UUID contentOwnerId, UUID revisionId, UUID formId,
                     UUID policySnapshotId, LifecycleState lifecycle, boolean sectioned, Binding assignment) {

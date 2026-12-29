@@ -1,5 +1,29 @@
 # QuizMaker Testing Guide
 
+## Bound guest attempt access (#626)
+
+```sh
+python3 -B tools/agent/verify.py test GuestAttemptAccessMySqlIntegrationTest AttemptAccessServiceTest \
+  AttemptAccessMySqlIntegrationTest GuestCapabilityMySqlIntegrationTest ParticipantSubjectResolverTest \
+  GuestCapabilityExchangeOpenApiTest ResultDisclosureServiceTest
+```
+
+The MySQL 8.4.13 suite runs the real guest binding, capability, resolver and attempt access
+services. Its MVC fixture routes call the production guest HTTP adapter with issued credentials.
+Check both transports, wrong and missing bindings, extra credentials, expiry, withdrawal and the
+uniform 404 and no-store contract. Synthetic guest attempts exercise exact practice and exam
+publication bindings. The result and review cases supply release evidence to the existing
+disclosure service and verify withheld and allowed fields.
+
+Race an operation against withdrawal in both orders. Wait for the actual MySQL capability row
+lock and verify that a separate guest operation can commit first. Check the caller's committed
+effects from a fresh transaction after failure or rollback. The gate uses bounded scalar JDBC
+lookups by attempt, publication and result keys. No JPA relationship loading is involved.
+
+Public HTTP scenarios for guest starts and operation flow belong to #623, #1064 and #710. For
+those local Postman scenarios, select requests from the running `attempts-v2` OpenAPI contract
+and use separate synthetic guest sessions.
+
 ## Public guest invitation exchange (#801)
 
 ```sh

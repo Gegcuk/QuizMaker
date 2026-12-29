@@ -4,6 +4,7 @@ import org.springframework.dao.DataAccessException;
 import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.jdbc.support.SqlValue;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -12,6 +13,11 @@ import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.Sco
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Binding;
 import uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAccessException;
 import uk.gegc.quizmaker.features.attempt.domain.model.activity.ActivityContract.Kind;
+import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess;
+import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess.Family;
+import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess.Grant;
+import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess.Resource;
+import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess.Target;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.LifecycleState;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptAccessRepository;
@@ -67,6 +73,84 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
 
     @Override public Optional<Evidence> lockNavigationEvidence(UUID attemptId, UUID trustedUserId) {
         return lockEvidence(attemptId, trustedUserId, Kind.GRADED, FormKind.NAVIGATION);
+    }
+
+    @Override
+    public Optional<Target> guestTarget(UUID attemptId, GuestAccess.Scope scope) {
+        // A foreign or missing attempt must not contend on the underlying attempt or result row.
+        try {
+            return jdbc.query("""
+                    SELECT g.guest_resource_family, BIN_TO_UUID(g.guest_resource_id) resource_id,
+                        BIN_TO_UUID(g.guest_publication_id) publication_id,
+                        BIN_TO_UUID(CASE WHEN :scope='EXECUTE' THEN g.attempt_id ELSE ar.id END) target_id
+                    FROM attempt_participant_subject g
+                    LEFT JOIN attempt_automatic_result ar ON :scope IN ('RESULT','REVIEW') AND ar.attempt_id=g.attempt_id
+                    WHERE g.attempt_id=UUID_TO_BIN(:attempt) AND g.schema_version=1
+                      AND BINARY g.subject_type='CAPABILITY_GUEST'
+                      AND (:scope='EXECUTE' OR ar.id IS NOT NULL)
+                    """, Map.of("scope", scope.name(), "attempt", privateId(attemptId)), (row, index) ->
+                    new Target(new Resource(Family.valueOf(row.getString("guest_resource_family")),
+                            id(row, "resource_id"), id(row, "publication_id")), scope, id(row, "target_id")))
+                    .stream().findFirst();
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
+
+    @Override
+    public Optional<Evidence> lockGuestEvidence(UUID attemptId, Grant grant, boolean command) {
+        var target = grant.target();
+        var resource = target.resource();
+        var parameters = Map.of("attempt", privateId(attemptId), "guest", privateId(grant.subject().id()),
+                "entry", privateId(grant.entryId()),
+                "family", resource.family().name(), "resource", privateId(resource.id()),
+                "publication", privateId(resource.publication()), "scope", target.scope().name(),
+                "target", privateId(target.id()));
+        try {
+            return jdbc.query("""
+                    SELECT BIN_TO_UUID(r.quiz_id) quiz_id, BIN_TO_UUID(r.owner_id) owner_id,
+                        BIN_TO_UUID(r.id) revision_id, BIN_TO_UUID(f.id) form_id, BIN_TO_UUID(p.id) policy_id,
+                        l.lifecycle_version, l.row_version, l.execution_state, l.answer_collection_state,
+                        l.created_at, l.updated_at, l.started_at, l.submitted_at
+                    FROM attempt_participant_subject g
+                    JOIN attempt_lifecycle_state l ON l.attempt_id=g.attempt_id
+                    JOIN attempt_trace_stream s ON s.attempt_id=l.attempt_id
+                    JOIN attempt_form f ON f.id=s.form_id
+                    JOIN quiz_revisions r ON r.id=f.quiz_revision_id
+                    JOIN attempt_policy_snapshot p ON p.id=s.policy_snapshot_id AND p.quiz_revision_id=r.id
+                    LEFT JOIN assignment_versions v ON :family='EXAM' AND v.id=g.guest_publication_id
+                    WHERE g.attempt_id=UUID_TO_BIN(:attempt) AND g.schema_version=1
+                      AND BINARY g.subject_type='CAPABILITY_GUEST' AND g.guest_subject_id=UUID_TO_BIN(:guest)
+                      AND g.guest_entry_id=UUID_TO_BIN(:entry)
+                      AND BINARY g.guest_resource_family=:family AND g.guest_resource_id=UUID_TO_BIN(:resource)
+                      AND g.guest_publication_id=UUID_TO_BIN(:publication)
+                      AND BINARY l.activity_kind='GRADED' AND l.lifecycle_version=1 AND l.row_version>=1
+                      AND l.started_at IS NOT NULL AND s.schema_version=1 AND s.last_sequence>=2
+                      AND f.schema_version=1 AND r.schema_version=1 AND p.schema_version=1
+                      AND p.resolver_version=1 AND p.canonical_version IN (1,2) AND BINARY p.hash_algorithm='SHA-256'
+                      AND JSON_EXTRACT(p.canonical_json,'$.preset.version')=1
+                      AND ((:family='PRACTICE' AND r.quiz_id=g.guest_resource_id AND r.id=g.guest_publication_id
+                             AND BINARY JSON_UNQUOTE(JSON_EXTRACT(p.canonical_json,'$.preset.id'))='FREE_PRACTICE')
+                        OR (:family='EXAM' AND v.assignment_id=g.guest_resource_id AND v.quiz_revision_id=r.id
+                             AND v.schema_version=1 AND BINARY v.status='PUBLISHED'
+                             AND v.content_schema_version=1 AND v.policy_schema_version=1 AND v.preset_version=1
+                             AND BINARY v.preset_id='FORMAL_EXAM'
+                             AND BINARY JSON_UNQUOTE(JSON_EXTRACT(p.canonical_json,'$.preset.id'))='FORMAL_EXAM'))
+                      AND ((:scope='EXECUTE' AND g.attempt_id=UUID_TO_BIN(:target))
+                        OR (:scope IN ('RESULT','REVIEW') AND BINARY l.execution_state='SUBMITTED' AND EXISTS (
+                             SELECT 1 FROM attempt_automatic_result ar
+                             WHERE ar.id=UUID_TO_BIN(:target) AND ar.attempt_id=l.attempt_id AND ar.form_id=f.id
+                               AND ar.schema_version=1 AND BINARY ar.scoring_contract='binary-result/v1'
+                               AND ar.policy_snapshot_id=p.id AND ar.quiz_revision_id=r.id AND ar.policy_hash=p.policy_hash)))
+                    """ + (command ? " FOR UPDATE OF g, l" : " FOR SHARE OF g, l"), parameters,
+                    (row, index) -> new Evidence(id(row, "quiz_id"), id(row, "owner_id"),
+                            id(row, "revision_id"), id(row, "form_id"), id(row, "policy_id"),
+                            lifecycle(row, attemptId))).stream().findFirst();
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        } catch (IllegalArgumentException failure) {
+            throw new AttemptAccessException(DENIED);
+        }
     }
 
     private Optional<Evidence> lockEvidence(UUID attemptId, UUID trustedUserId, Kind activityKind, FormKind formKind) {
@@ -151,11 +235,7 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
                 case NAVIGATION -> "(r.schema_version=1 OR (" + SECTION_FORM + "))";
             }), parameters, (row, index) -> {
                 try {
-                    var state = new AttemptLifecycle.State(row.getInt("lifecycle_version"),
-                            AttemptLifecycle.Execution.valueOf(row.getString("execution_state")),
-                            AttemptLifecycle.AnswerCollection.valueOf(row.getString("answer_collection_state")));
-                    var lifecycle = new LifecycleState(attemptId, row.getLong("row_version"), state,
-                            time(row, "created_at"), time(row, "updated_at"), time(row, "started_at"), time(row, "submitted_at"));
+                    var lifecycle = lifecycle(row, attemptId);
                     String assignmentPreset = assignmentPreset(row);
                     var assignment = assignmentPreset == null ? null : binding(row, trustedUserId);
                     int revisionVersion = row.getInt("revision_version");
@@ -222,6 +302,18 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
 
     private static UUID id(ResultSet row, String column) throws SQLException {
         return UUID.fromString(row.getString(column));
+    }
+
+    private static SqlValue privateId(UUID id) {
+        return PrivateSqlText.of(id.toString());
+    }
+
+    private static LifecycleState lifecycle(ResultSet row, UUID attemptId) throws SQLException {
+        var state = new AttemptLifecycle.State(row.getInt("lifecycle_version"),
+                AttemptLifecycle.Execution.valueOf(row.getString("execution_state")),
+                AttemptLifecycle.AnswerCollection.valueOf(row.getString("answer_collection_state")));
+        return new LifecycleState(attemptId, row.getLong("row_version"), state,
+                time(row, "created_at"), time(row, "updated_at"), time(row, "started_at"), time(row, "submitted_at"));
     }
 
     private static Instant time(ResultSet row, String column) throws SQLException {

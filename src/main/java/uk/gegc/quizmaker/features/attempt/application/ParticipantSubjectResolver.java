@@ -6,6 +6,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess.Target;
 import uk.gegc.quizmaker.features.attempt.domain.model.subject.AttemptSubject;
 
 import java.util.UUID;
+import java.util.function.Supplier;
 
 /**
  * Current online identity evidence. Standalone calls own READ_COMMITTED transactions. Participating
@@ -24,6 +25,13 @@ public interface ParticipantSubjectResolver {
      * Resolution must be repeated on subsequent requests and cannot authorize offline replay.
      */
     ResolvedSubject resolveAttempt(UUID serverAttemptId, Target target, GuestCredentialTransport transport);
+
+    /**
+     * Uses a server-derived guest target and holds current capability authority through local work
+     * and its owning commit. The supplier runs after rejecting absent or ambiguous guest evidence.
+     */
+    <T> T withGuestAttempt(UUID serverAttemptId, GuestCredentialTransport transport, Supplier<Target> target,
+                           GuestCapabilityService.AuthorizedWork<T> work);
 
     sealed interface ResolvedSubject permits Authenticated, Guest { }
 
