@@ -17,15 +17,19 @@ successful control. Formal result release keeps its existing schedule and author
 
 Redeliver the same official release event while work waits for a future date. The handler keeps
 one row and the original due time. Before issuing, the worker validates the selected result's
-official release and its captured rule through the same check as participant disclosure.
-Removing the scheduled release record or corrupting its captured hash leaves the work pending,
-including when an early score already created the projection. Restoring the original evidence
-allows issuance. Capture JDBC parameter TRACE during the real worker call and assert that the
-participant, result, release and certificate identifiers are absent.
+official release and its captured rule through the same evidence reader as participant disclosure
+and scheduled release replay. Exercise a missing schedule, a damaged hash, a sibling publication
+of the same rule, and registration after release. Each discrepancy keeps work pending, including
+when an early score already created the projection. The original configuration and timestamps
+allow replay and issuance even when a newer configuration is current. Capture JDBC parameter
+TRACE during the real worker call and assert that the participant, result, release and certificate
+identifiers are absent.
 
 Verify that a failing result and an unsettled retake produce no certificate, that the certificate
 date is inclusive and leaves the exam deadline intact. Fresh starts for certificate policies
 requiring separate approval return 422 `START_UNSUPPORTED_CAPABILITY` before recording a start.
+Risk-offer requests for those policies return the same problem before persisting an offer.
+Pair the denial with a successful offer and start for a policy supporting automatic issuance.
 Keep exact replay and finality proof coverage for retained exams with that policy. The
 approval-required portion of CERTIFICATE_FINALITY-03 needs a trusted producer of approval for the
 exact result version and a durable wake-up when that approval becomes available.

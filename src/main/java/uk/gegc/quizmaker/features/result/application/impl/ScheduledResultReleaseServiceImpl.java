@@ -162,10 +162,9 @@ public class ScheduledResultReleaseServiceImpl implements ScheduledResultRelease
         work.update(current,next);
         return new Result(next.state()==ScheduledRelease.State.REVIEW?Outcome.REVIEW:Outcome.DEFERRED,null,reason);
     }
-    private static Result replay(ScheduledRelease saved, Optional<ResultRelease> found) {
+    private Result replay(ScheduledRelease saved, Optional<ResultRelease> found) {
         var release=found.orElseThrow(()->new ResultReleaseException(CORRUPT));
-        require(release.id().equals(saved.eventId()) && release.resultId().equals(saved.resultId())
-                && !release.releasedAt().isBefore(saved.dueAt()) && !release.releasedAt().isBefore(saved.registeredAt()),CORRUPT);
+        require(!release.manual() && releases.scheduledRule(saved.resultId()).isPresent(), CORRUPT);
         return new Result(Outcome.REPLAYED,release,null);
     }
     private ReleaseConfigurationService.Publication rule(Source source, UUID configuration,

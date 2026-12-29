@@ -139,6 +139,8 @@ public class FormalExamOpportunityServiceImpl implements FormalExamOpportunitySe
     @Override public Progress offerRisk(AssignmentEligibility.Reference reference) {
         return participant(reference, (context, scope) -> {
             require(assignments.evaluateFreshStart(context).outcome() == AssignmentEligibility.Outcome.ALLOW, ENTRY_CLOSED);
+            var exam = context.assignment().definition().policy().formalExam();
+            require(exam != null && !exam.requiresCertificateApproval(), UNSUPPORTED_CAPABILITY);
             var current = inspect(context, scope);
             require(current.exam().certificate() != null && current.exam().certificate().riskRetake()
                     && current.state() != null && current.selected() != null && current.closure() == null
