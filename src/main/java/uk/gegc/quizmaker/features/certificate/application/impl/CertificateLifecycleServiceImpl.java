@@ -17,6 +17,7 @@ import uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityServi
 import uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService.Proof;
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactionException;
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions;
+import uk.gegc.quizmaker.features.attempt.domain.model.activity.ActivityContract.Classification;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
 import uk.gegc.quizmaker.features.attempt.domain.model.retake.RetakeEligibility;
 import uk.gegc.quizmaker.features.certificate.application.CertificateCorrectionAuthority;
@@ -27,6 +28,7 @@ import uk.gegc.quizmaker.features.certificate.domain.repository.CertificateLifec
 import uk.gegc.quizmaker.features.certificate.domain.repository.CertificateLifecycleRepository.RecordedClarification;
 import uk.gegc.quizmaker.features.certificate.domain.repository.CertificateLifecycleRepository.RecordedTransition;
 import uk.gegc.quizmaker.features.result.domain.model.ResultSelection;
+import uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Location;
 import uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Version;
 import uk.gegc.quizmaker.features.result.domain.repository.ResultSelectionRepository;
 import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
@@ -87,10 +89,8 @@ public class CertificateLifecycleServiceImpl implements CertificateLifecycleServ
                     && saved.resultVersion() == version.number(), CONFLICT);
             return new Completion<>(saved.transition(), "replayed");
         }
-        if (!version.resultId().equals(requested.resultId()) || version.number() <= requested.resultVersion()) {
-            return stale(requested);
-        }
-        var location = results.location(version.resultId()).orElseThrow(() -> new Rejected(NOT_READY));
+        var location = location(version.resultId());
+        if (!inScope(location, requested.resultId())) return stale(requested);
         var publication = assignments.retainedFormalPublication(binding.assignmentId(), binding.publicationId())
                 .orElseThrow(() -> new Rejected(NOT_READY));
         var scope = results.scope(location.scopeId(), true).orElseThrow(() -> new Rejected(NOT_READY));
@@ -106,52 +106,31 @@ public class CertificateLifecycleServiceImpl implements CertificateLifecycleServ
         if (!authoritative.equals(version)) return stale(requested);
 
         var latest = lifecycle.latest(binding).orElseThrow(() -> new Rejected(NOT_READY));
-        require(latest.binding().equals(binding), CONFLICT);
-        if (!latest.resultId().equals(version.resultId()) || latest.resultVersion() >= version.number()) {
-            return stale(requested);
-        }
-        var revocation = latest.revocation();
-        if (!latest.current()) {
-            require(revocation != null && revocation.resultId().equals(version.resultId()), NOT_READY);
-            if (revocation.resultVersion() >= version.number()) return stale(requested);
-        }
+        require(latest.binding().equals(binding) && inScope(location, latest.resultId()), CONFLICT);
+        var revokedBy = latest.revocationEventId();
+        require(latest.current() || revokedBy != null, NOT_READY);
 
-        Proof proof = null;
-        var candidate = replacementCandidate(version, location.scopeId());
-        if (candidate != null) {
-            require(lifecycle.hasGradedActivity(candidate.resultId()), NOT_READY);
-            proof = replacement(opportunities.evaluateReplacement(publication, entrant), candidate);
-        }
-        if (revocation != null && proof == null) {
+        var activity = lifecycle.resultActivity(version.resultId(), binding).orElseThrow(() -> new Rejected(DENIED));
+        if (version.disposition() == ResultSelection.Disposition.RELEASED) require(activity == Classification.GRADED, NOT_READY);
+        // A correction can change the winner of the comparison without changing its scope.
+        var proof = replacement(opportunities.evaluateReplacement(publication, entrant), location, binding, activity);
+        if ((revokedBy != null && proof == null) || (latest.current() && stillCurrent(latest, proof))) {
             return new Completion<>(new Transition(Outcome.UNCHANGED, latest.id(), null, null), "unchanged");
         }
         var now = CommandReceipt.time(clock.instant());
         if (latest.current()) require(lifecycle.close(latest.id()), CONFLICT);
         UUID replacementId = null;
         if (proof != null) {
-            require(proof.assignmentId().equals(binding.assignmentId())
-                    && proof.publicationId().equals(binding.publicationId())
-                    && proof.participantId().equals(binding.participantId()), CONFLICT);
             require(lifecycle.retireLatest(latest.id()), CONFLICT);
             replacementId = UUID.randomUUID();
             issuance.insertReplacement(replacementId, proof, now, latest.id(), latest.expiresAt());
         }
-        var outcome = replacementId == null ? Outcome.REVOKED : revocation == null ? Outcome.SUPERSEDED : Outcome.REISSUED;
+        var outcome = replacementId == null ? Outcome.REVOKED : revokedBy == null ? Outcome.SUPERSEDED : Outcome.REISSUED;
         var transition = new Transition(outcome, latest.id(), replacementId, now);
         var verifiedReason = replacementId == null && applies(reason, version) ? reason : null;
         lifecycle.record(command.resultEventId(), new RecordedTransition(requested.id(), version.resultId(),
-                version.number(), transition, verifiedReason, revocation == null ? null : revocation.eventId()));
+                version.number(), transition, verifiedReason, revokedBy));
         return new Completion<>(transition, transition.outcome().name().toLowerCase(Locale.ROOT));
-    }
-
-    private Version replacementCandidate(Version version, UUID scopeId) {
-        if (version.disposition() == ResultSelection.Disposition.RELEASED) return version;
-        if (version.disposition() != ResultSelection.Disposition.TECHNICALLY_INVALID) return null;
-        return results.restoredRiskPredecessor(scopeId, version.resultId())
-                .filter(predecessor -> results.location(predecessor).filter(location -> location.scopeId().equals(scopeId)).isPresent())
-                .flatMap(results::latestVersion)
-                .filter(predecessor -> predecessor.disposition() == ResultSelection.Disposition.RELEASED)
-                .orElse(null);
     }
 
     private static Completion<Transition> stale(Certificate requested) {
@@ -192,15 +171,37 @@ public class CertificateLifecycleServiceImpl implements CertificateLifecycleServ
         };
     }
 
-    private static Proof replacement(IssuanceEligibility eligibility, Version version) {
+    private Proof replacement(IssuanceEligibility eligibility, Location corrected, Binding binding,
+                              Classification correctedActivity) {
         if (eligibility == IssuanceEligibility.Waiting.INELIGIBLE) return null;
-        if (eligibility instanceof IssuanceEligibility.Eligible eligible) {
-            var proof = eligible.proof();
-            if (!proof.resultId().equals(version.resultId())) return null;
-            require(proof.resultVersion() == version.number(), NOT_READY);
-            return proof;
-        }
-        throw new Rejected(NOT_READY);
+        if (!(eligibility instanceof IssuanceEligibility.Eligible eligible)) throw new Rejected(NOT_READY);
+        var proof = eligible.proof();
+        require(proof.assignmentId().equals(binding.assignmentId())
+                && proof.publicationId().equals(binding.publicationId())
+                && proof.participantId().equals(binding.participantId()), CONFLICT);
+        require(inScope(corrected, proof.resultId()), NOT_READY);
+        var selected = results.latestVersion(proof.resultId()).orElseThrow(() -> new Rejected(NOT_READY));
+        require(selected.number() == proof.resultVersion() && selected.disposition() == ResultSelection.Disposition.RELEASED,
+                NOT_READY);
+        var activity = proof.resultId().equals(corrected.resultId()) ? correctedActivity
+                : lifecycle.resultActivity(proof.resultId(), binding).orElseThrow(() -> new Rejected(NOT_READY));
+        require(activity == Classification.GRADED, NOT_READY);
+        return proof;
+    }
+
+    private Location location(UUID resultId) {
+        return results.location(resultId).orElseThrow(() -> new Rejected(NOT_READY));
+    }
+
+    private boolean inScope(Location anchor, UUID resultId) {
+        if (anchor.resultId().equals(resultId)) return true;
+        var other = location(resultId);
+        return anchor.scopeId().equals(other.scopeId()) && anchor.scope().equals(other.scope());
+    }
+
+    private static boolean stillCurrent(Certificate certificate, Proof proof) {
+        return proof != null && certificate.resultId().equals(proof.resultId())
+                && certificate.resultVersion() == proof.resultVersion();
     }
 
     private Version result(UUID event) {

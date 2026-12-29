@@ -8,10 +8,11 @@ python3 -B tools/agent/verify.py test AttemptStartMySqlIntegrationTest Immediate
 
 Issue a certificate through a real formal start, grade and official release on MySQL 8.4.13.
 Commit a newer result version through the result projection, then invoke the internal lifecycle
-consumer as a trusted correction source. A result below the saved passing threshold revokes the
-original. A current eligible corrected result supersedes it with one replacement using the
-initial issuer's finality, release and persistence rules. The original issuance, exact result
-versions and replacement link remain available in history.
+consumer as a trusted correction source. The current selected result in the captured comparison
+scope determines eligibility. Losing eligibility revokes the original certificate. A different
+eligible result or version produces one replacement using the initial issuer's finality, release
+and persistence rules. The original issuance, exact result versions and replacement link remain
+available in history.
 
 Check a stale version, exact replay, changed replay, wrong scope, technical invalidation and
 unavailable graded activity evidence.
@@ -33,9 +34,12 @@ While holding the result selection scope lock, compare the projection's version,
 and score to the latest immutable versions. Drift returns `NOT_READY` before any certificate
 write or receipt. Rebuild the projection and repeat the same event. Exercise mismatched scores
 in both directions, a mismatched disposition and a projection that is one version behind.
-For a technically invalid risk retake, verify the exact captured predecessor and issue the
-replacement only when its current immutable version satisfies the usual finality and release
-rules. The nontechnical invalidation case exercises the revocation path.
+For a technically invalid risk retake, verify the exact captured predecessor. Then correct
+either the retake or the predecessor and compare the final certificate in both delivery orders.
+With ordinary retakes, change the higher score or invalidate its result and check that the
+certificate follows the best eligible released result. A correction that leaves the selected
+result and version intact preserves the existing certificate. A result from another publication
+of the same quiz is outside the comparison scope.
 
 A correction source must supply one authoritative scoped adapter before using this consumer.
 The test adapter supplies source authority only. The certificate writes, result versions and

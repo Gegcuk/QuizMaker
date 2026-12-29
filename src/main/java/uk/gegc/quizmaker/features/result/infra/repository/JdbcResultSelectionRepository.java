@@ -351,28 +351,18 @@ public class JdbcResultSelectionRepository implements ResultSelectionRepository 
                 parameters, JdbcResultSelectionRepository::reference);
         var best = leaders.isEmpty() ? null : leaders.get(0);
         boolean bestScoreTie = leaders.size() == 2 && best.basisPoints() == leaders.get(1).basisPoints();
-        var view = latestSettledRisk(parameters).map(outcome -> selectedRisk(latest, best, outcome, candidates, parameters))
-                .orElseGet(() -> new View(latest, best, best, best == null ? SelectionKind.NONE : SelectionKind.BEST_VALID));
-        return new Projection(view, bestScoreTie);
-    }
-
-    @Override public Optional<UUID> restoredRiskPredecessor(UUID scopeId, UUID invalidatedResultId) {
-        return latestSettledRisk(id("scope", scopeId))
-                .filter(outcome -> invalidatedResultId.equals(outcome.resultId())
-                        && "TECHNICALLY_INVALID".equals(outcome.disposition()))
-                .map(RiskOutcome::predecessor);
-    }
-
-    private Optional<RiskOutcome> latestSettledRisk(MapSqlParameterSource parameters) {
-        return one("""
+        var risk = one("""
                 SELECT BIN_TO_UUID(e.result_id) result_id,e.current_version,e.basis_points,e.disposition,
                     BIN_TO_UUID(r.predecessor_id) predecessor_id,r.cancellation_id IS NOT NULL cancelled
                 FROM result_selection_risk r
                 LEFT JOIN result_selection_entry e ON e.attempt_id=r.attempt_id AND e.scope_id=r.scope_id
                 WHERE r.scope_id=UUID_TO_BIN(:scope) AND r.settled=TRUE
                 ORDER BY r.consent_sequence DESC LIMIT 1
-                """, parameters, (row, n) -> new RiskOutcome(uuid(row, "result_id"), reference(row), row.getString("disposition"),
+                """, parameters, (row, n) -> new RiskOutcome(reference(row), row.getString("disposition"),
                 uuid(row, "predecessor_id"), row.getBoolean("cancelled")));
+        var view = risk.map(outcome -> selectedRisk(latest, best, outcome, candidates, parameters))
+                .orElseGet(() -> new View(latest, best, best, best == null ? SelectionKind.NONE : SelectionKind.BEST_VALID));
+        return new Projection(view, bestScoreTie);
     }
 
     private View selectedRisk(Reference latest, Reference best, RiskOutcome outcome, String candidates,
@@ -387,7 +377,7 @@ public class JdbcResultSelectionRepository implements ResultSelectionRepository 
         return new View(latest, best, null, SelectionKind.UNRESOLVED);
     }
 
-    private record RiskOutcome(UUID resultId, Reference result, String disposition, UUID predecessor, boolean cancelled) { }
+    private record RiskOutcome(Reference result, String disposition, UUID predecessor, boolean cancelled) { }
 
     private static final String LATEST_VERSION = """
             result_selection_version v ON v.result_id=e.result_id

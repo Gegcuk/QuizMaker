@@ -3334,11 +3334,165 @@ class AttemptStartMySqlIntegrationTest {
     @ParameterizedTest
     @EnumSource(value = ResultSelection.Disposition.class, names = {"TECHNICALLY_INVALID", "INVALID"})
     void confirmedTechnicalRiskInvalidationUsesTheReleasedPredecessorsCurrentVersion(ResultSelection.Disposition disposition) {
+        var retakes = issuedRetakes(true);
+        var original = retakes.certificate();
+        var binding = original.binding();
+        examSelection.projectVersion(new ResultSelection.Version(UUID.randomUUID(), retakes.predecessorId(), 2,
+                ResultSelection.Disposition.RELEASED, 7500));
+        var correction = certificateCorrection(original, 2, disposition, null);
+
+        if (disposition == ResultSelection.Disposition.TECHNICALLY_INVALID) {
+            assertThat(sql.update("""
+                    UPDATE result_selection_entry SET basis_points=6500 WHERE result_id=UUID_TO_BIN(?)
+                    """, retakes.predecessorId().toString())).isOne();
+            assertLifecycleRejection(() -> certificateLifecycle.apply(correction), CertificateLifecycleService.Rejection.NOT_READY);
+            assertThat(certificateHistory.current(binding)).contains(original);
+            assertThat(count("formal_certificate_transitions")).isZero();
+            examSelection.rebuild(selectionRepository.location(retakes.predecessorId()).orElseThrow());
+            var transition = certificateLifecycle.apply(correction);
+            assertThat(transition.outcome()).isEqualTo(CertificateLifecycleService.Outcome.SUPERSEDED);
+            assertCurrentCertificate(binding, transition.replacementId(), retakes.predecessorId(), 2, retakes.predecessorReleaseId());
+            assertThat(certificateLifecycle.apply(correction)).isEqualTo(transition);
+        } else {
+            assertThat(certificateLifecycle.apply(correction).outcome()).isEqualTo(CertificateLifecycleService.Outcome.REVOKED);
+            assertThat(certificateHistory.current(binding)).isEmpty();
+        }
+        assertThat(count("formal_certificate_transitions")).isOne();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,false,6500", "true,true,6500", "false,false,6500", "true,false,8500", "true,true,8500", "false,false,8500"})
+    void laterRiskRetakeCorrectionReevaluatesTheCertificateInEitherDeliveryOrder(
+            boolean applyInvalidationFirst, boolean requestCurrentCertificate, int score) {
+        var retakes = issuedRetakes(true);
+        var original = retakes.certificate();
+        var binding = original.binding();
+        var invalidation = certificateCorrection(original, 2, ResultSelection.Disposition.TECHNICALLY_INVALID, null);
+        var before = original;
+        CertificateLifecycleService.Transition restoration = null;
+        if (applyInvalidationFirst) {
+            restoration = certificateLifecycle.apply(invalidation);
+            assertThat(restoration.outcome()).isEqualTo(CertificateLifecycleService.Outcome.SUPERSEDED);
+            before = assertCurrentCertificate(binding, restoration.replacementId(), retakes.predecessorId(), 1,
+                    retakes.predecessorReleaseId());
+        }
+        var corrected = certificateCorrection(requestCurrentCertificate ? before : original, original.resultId(),
+                3, ResultSelection.Disposition.RELEASED, score);
+        var result = certificateLifecycle.apply(corrected);
+        assertThat(result.certificateId()).isEqualTo(before.id());
+        assertThat(certificateLifecycle.apply(corrected)).isEqualTo(result);
+        if (score < 7000) {
+            assertThat(result.outcome()).isEqualTo(CertificateLifecycleService.Outcome.REVOKED);
+            assertThat(certificateHistory.current(binding)).isEmpty();
+        } else {
+            assertThat(result.outcome()).isEqualTo(CertificateLifecycleService.Outcome.SUPERSEDED);
+            assertCurrentCertificate(binding, result.replacementId(), original.resultId(), 3, retakes.retakeReleaseId());
+        }
+        if (applyInvalidationFirst) {
+            assertThat(certificateLifecycle.apply(invalidation)).isEqualTo(restoration);
+        } else {
+            assertThat(certificateLifecycle.apply(invalidation).outcome()).isEqualTo(CertificateLifecycleService.Outcome.STALE);
+        }
+        assertThat(count("formal_certificate_transitions")).isEqualTo(applyInvalidationFirst ? 2 : 1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void correctedRiskPredecessorEarnsACertificateInEitherDeliveryOrder(boolean applyInvalidationFirst) {
+        var retakes = issuedRetakes(true);
+        var original = retakes.certificate();
+        var binding = original.binding();
+        var failingPredecessor = certificateCorrection(original, retakes.predecessorId(), 2,
+                ResultSelection.Disposition.RELEASED, 6500);
+        assertThat(certificateLifecycle.apply(failingPredecessor).outcome()).isEqualTo(CertificateLifecycleService.Outcome.UNCHANGED);
+        assertThat(certificateHistory.current(binding)).contains(original);
+        assertThat(count("formal_certificate_transitions")).isZero();
+
+        var invalidation = certificateCorrection(original, 2, ResultSelection.Disposition.TECHNICALLY_INVALID, null);
+        if (applyInvalidationFirst) {
+            assertThat(certificateLifecycle.apply(invalidation).outcome()).isEqualTo(CertificateLifecycleService.Outcome.REVOKED);
+            assertThat(certificateHistory.current(binding)).isEmpty();
+        }
+        var passing = certificateCorrection(original, retakes.predecessorId(), 3, ResultSelection.Disposition.RELEASED, 7500);
+        var result = certificateLifecycle.apply(passing);
+        assertThat(result.outcome()).isEqualTo(applyInvalidationFirst
+                ? CertificateLifecycleService.Outcome.REISSUED : CertificateLifecycleService.Outcome.SUPERSEDED);
+        assertCurrentCertificate(binding, result.replacementId(), retakes.predecessorId(), 3, retakes.predecessorReleaseId());
+        assertThat(certificateLifecycle.apply(passing)).isEqualTo(result);
+        assertThat(certificateHistory.find(original.id()).orElseThrow().statusAt(clock.instant()))
+                .isEqualTo(applyInvalidationFirst ? CertificateLifecycleRepository.Status.REVOKED
+                        : CertificateLifecycleRepository.Status.SUPERSEDED);
+    }
+
+    @ParameterizedTest
+    @CsvSource(value = {"RELEASED,8500,false", "RELEASED,7500,true", "RELEASED,6500,true",
+            "INVALID,NULL,true", "TECHNICALLY_INVALID,NULL,true"}, nullValues = "NULL")
+    void ordinaryRetakeCorrectionUsesTheBestEligibleReleasedResult(
+            ResultSelection.Disposition disposition, Integer score, boolean predecessorWins) {
+        var retakes = issuedRetakes(false);
+        var original = retakes.certificate();
+        var correction = certificateCorrection(original, 2, disposition, score);
+        var result = certificateLifecycle.apply(correction);
+        assertThat(result.outcome()).isEqualTo(CertificateLifecycleService.Outcome.SUPERSEDED);
+        assertCurrentCertificate(original.binding(), result.replacementId(),
+                predecessorWins ? retakes.predecessorId() : original.resultId(), predecessorWins ? 1 : 2,
+                predecessorWins ? retakes.predecessorReleaseId() : retakes.retakeReleaseId());
+        assertThat(certificateLifecycle.apply(correction)).isEqualTo(result);
+        assertThat(count("formal_certificate_transitions")).isOne();
+    }
+
+    @Test void relatedNonWinningCorrectionDoesNotReplaceTheCertificate() {
+        var retakes = issuedRetakes(false);
+        var original = retakes.certificate();
+        var correction = certificateCorrection(original, retakes.predecessorId(), 2, ResultSelection.Disposition.RELEASED, 8500);
+        assertThat(certificateLifecycle.apply(correction).outcome()).isEqualTo(CertificateLifecycleService.Outcome.UNCHANGED);
+        assertThat(certificateHistory.current(original.binding())).contains(original);
+        assertThat(count("formal_certificate_transitions")).isZero();
+    }
+
+    @Test void correctionFromAnotherPublicationOfTheSameQuizCannotChangeTheCertificate() {
+        var retakes = issuedRetakes(false);
+        var original = retakes.certificate();
+        clock.at(StartClock.INITIAL);
+        authenticate(username);
+        var roster = List.of(retakes.participant().id());
+        var scope = original.binding().scope();
+        var terms = new FormalExamPolicy.CertificateTerms(FormalExamPolicy.CompletionMode.AUTOMATIC_SUCCESS, 3600, false, null, false);
+        var draft = formalDraft(retakes.revisionId(), roster, 1, 0, null, scope, new Capacity(null, null), false, terms,
+                ReleaseConfiguration.Trigger.MANUAL);
+        var publication = publishFormalDraft(draft, roster);
+        var other = publication.captured().snapshot();
+        sql.update("INSERT INTO formal_manual_release_test_grant VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?))",
+                other.id().toString(), ownerId.toString(), scope.organizationId().toString());
+        authenticate(retakes.participant().name());
+        var grade = gradeFormal(randomStarts().startFormalExam(assignmentCommand(publication, "certificate-unrelated"), true), 16);
+        clock.at(formalClose());
+        authenticate(username);
+        manualRelease.release(new uk.gegc.quizmaker.features.result.application.ManualResultReleaseService.Command(
+                grade.submissionId(), grade.id(), UUID.randomUUID()));
+        var foreignBinding = new CertificateLifecycleService.Binding(other.assignmentId(), other.id(),
+                retakes.participant().id(), other.scope());
+        var foreign = certificateHistory.current(foreignBinding).orElseThrow();
+        var proper = projectCertificateCorrection(foreign, 2, 6500);
+        var unrelated = new CertificateLifecycleService.Correction(1, original.id(), original.binding(), proper.resultEventId());
+        correctionAuthority.corrections.add(unrelated);
+        assertThat(certificateLifecycle.apply(unrelated).outcome()).isEqualTo(CertificateLifecycleService.Outcome.STALE);
+        assertThat(certificateHistory.current(original.binding())).contains(original);
+        assertThat(certificateHistory.current(foreignBinding)).contains(foreign);
+        assertThat(count("formal_certificate_transitions")).isZero();
+        assertThat(certificateLifecycle.apply(proper).outcome()).isEqualTo(CertificateLifecycleService.Outcome.REVOKED);
+    }
+
+    private record IssuedRetakes(CertificateLifecycleRepository.Certificate certificate, AssignmentParticipant participant,
+                                 UUID revisionId, UUID predecessorId, UUID predecessorReleaseId, UUID retakeReleaseId) { }
+
+    private IssuedRetakes issuedRetakes(boolean riskEnabled) {
         var participant = formalParticipant();
         var roster = List.of(participant.id());
         var organization = new Scope(ScopeKind.ORGANIZATION, UUID.randomUUID());
-        var terms = new FormalExamPolicy.CertificateTerms(FormalExamPolicy.CompletionMode.LEARNER_CHOICE, 7200, true, null, false);
-        var draft = formalDraft(formalBooleanBank(), roster, 3, 0, null, organization, new Capacity(null, null), true,
+        var revision = formalBooleanBank();
+        var terms = new FormalExamPolicy.CertificateTerms(FormalExamPolicy.CompletionMode.LEARNER_CHOICE, 7200, riskEnabled, null, false);
+        var draft = formalDraft(revision, roster, 3, 0, null, organization, new Capacity(null, null), riskEnabled,
                 terms, ReleaseConfiguration.Trigger.MANUAL);
         var publication = publishFormalDraft(draft, roster);
         var snapshot = publication.captured().snapshot();
@@ -3347,47 +3501,35 @@ class AttemptStartMySqlIntegrationTest {
         authenticate(participant.name());
         var first = assignmentCommand(publication, "certificate-lifecycle-risk-base");
         var predecessor = gradeFormal(randomStarts().startFormalExam(first, true), 16);
-        var offer = examOpportunities.offerRisk(first.publication());
-        assertThat(offer.currentScoreBasisPoints()).isEqualTo(8000);
-        var risk = new AttemptStartService.AssignmentCommand(1, first.publication(),
-                CommandReceipt.Key.from("certificate-lifecycle-risk"), offer.riskOffer().id());
-        var retake = gradeFormal(randomStarts().startFormalExam(risk, true), 18);
-        assertThat(examOpportunities.read(first.publication()).currentScoreBasisPoints()).isEqualTo(9000);
+        var next = assignmentCommand(publication, "certificate-lifecycle-retake");
+        if (riskEnabled) {
+            var offer = examOpportunities.offerRisk(first.publication());
+            assertThat(offer.currentScoreBasisPoints()).isEqualTo(8000);
+            next = new AttemptStartService.AssignmentCommand(1, next.publication(), next.key(), offer.riskOffer().id());
+        }
+        var retake = gradeFormal(randomStarts().startFormalExam(next, true), 18);
         clock.at(formalClose());
         authenticate(username);
-        var release = manualRelease.release(new uk.gegc.quizmaker.features.result.application.ManualResultReleaseService.Command(
+        var firstRelease = manualRelease.release(new uk.gegc.quizmaker.features.result.application.ManualResultReleaseService.Command(
                 predecessor.submissionId(), predecessor.id(), UUID.randomUUID()));
-        manualRelease.release(new uk.gegc.quizmaker.features.result.application.ManualResultReleaseService.Command(
+        var retakeRelease = manualRelease.release(new uk.gegc.quizmaker.features.result.application.ManualResultReleaseService.Command(
                 retake.submissionId(), retake.id(), UUID.randomUUID()));
         var binding = new CertificateLifecycleService.Binding(snapshot.assignmentId(), snapshot.id(), participant.id(), organization);
         var original = certificateHistory.current(binding).orElseThrow();
         assertThat(original.resultId()).isEqualTo(retake.id());
-        examSelection.projectVersion(new ResultSelection.Version(UUID.randomUUID(), predecessor.id(), 2,
-                ResultSelection.Disposition.RELEASED, 7500));
-        var correction = certificateCorrection(original, 2, disposition, null);
+        return new IssuedRetakes(original, participant, revision, predecessor.id(), firstRelease.release().id(),
+                retakeRelease.release().id());
+    }
 
-        if (disposition == ResultSelection.Disposition.TECHNICALLY_INVALID) {
-            assertThat(sql.update("""
-                    UPDATE result_selection_entry SET basis_points=6500 WHERE result_id=UUID_TO_BIN(?)
-                    """, predecessor.id().toString())).isOne();
-            assertLifecycleRejection(() -> certificateLifecycle.apply(correction), CertificateLifecycleService.Rejection.NOT_READY);
-            assertThat(certificateHistory.current(binding)).contains(original);
-            assertThat(count("formal_certificate_transitions")).isZero();
-            examSelection.rebuild(selectionRepository.location(predecessor.id()).orElseThrow());
-            var transition = certificateLifecycle.apply(correction);
-            assertThat(transition.outcome()).isEqualTo(CertificateLifecycleService.Outcome.SUPERSEDED);
-            var replacement = certificateHistory.current(binding).orElseThrow();
-            assertThat(replacement.id()).isEqualTo(transition.replacementId());
-            assertThat(replacement.resultId()).isEqualTo(predecessor.id());
-            assertThat(replacement.resultVersion()).isEqualTo(2);
-            assertThat(sql.queryForObject("SELECT BIN_TO_UUID(release_id) FROM formal_exam_certificates WHERE id=UUID_TO_BIN(?)",
-                    String.class, replacement.id().toString())).isEqualTo(release.release().id().toString());
-            assertThat(certificateLifecycle.apply(correction)).isEqualTo(transition);
-        } else {
-            assertThat(certificateLifecycle.apply(correction).outcome()).isEqualTo(CertificateLifecycleService.Outcome.REVOKED);
-            assertThat(certificateHistory.current(binding)).isEmpty();
-        }
-        assertThat(count("formal_certificate_transitions")).isOne();
+    private CertificateLifecycleRepository.Certificate assertCurrentCertificate(CertificateLifecycleService.Binding binding,
+            UUID certificateId, UUID resultId, long version, UUID releaseId) {
+        var current = certificateHistory.current(binding).orElseThrow();
+        assertThat(current.id()).isEqualTo(certificateId);
+        assertThat(current.resultId()).isEqualTo(resultId);
+        assertThat(current.resultVersion()).isEqualTo(version);
+        assertThat(sql.queryForObject("SELECT BIN_TO_UUID(release_id) FROM formal_exam_certificates WHERE id=UUID_TO_BIN(?)",
+                String.class, current.id().toString())).isEqualTo(releaseId.toString());
+        return current;
     }
 
     @Test void certificateMigrationUpgradesARealV229IssuanceRow() throws Exception {
@@ -3548,7 +3690,12 @@ class AttemptStartMySqlIntegrationTest {
 
     private CertificateLifecycleService.Correction certificateCorrection(CertificateLifecycleRepository.Certificate certificate,
             long version, ResultSelection.Disposition disposition, Integer score) {
-        var fact = examSelection.projectVersion(new ResultSelection.Version(UUID.randomUUID(), certificate.resultId(),
+        return certificateCorrection(certificate, certificate.resultId(), version, disposition, score);
+    }
+
+    private CertificateLifecycleService.Correction certificateCorrection(CertificateLifecycleRepository.Certificate certificate,
+            UUID resultId, long version, ResultSelection.Disposition disposition, Integer score) {
+        var fact = examSelection.projectVersion(new ResultSelection.Version(UUID.randomUUID(), resultId,
                 version, disposition, score));
         var command = new CertificateLifecycleService.Correction(1, certificate.id(), certificate.binding(), fact.eventId());
         correctionAuthority.corrections.add(command);

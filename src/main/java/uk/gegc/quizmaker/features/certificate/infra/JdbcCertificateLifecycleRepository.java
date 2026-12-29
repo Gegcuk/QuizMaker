@@ -15,6 +15,7 @@ import org.springframework.stereotype.Repository;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.Scope;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.ScopeKind;
 import uk.gegc.quizmaker.features.attempt.domain.model.activity.ActivityContract;
+import uk.gegc.quizmaker.features.attempt.domain.model.activity.ActivityContract.Classification;
 import uk.gegc.quizmaker.features.certificate.application.CertificateLifecycleService.Binding;
 import uk.gegc.quizmaker.features.certificate.application.CertificateLifecycleService.Clarified;
 import uk.gegc.quizmaker.features.certificate.application.CertificateLifecycleService.Outcome;
@@ -30,8 +31,7 @@ public class JdbcCertificateLifecycleRepository implements CertificateLifecycleR
                    BIN_TO_UUID(c.publication_id) publication_id, BIN_TO_UUID(c.participant_id) participant_id,
                    v.scope_kind, BIN_TO_UUID(v.organization_id) organization_id, BIN_TO_UUID(c.result_id) result_id,
                    c.result_version, c.expires_at, (c.current_slot=1) is_current,
-                   BIN_TO_UUID(t.replacement_id) replacement_id, BIN_TO_UUID(t.event_id) terminal_event_id,
-                   BIN_TO_UUID(t.result_id) terminal_result_id, t.result_version terminal_result_version
+                   BIN_TO_UUID(t.replacement_id) replacement_id, BIN_TO_UUID(t.event_id) terminal_event_id
             FROM formal_exam_certificates c
             JOIN assignment_versions v ON v.id=c.publication_id AND v.assignment_id=c.assignment_id
             LEFT JOIN formal_certificate_transitions t ON t.certificate_id=c.id AND t.terminal_slot=1
@@ -63,17 +63,22 @@ public class JdbcCertificateLifecycleRepository implements CertificateLifecycleR
                 JdbcCertificateLifecycleRepository::certificate).stream().findFirst();
     }
 
-    @Override public boolean hasGradedActivity(UUID resultId) {
+    @Override public Optional<Classification> resultActivity(UUID resultId, Binding binding) {
         return sql.query("""
                 SELECT l.lifecycle_version, l.activity_kind
                 FROM attempt_automatic_result g
-                JOIN attempt_lifecycle_state l ON l.attempt_id=g.attempt_id
-                WHERE g.id=UUID_TO_BIN(:result)
+                JOIN attempt_assignment_start_binding b ON b.attempt_id=g.attempt_id
+                JOIN assignment_versions v ON v.id=b.assignment_version_id AND v.assignment_id=b.assignment_id
+                    AND v.quiz_revision_id=g.quiz_revision_id
+                LEFT JOIN attempt_lifecycle_state l ON l.attempt_id=g.attempt_id
+                WHERE g.id=UUID_TO_BIN(:result) AND g.schema_version=1 AND g.scoring_contract='binary-result/v1'
+                    AND b.assignment_id=UUID_TO_BIN(:assignment) AND b.assignment_version_id=UUID_TO_BIN(:publication)
+                    AND b.formal_participant_id=UUID_TO_BIN(:participant)
                 FOR SHARE OF l
-                """, Map.of("result", key(resultId)), (row, index) -> ActivityContract.classify(
-                row.getObject("lifecycle_version", Integer.class), row.getString("activity_kind"))
-                == ActivityContract.Classification.GRADED)
-                .stream().findFirst().orElse(false);
+                """, Map.of("result", key(resultId), "assignment", key(binding.assignmentId()),
+                "publication", key(binding.publicationId()), "participant", key(binding.participantId())),
+                (row, index) -> ActivityContract.classify(row.getObject("lifecycle_version", Integer.class),
+                        row.getString("activity_kind"))).stream().findFirst();
     }
 
     @Override public Optional<RecordedTransition> transition(UUID eventId) {
@@ -154,10 +159,9 @@ public class JdbcCertificateLifecycleRepository implements CertificateLifecycleR
         var terminal = id(row, "terminal_event_id");
         var replacement = id(row, "replacement_id");
         if (current == (terminal != null)) throw new IllegalStateException("Inconsistent certificate state");
-        var revocation = terminal != null && replacement == null
-                ? new Revocation(terminal, id(row, "terminal_result_id"), row.getLong("terminal_result_version")) : null;
+        var revocationEvent = replacement == null ? terminal : null;
         return new Certificate(id(row, "id"), binding, id(row, "result_id"), row.getLong("result_version"),
-                time(row, "expires_at"), current, replacement, revocation);
+                time(row, "expires_at"), current, replacement, revocationEvent);
     }
 
     private static SqlValue key(UUID id) {

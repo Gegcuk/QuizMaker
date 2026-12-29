@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.certificate.domain.repository;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
+import uk.gegc.quizmaker.features.attempt.domain.model.activity.ActivityContract.Classification;
 import uk.gegc.quizmaker.features.certificate.application.CertificateLifecycleService.Binding;
 import uk.gegc.quizmaker.features.certificate.application.CertificateLifecycleService.Clarified;
 import uk.gegc.quizmaker.features.certificate.application.CertificateLifecycleService.ReasonCode;
@@ -11,12 +12,8 @@ import uk.gegc.quizmaker.features.certificate.application.CertificateLifecycleSe
 public interface CertificateLifecycleRepository {
     enum Status { VALID, EXPIRED, REVOKED, SUPERSEDED }
 
-    record Revocation(UUID eventId, UUID resultId, long resultVersion) {
-        @Override public String toString() { return "CertificateRevocation[redacted]"; }
-    }
-
     record Certificate(UUID id, Binding binding, UUID resultId, long resultVersion, Instant expiresAt,
-                       boolean current, UUID replacementId, Revocation revocation) {
+                       boolean current, UUID replacementId, UUID revocationEventId) {
         public Status statusAt(Instant now) {
             if (replacementId != null) return Status.SUPERSEDED;
             if (!current) return Status.REVOKED;
@@ -37,7 +34,7 @@ public interface CertificateLifecycleRepository {
     Optional<Certificate> find(UUID certificateId);
     Optional<Certificate> current(Binding binding);
     Optional<Certificate> latest(Binding binding);
-    boolean hasGradedActivity(UUID resultId);
+    Optional<Classification> resultActivity(UUID resultId, Binding binding);
     Optional<RecordedTransition> transition(UUID eventId);
     boolean close(UUID certificateId);
     boolean retireLatest(UUID certificateId);
