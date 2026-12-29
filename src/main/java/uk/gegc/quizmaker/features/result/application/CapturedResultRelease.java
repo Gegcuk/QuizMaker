@@ -1,4 +1,4 @@
-package uk.gegc.quizmaker.features.result.application.impl;
+package uk.gegc.quizmaker.features.result.application;
 
 import java.time.Instant;
 import java.util.Optional;
@@ -12,9 +12,9 @@ import uk.gegc.quizmaker.features.result.domain.repository.ResultReleaseReposito
 import static uk.gegc.quizmaker.features.result.domain.model.ResultReleaseException.Reason.CORRUPT;
 import static uk.gegc.quizmaker.features.result.domain.model.ResultReleaseException.require;
 
-/** The authoritative release check shared by participant disclosure and result selection. */
-record CapturedResultRelease(ResultRelease release, Optional<ReleaseConfiguration> formalRule) {
-    static Optional<CapturedResultRelease> find(ResultReleaseRepository releases, UUID resultId, Instant gradedAt,
+/** The authoritative release check for disclosure, result selection and downstream consumers. */
+public record CapturedResultRelease(ResultRelease release, Optional<ReleaseConfiguration> formalRule) {
+    public static Optional<CapturedResultRelease> find(ResultReleaseRepository releases, UUID resultId, Instant gradedAt,
                                                BooleanSupplier assignmentBound) {
         var scheduled = releases.scheduledRule(resultId);
         var found = releases.find(resultId);
@@ -25,7 +25,7 @@ record CapturedResultRelease(ResultRelease release, Optional<ReleaseConfiguratio
         return validate(release, gradedAt, scheduled, manual, assignmentBound);
     }
 
-    static Optional<CapturedResultRelease> validate(ResultRelease release, Instant gradedAt,
+    public static Optional<CapturedResultRelease> validate(ResultRelease release, Instant gradedAt,
             Optional<ReleaseConfiguration> scheduled, Optional<ReleaseConfiguration> manual,
             BooleanSupplier assignmentBound) {
         require(!release.releasedAt().isBefore(gradedAt), CORRUPT);

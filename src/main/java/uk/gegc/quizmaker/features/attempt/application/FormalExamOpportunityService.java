@@ -11,6 +11,7 @@ import uk.gegc.quizmaker.features.attempt.domain.repository.FormalExamOpportunit
 import uk.gegc.quizmaker.features.attempt.domain.repository.FormalExamOpportunityRepository.Offer;
 import uk.gegc.quizmaker.features.attempt.domain.model.retake.RetakeEligibility.Scope;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelection;
+import uk.gegc.quizmaker.features.attempt.domain.model.subject.AttemptSubject;
 
 public interface FormalExamOpportunityService {
     record RiskOffer(UUID id, Instant deadline) { }
@@ -19,7 +20,14 @@ public interface FormalExamOpportunityService {
                     Integer currentScoreBasisPoints, RiskOffer riskOffer) { }
     record Approval(UUID resultId, long resultVersion) { }
     record Proof(UUID assignmentId, UUID publicationId, UUID participantId, Instant finalizedAt,
-                 UUID resultId, long resultVersion, UUID releaseId, int releaseVersion) { }
+                 UUID resultId, long resultVersion, UUID releaseId, int releaseVersion) {
+        @Override public String toString() { return "CertificateProof[redacted]"; }
+    }
+    sealed interface IssuanceEligibility {
+        record Eligible(Proof proof) implements IssuanceEligibility { }
+        record Deferred(Instant dueAt) implements IssuanceEligibility { }
+        enum Waiting implements IssuanceEligibility { PENDING, INELIGIBLE, APPROVAL_REQUIRED }
+    }
     record StartPlan(QuestionSelection.Result retainedSelection, Instant deadline, boolean first, Offer risk, Instant acceptedAt) { }
 
     Progress read(Reference publication);
@@ -33,4 +41,7 @@ public interface FormalExamOpportunityService {
 
     /** Internal issuer boundary. Call in the same READ_COMMITTED transaction as the consuming write. */
     Optional<Proof> proof(Context authorizedParticipant, Approval approval);
+
+    /** The system issuer supplies the subject and publication bound to a committed formal release. */
+    IssuanceEligibility evaluateIssuance(Reference publication, AttemptSubject subject, Approval approval);
 }

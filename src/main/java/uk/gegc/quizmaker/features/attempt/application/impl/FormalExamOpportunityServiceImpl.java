@@ -29,6 +29,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
 import uk.gegc.quizmaker.features.attempt.domain.model.retake.RetakeEligibility;
 import uk.gegc.quizmaker.features.attempt.domain.model.retake.RetakeEligibility.Scope;
 import uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException;
+import uk.gegc.quizmaker.features.attempt.domain.model.subject.AttemptSubject;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptAllowanceRepository;
 import uk.gegc.quizmaker.features.attempt.domain.repository.FixedFormRepository;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.FixedForm;
@@ -38,6 +39,7 @@ import uk.gegc.quizmaker.features.attempt.domain.repository.FormalExamOpportunit
 import uk.gegc.quizmaker.features.attempt.domain.repository.FormalExamOpportunityRepository.GradedAttempt;
 import uk.gegc.quizmaker.features.attempt.domain.repository.FormalExamOpportunityRepository.Offer;
 import uk.gegc.quizmaker.features.attempt.domain.repository.FormalExamOpportunityRepository.State;
+import uk.gegc.quizmaker.features.result.application.CapturedResultRelease;
 import uk.gegc.quizmaker.features.result.application.ResultSelectionService;
 import uk.gegc.quizmaker.features.result.application.ResultSelectionService.FormalScore;
 import uk.gegc.quizmaker.features.result.domain.model.ResultSelection;
@@ -137,6 +139,8 @@ public class FormalExamOpportunityServiceImpl implements FormalExamOpportunitySe
     @Override public Progress offerRisk(AssignmentEligibility.Reference reference) {
         return participant(reference, (context, scope) -> {
             require(assignments.evaluateFreshStart(context).outcome() == AssignmentEligibility.Outcome.ALLOW, ENTRY_CLOSED);
+            var exam = context.assignment().definition().policy().formalExam();
+            require(exam != null && !exam.requiresCertificateApproval(), UNSUPPORTED_CAPABILITY);
             var current = inspect(context, scope);
             require(current.exam().certificate() != null && current.exam().certificate().riskRetake()
                     && current.state() != null && current.selected() != null && current.closure() == null
@@ -171,28 +175,46 @@ public class FormalExamOpportunityServiceImpl implements FormalExamOpportunitySe
     }
 
     @Override public Optional<Proof> proof(Context context, Approval approval) {
+        var captured = context.assignment();
+        var eligibility = evaluateIssuance(new AssignmentEligibility.Reference(captured.assignmentId(), captured.id(),
+                captured.version()), context.subject(), approval);
+        return eligibility instanceof IssuanceEligibility.Eligible eligible ? Optional.of(eligible.proof()) : Optional.empty();
+    }
+
+    @Override public IssuanceEligibility evaluateIssuance(AssignmentEligibility.Reference publication,
+            AttemptSubject subject, Approval approval) {
         require(TransactionSynchronizationManager.isActualTransactionActive(), ELIGIBILITY_UNAVAILABLE);
         AttemptTransactions.requireCompatible(transaction.getTransactionManager(), true);
-        var captured = context.assignment();
-        context = assignments.lockPreviewPublication(
-                new AssignmentEligibility.Reference(captured.assignmentId(), captured.id(), captured.version()), context.subject());
+        var context = assignments.lockPreviewPublication(publication, subject);
         var scope = scope(context);
         allowanceGuard.lockAssignment(scope);
         var current = reconcile(context, scope);
         var terms = current.exam().certificate();
         var selected = current.selected();
-        if (terms == null || current.state() == null || current.closure() == null || current.active()
-                || current.unresolvedResult()) return Optional.empty();
-        if (selected == null || selected.basisPoints() < FormalExamPolicy.RULES.passBasisPoints()
-                || terms.notBefore() != null && current.now().isBefore(terms.notBefore())
-                || terms.approvalRequired() && (approval == null || !selected.resultId().equals(approval.resultId())
-                                                || selected.version() != approval.resultVersion())
-                || current.grades().stream().noneMatch(g -> g.officiallyReleased() && g.resultId().equals(selected.resultId()))) {
-            return Optional.empty();
+        if (terms == null || current.state() == null) return IssuanceEligibility.Waiting.INELIGIBLE;
+        if (current.closure() == null || current.active() || current.unresolvedResult()) {
+            return IssuanceEligibility.Waiting.PENDING;
         }
-        var finalizedAt = current.state().finalizedAt();
-        return releases.find(selected.resultId()).map(release -> new Proof(scope.contextId(), current.state().publicationId(),
-                scope.subjectId(), finalizedAt, selected.resultId(), selected.version(), release.id(), release.version()));
+        if (selected == null || selected.basisPoints() < FormalExamPolicy.RULES.passBasisPoints()) {
+            return IssuanceEligibility.Waiting.INELIGIBLE;
+        }
+        var grade = current.grades().stream()
+                .filter(g -> g.officiallyReleased() && g.resultId().equals(selected.resultId())).findFirst();
+        if (grade.isEmpty()) return IssuanceEligibility.Waiting.PENDING;
+        if (terms.approvalRequired() && (approval == null || !selected.resultId().equals(approval.resultId())
+                || selected.version() != approval.resultVersion())) {
+            return IssuanceEligibility.Waiting.APPROVAL_REQUIRED;
+        }
+        // A projection can predate damage to the release evidence or originate from an early score.
+        var release = CapturedResultRelease.find(releases, selected.resultId(), grade.get().gradedAt(), () -> true)
+                .filter(captured -> captured.formalRule().filter(current.exam().release().rule()::equals).isPresent())
+                .orElseThrow(() -> new AttemptStartException(ELIGIBILITY_UNAVAILABLE)).release();
+        var dueAt = terms.notBefore() == null || terms.notBefore().isBefore(release.releasedAt())
+                ? release.releasedAt() : terms.notBefore();
+        if (current.now().isBefore(dueAt)) return new IssuanceEligibility.Deferred(dueAt);
+        return new IssuanceEligibility.Eligible(new Proof(scope.contextId(), current.state().publicationId(),
+                scope.subjectId(), current.state().finalizedAt(), selected.resultId(), selected.version(),
+                release.id(), release.version()));
     }
 
     private Snapshot reconcile(Context context, Scope scope) {
@@ -314,6 +336,7 @@ public class FormalExamOpportunityServiceImpl implements FormalExamOpportunitySe
         boolean learnerClosed = snapshot.closure() == Closure.LEARNER;
         boolean windowOpen = snapshot.now().isBefore(snapshot.close());
         boolean continuationAllowedWithoutResult = windowOpen && !learnerClosed
+                && !snapshot.exam().requiresCertificateApproval()
                 && snapshot.assessment().decision().outcome() == RetakeEligibility.Outcome.ALLOW
                 && assignments.evaluateFreshStart(context).outcome() == AssignmentEligibility.Outcome.ALLOW;
         boolean finalizationAllowedWithoutResult = windowOpen && !learnerClosed && !snapshot.active() && snapshot.state() != null

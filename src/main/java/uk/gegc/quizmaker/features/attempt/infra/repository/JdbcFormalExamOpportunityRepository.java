@@ -14,6 +14,7 @@ import org.springframework.stereotype.Repository;
 import uk.gegc.quizmaker.features.attempt.domain.model.retake.RetakeEligibility.Scope;
 import uk.gegc.quizmaker.features.attempt.domain.repository.FormalExamOpportunityRepository;
 import uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException;
+import uk.gegc.quizmaker.shared.util.PrivateSqlText;
 
 import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException.Reason.ELIGIBILITY_UNAVAILABLE;
 
@@ -46,7 +47,7 @@ public class JdbcFormalExamOpportunityRepository implements FormalExamOpportunit
     @Override public List<GradedAttempt> grades(Scope scope, UUID publicationId) {
         return sql.query("""
                 SELECT BIN_TO_UUID(b.attempt_id) attempt_id, BIN_TO_UUID(g.id) result_id, BIN_TO_UUID(e.scope_id) projected_scope,
-                       r.result_id IS NOT NULL officially_released
+                       g.created_at graded_at, r.result_id IS NOT NULL officially_released
                 FROM attempt_assignment_start_binding b FORCE INDEX (ix_formal_assignment_participant)
                 JOIN attempt_automatic_result g ON g.attempt_id=b.attempt_id
                 LEFT JOIN attempt_result_release r ON r.result_id=g.id
@@ -54,9 +55,9 @@ public class JdbcFormalExamOpportunityRepository implements FormalExamOpportunit
                 WHERE b.assignment_id=UUID_TO_BIN(:assignment) AND b.formal_participant_id=UUID_TO_BIN(:participant)
                     AND b.assignment_version_id=UUID_TO_BIN(:publication)
                 ORDER BY g.created_at, g.id
-                """, parameters(scope).addValue("publication", publicationId.toString()),
+                """, parameters(scope).addValue("publication", PrivateSqlText.of(publicationId.toString())),
                 (r, n) -> new GradedAttempt(uuid(r, "attempt_id"), uuid(r, "result_id"),
-                        uuid(r, "projected_scope"), r.getBoolean("officially_released")));
+                        uuid(r, "projected_scope"), time(r, "graded_at"), r.getBoolean("officially_released")));
     }
 
     @Override public Outcomes outcomes(Scope scope, UUID publicationId, int passingScore) {
@@ -89,7 +90,8 @@ public class JdbcFormalExamOpportunityRepository implements FormalExamOpportunit
                 LEFT JOIN result_selection_risk risk ON risk.attempt_id=b.attempt_id
                 WHERE b.assignment_id=UUID_TO_BIN(:assignment) AND b.formal_participant_id=UUID_TO_BIN(:participant)
                     AND b.assignment_version_id=UUID_TO_BIN(:publication)
-                """, parameters(scope).addValue("publication", publicationId.toString()).addValue("passing", passingScore),
+                """, parameters(scope).addValue("publication", PrivateSqlText.of(publicationId.toString()))
+                        .addValue("passing", passingScore),
                 (row, n) -> new Outcomes(row.getBoolean("passing"), row.getBoolean("awaiting_grade"),
                         row.getBoolean("unresolved"), row.getBoolean("unresolved_risk")));
     }
@@ -100,7 +102,8 @@ public class JdbcFormalExamOpportunityRepository implements FormalExamOpportunit
                     (assignment_id, participant_id, publication_id, first_attempt_id, first_started_at)
                 VALUES (UUID_TO_BIN(:assignment), UUID_TO_BIN(:participant), UUID_TO_BIN(:publication),
                         UUID_TO_BIN(:attempt), :started)
-                """, parameters(scope).addValue("publication", publication.toString()).addValue("attempt", attempt.toString())
+                """, parameters(scope).addValue("publication", PrivateSqlText.of(publication.toString()))
+                .addValue("attempt", PrivateSqlText.of(attempt.toString()))
                 .addValue("started", LocalDateTime.ofInstant(startedAt, ZoneOffset.UTC)));
     }
 
@@ -119,7 +122,8 @@ public class JdbcFormalExamOpportunityRepository implements FormalExamOpportunit
                 VALUES (UUID_TO_BIN(:assignment),UUID_TO_BIN(:participant),UUID_TO_BIN(:offer),UUID_TO_BIN(:result),:version,:deadline)
                 AS incoming ON DUPLICATE KEY UPDATE offer_id=incoming.offer_id,result_id=incoming.result_id,
                     result_version=incoming.result_version,deadline=incoming.deadline
-                """, parameters(scope).addValue("offer", offer.id().toString()).addValue("result", offer.resultId().toString())
+                """, parameters(scope).addValue("offer", PrivateSqlText.of(offer.id().toString()))
+                .addValue("result", PrivateSqlText.of(offer.resultId().toString()))
                 .addValue("version", offer.resultVersion()).addValue("deadline", LocalDateTime.ofInstant(offer.deadline(), ZoneOffset.UTC)));
     }
 
@@ -137,13 +141,13 @@ public class JdbcFormalExamOpportunityRepository implements FormalExamOpportunit
                 WHERE assignment_id=UUID_TO_BIN(:assignment) AND participant_id=UUID_TO_BIN(:participant)
                   AND finalized_at IS NULL
                 """, parameters(scope).addValue("finalized", LocalDateTime.ofInstant(finalizedAt, ZoneOffset.UTC))
-                .addValue("reason", reason.name()).addValue("key", key == null ? null : key.toString()));
+                .addValue("reason", reason.name()).addValue("key", key == null ? null : PrivateSqlText.of(key.toString())));
         AttemptStartException.require(rows == 1, ELIGIBILITY_UNAVAILABLE);
     }
 
     private static MapSqlParameterSource parameters(Scope scope) {
-        return new MapSqlParameterSource("assignment", scope.contextId().toString())
-                .addValue("participant", scope.subjectId().toString());
+        return new MapSqlParameterSource("assignment", PrivateSqlText.of(scope.contextId().toString()))
+                .addValue("participant", PrivateSqlText.of(scope.subjectId().toString()));
     }
 
     private static UUID uuid(ResultSet row, String name) throws SQLException {

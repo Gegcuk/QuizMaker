@@ -32,6 +32,16 @@ public class JdbcResultReleaseRepository implements ResultReleaseRepository {
                 AND t2.policy_snapshot_id=a.policy_snapshot_id AND t.form_id=a.form_id AND t.attempt_id=a.attempt_id
                 AND (m.release_id IS NULL OR m.result_id=r.result_id)
             """;
+    private static final String FORMAL_BINDING_PRESENT = """
+            (b.formal_participant_id IS NOT NULL OR BINARY v.preset_id='FORMAL_EXAM')
+            """;
+    private static final String FORMAL_CONFIGURATION_MATCHES = """
+            v.schema_version=1 AND BINARY v.status='PUBLISHED' AND v.policy_schema_version=1
+            AND BINARY v.preset_id='FORMAL_EXAM' AND v.preset_version=1
+            AND c.id=UUID_TO_BIN(v.formal_exam->>'$.release.configurationId')
+            AND c.publication_version=CAST(v.formal_exam->>'$.release.publicationVersion' AS UNSIGNED)
+            AND v.formal_exam->'$.release.rule'=CAST(c.canonical_configuration AS JSON)
+            """;
     private final NamedParameterJdbcTemplate jdbc;
     private final ReleaseConfigurationFormat configurationFormat = new ReleaseConfigurationFormat();
     public JdbcResultReleaseRepository(NamedParameterJdbcTemplate jdbc) { this.jdbc = jdbc; }
@@ -91,19 +101,17 @@ public class JdbcResultReleaseRepository implements ResultReleaseRepository {
             return jdbc.getJdbcTemplate().query("""
                     SELECT BIN_TO_UUID(c.id) configuration_id,c.publication_version,v.closes_at,
                         BIN_TO_UUID(b.assignment_id) assignment_id,
-                        v.schema_version=1 AND BINARY v.status='PUBLISHED' AND v.policy_schema_version=1
-                        AND BINARY v.preset_id='FORMAL_EXAM' AND v.preset_version=1
+                    """ + FORMAL_CONFIGURATION_MATCHES + """
                         AND b.formal_participant_id=UUID_TO_BIN(?) AND v.quiz_revision_id=UUID_TO_BIN(?)
-                        AND c.quiz_id=UUID_TO_BIN(?) AND c.revision_id=v.quiz_revision_id
-                        AND v.formal_exam->'$.release.rule'=CAST(c.canonical_configuration AS JSON) AS consistent
+                        AND c.quiz_id=UUID_TO_BIN(?) AND c.revision_id=v.quiz_revision_id AS consistent
                     FROM attempt_assignment_start_binding b
                     JOIN assignment_versions v ON v.assignment_id=b.assignment_id AND v.id=b.assignment_version_id
                     JOIN assignments a ON a.id=b.assignment_id
                     LEFT JOIN result_release_configurations c
                         ON c.id=UUID_TO_BIN(v.formal_exam->>'$.release.configurationId')
-                        AND c.publication_version=CAST(v.formal_exam->>'$.release.publicationVersion' AS UNSIGNED)
                     WHERE b.attempt_id=UUID_TO_BIN(?)
-                        AND (b.formal_participant_id IS NOT NULL OR BINARY v.preset_id='FORMAL_EXAM')
+                        AND
+                    """ + FORMAL_BINDING_PRESENT + """
                     FOR SHARE OF a
                     """, ps -> {
                 ps.setString(1, source.subjectId().toString());
@@ -193,12 +201,24 @@ public class JdbcResultReleaseRepository implements ResultReleaseRepository {
         return queryByResultIds("""
                     SELECT BIN_TO_UUID(j.result_id) result_id,c.canonical_configuration,c.configuration_hash,j.configuration_hash captured_hash,j.due_at,
                         j.schema_version=1 AND c.revision_id=r.quiz_revision_id AND c.quiz_id=q.quiz_id
-                        AND ((j.work_state='RELEASED' AND published.id=j.event_id AND published.released_at>=j.due_at)
-                            OR (j.work_state<>'RELEASED' AND published.id IS NULL)) AS consistent
+                        AND j.submission_id=r.submission_id AND j.registered_at>=r.created_at
+                        AND ((j.work_state='RELEASED' AND released.id=j.event_id
+                            AND released.released_at>=j.due_at AND released.released_at>=j.registered_at)
+                            OR (j.work_state<>'RELEASED' AND released.id IS NULL))
+                        AND CASE WHEN
+                    """ + FORMAL_BINDING_PRESENT + """
+                        THEN
+                    """ + FORMAL_CONFIGURATION_MATCHES + """
+                            AND v.quiz_revision_id=r.quiz_revision_id AND b.formal_participant_id=u.user_id
+                            AND j.due_at>=v.closes_at
+                        ELSE TRUE END AS consistent
                     FROM attempt_scheduled_release j
                     LEFT JOIN result_release_configurations c ON c.id=j.configuration_id
                     JOIN attempt_automatic_result r ON r.id=j.result_id
-                    LEFT JOIN attempt_result_release published ON published.result_id=r.id
+                    LEFT JOIN attempt_result_release released ON released.result_id=r.id
+                    LEFT JOIN attempt_assignment_start_binding b ON b.attempt_id=r.attempt_id
+                    LEFT JOIN assignment_versions v ON v.assignment_id=b.assignment_id AND v.id=b.assignment_version_id
+                    LEFT JOIN attempt_participant_subject u ON u.attempt_id=r.attempt_id
                     JOIN quiz_revisions q ON q.id=r.quiz_revision_id WHERE j.result_id IN (%s)
                     """, resultIds, (r, n) -> {
             require(r.getBoolean("consistent") && Objects.equals(r.getString("configuration_hash"),r.getString("captured_hash")), CORRUPT);
@@ -218,9 +238,15 @@ public class JdbcResultReleaseRepository implements ResultReleaseRepository {
         return queryByResultIds("""
                     SELECT BIN_TO_UUID(m.result_id) result_id,c.canonical_configuration, m.configuration_hash,
                            c.configuration_hash=m.configuration_hash AND c.revision_id=r.quiz_revision_id
-                           AND c.quiz_id=q.quiz_id AND p.result_id=r.id AND published.schema_version=1
-                           AND published.scope_kind='ORGANIZATION' AND published.organization_id IS NOT NULL
-                           AND published.quiz_revision_id=r.quiz_revision_id AS consistent
+                           AND c.quiz_id=q.quiz_id AND p.result_id=r.id AND p.released_at>=r.created_at
+                           AND v.schema_version=1 AND v.scope_kind='ORGANIZATION' AND v.organization_id IS NOT NULL
+                           AND v.quiz_revision_id=r.quiz_revision_id
+                           AND CASE WHEN
+                    """ + FORMAL_BINDING_PRESENT + """
+                           THEN
+                    """ + FORMAL_CONFIGURATION_MATCHES + """
+                               AND b.formal_participant_id=u.user_id AND p.released_at>=v.closes_at
+                           ELSE TRUE END AS consistent
                     FROM attempt_manual_release_receipt m
                     JOIN result_release_configurations c ON c.id=m.configuration_id
                     JOIN attempt_automatic_result r ON r.id=m.result_id
@@ -228,8 +254,8 @@ public class JdbcResultReleaseRepository implements ResultReleaseRepository {
                     JOIN attempt_result_release p ON p.id=m.release_id
                     LEFT JOIN attempt_assignment_start_binding b
                         ON b.attempt_id=r.attempt_id AND b.assignment_version_id=m.assignment_version_id
-                    LEFT JOIN assignment_versions published
-                        ON published.assignment_id=b.assignment_id AND published.id=b.assignment_version_id
+                    LEFT JOIN assignment_versions v ON v.assignment_id=b.assignment_id AND v.id=b.assignment_version_id
+                    LEFT JOIN attempt_participant_subject u ON u.attempt_id=r.attempt_id
                     WHERE m.result_id IN (%s)
                     """, resultIds, (r, n) -> {
             require(r.getBoolean("consistent"), CORRUPT);

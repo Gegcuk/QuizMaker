@@ -70,6 +70,7 @@ public class FormalExamOpportunityController {
     @Operation(operationId = "offerFormalExamRiskRetake", summary = "Show the current score and a fixed risk-retake deadline",
             description = "Requires current authorization, a configured risk retake and a selected score. "
                     + "A valid risk-retake result will replace the selected result even if it is lower. "
+                    + "Certificate policies with separate approval return 422 START_UNSUPPORTED_CAPABILITY. "
                     + "The offer spends no attempt. Pass its ID on start only after accepting this consequence.")
     public ResponseEntity<OpportunityResponse> offer(@PathVariable UUID assignmentId, @Valid @RequestBody Publication request) {
         return response(opportunities.offerRisk(request.reference(assignmentId)));
