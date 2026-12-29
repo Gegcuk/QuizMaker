@@ -257,9 +257,11 @@ class GuestCapabilityMySqlIntegrationTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"WEB", "NATIVE"})
-    void actualHttpCredentialResolvesOnMySqlWithoutLeakingSqlParameters(Transport transport) throws Exception {
+    @CsvSource({"WEB,60000,60", "WEB,500,1", "NATIVE,60000,0"})
+    void actualHttpCredentialResolvesOnMySqlWithoutLeakingSqlParameters(
+            Transport transport, long remainingMillis, int expectedMaxAge) throws Exception {
         var entry = issue(exam, EntryMode.EXAM_PERSONAL);
+        clock.set(entry.entry().expiresAt().minusMillis(remainingMillis));
         var body = new ObjectMapper().writeValueAsString(Map.of("family", exam.family(), "resourceId", exam.id(),
                 "publicationId", exam.publication(), "transport", transport,
                 "invitation", entry.credential().valueForTransport()));
@@ -281,12 +283,20 @@ class GuestCapabilityMySqlIntegrationTest {
                             .contentType("application/json").content(body))
                     .andExpect(status().isOk()).andExpect(jsonPath("$.transport").value(transport.name()))
                     .andReturn().getResponse();
-            var value = transport == Transport.WEB
-                    ? response.getCookie(GuestCapabilityExchangeController.ACCESS_COOKIE).getValue()
-                    : new ObjectMapper().readTree(response.getContentAsString()).path("credential").asText();
+            String value;
+            if (transport == Transport.WEB) {
+                var cookie = response.getCookie(GuestCapabilityExchangeController.ACCESS_COOKIE);
+                assertThat(cookie).isNotNull();
+                assertThat(cookie.getMaxAge()).isEqualTo(expectedMaxAge);
+                value = cookie.getValue();
+            } else {
+                value = new ObjectMapper().readTree(response.getContentAsString()).path("credential").asText();
+            }
             var credential = GuestCredential.parse(ACCESS, value);
             var resolved = participantSubjects().resolveGuestStart(exam, present(credential, transport));
             assertThat(resolved.target()).isEqualTo(Target.start(exam));
+            clock.set(entry.entry().expiresAt());
+            denyParticipant(() -> participantSubjects().resolveGuestStart(exam, present(credential, transport)));
             assertThat(count("guest_access_capabilities")).isOne();
             assertThat(count("attempt_participant_subject")).isZero();
             var logged = String.join("\n", log.list.stream().map(ILoggingEvent::getFormattedMessage).toList());
@@ -300,6 +310,30 @@ class GuestCapabilityMySqlIntegrationTest {
             statements.setLevel(statementLevel);
             log.stop();
         }
+    }
+
+    @Test void exchangeSuccessMetricFollowsTheOwningCommitAndIgnoresRolledBackWork() {
+        var exchange = publicExchange();
+        var entry = issue(exam, EntryMode.EXAM_PERSONAL);
+        var command = exchangeCommand(entry.credential(), exam, Transport.NATIVE, "192.0.2.1");
+        var successful = metrics.timer("quizmaker.attempt.guest.exchange", "outcome", "exchanged");
+
+        tx.executeWithoutResult(status -> {
+            exchange.exchange(command);
+            assertThat(count("guest_access_capabilities")).isOne();
+            assertThat(successful.count()).isZero();
+            status.setRollbackOnly();
+        });
+        assertThat(count("guest_access_capabilities")).isZero();
+        assertThat(successful.count()).isZero();
+
+        tx.executeWithoutResult(status -> {
+            exchange.exchange(command);
+            assertThat(count("guest_access_capabilities")).isOne();
+            assertThat(successful.count()).isZero();
+        });
+        assertThat(count("guest_access_capabilities")).isOne();
+        assertThat(successful.count()).isOne();
     }
 
     @Test void publicExchangeUsesBothRollingLimitsAndSharesTheLastIpSlot() throws Exception {

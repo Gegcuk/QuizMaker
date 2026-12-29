@@ -14,6 +14,7 @@ import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionException;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.attempt.application.GuestCapabilityExchange;
 import uk.gegc.quizmaker.features.attempt.application.GuestCapabilityService;
@@ -27,6 +28,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.subject.ParticipantResolu
 import uk.gegc.quizmaker.features.auth.application.AuthRateLimitStore;
 import uk.gegc.quizmaker.features.auth.application.AuthRateLimitStore.Quota;
 import uk.gegc.quizmaker.features.auth.config.AuthRateLimitProperties;
+import uk.gegc.quizmaker.shared.transaction.TransactionCallbacks;
 
 import static uk.gegc.quizmaker.features.attempt.application.GuestCapabilityExchange.Rejected.Reason.*;
 
@@ -65,8 +67,14 @@ public class GuestCapabilityExchangeImpl implements GuestCapabilityExchange {
             if (command.conflictingIdentity()) throw new Rejected(DENIED);
             var entry = GuestCredential.parse(GuestCredential.Kind.ENTRY, command.invitation());
             AttemptTransactions.requireCompatible(transaction.getTransactionManager(), true);
-            var result = transaction.execute(status -> exchangeAndResolve(command, entry));
-            outcome = "exchanged";
+            var result = transaction.execute(status -> {
+                var exchanged = exchangeAndResolve(command, entry);
+                if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                    TransactionCallbacks.afterCommit(() -> observe(started, "exchanged"));
+                }
+                return exchanged;
+            });
+            outcome = null; // The owning transaction records success after commit.
             return result;
         } catch (Rejected failure) {
             outcome = failure.reason().name().toLowerCase(Locale.ROOT);
@@ -82,7 +90,7 @@ public class GuestCapabilityExchangeImpl implements GuestCapabilityExchange {
         } catch (DataAccessException | TransactionException | AttemptTransactionException failure) {
             throw new Rejected(UNAVAILABLE);
         } finally {
-            observe(started, outcome);
+            if (outcome != null) observe(started, outcome);
         }
     }
 

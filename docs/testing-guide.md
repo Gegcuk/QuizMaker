@@ -10,10 +10,12 @@ python3 -B tools/agent/verify.py test GuestCapabilityExchangeOpenApiTest GuestCa
 
 The MVC contract covers the opt-in operation in the full and `attempts-v2` specifications
 and API Summary. It checks the web cookie, native response, browser preflight, error
-redaction, and denial of mixed identities. The MySQL fixture exchanges real invitations
-through both HTTP transports and resolves the issued credentials through #625. It exercises
-a classroom of 25 or more guests, both rate dimensions, competing instances at the last
-IP slot, a reached-write rollback, and a committed replay after reconstructing the service.
+redaction, denial of mixed identities, and strict JSON rejection before the exchange service.
+The MySQL fixture resolves both HTTP transports through #625 and checks a subsecond cookie
+lifetime against the exact server-side expiry. It exercises a classroom of 25 or more guests,
+both rate dimensions, competing instances at the last IP slot, a reached-write rollback,
+and a committed replay after reconstructing the service. It also checks that the success
+timer advances only after the owning transaction commits.
 Run against disposable MySQL 8.4.13. The limiter and capability paths use indexed JDBC
 statements and introduce no JPA relationship reads.
 

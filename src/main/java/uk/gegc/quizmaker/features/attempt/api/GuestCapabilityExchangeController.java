@@ -1,6 +1,5 @@
 package uk.gegc.quizmaker.features.attempt.api;
 
-import com.fasterxml.jackson.annotation.JsonAnySetter;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
@@ -132,10 +131,13 @@ public class GuestCapabilityExchangeController {
 
     private ResponseCookie cookie(Resource resource, Instant expiresAt, String credential) {
         var collection = resource.family() == Family.EXAM ? "assignments" : "quizzes";
+        var remaining = Duration.between(clock.instant(), expiresAt);
+        // Cookie Max-Age uses whole seconds. The capability store enforces the exact expiry.
+        long maxAge = Math.max(0, remaining.getSeconds() + (remaining.getNano() == 0 ? 0 : 1));
         return ResponseCookie.from(ACCESS_COOKIE, credential)
                 .path("/api/v2/attempts/" + collection + "/" + resource.id())
                 .secure(true).httpOnly(true).sameSite("Lax")
-                .maxAge(Math.max(0, Duration.between(clock.instant(), expiresAt).toSeconds()))
+                .maxAge(maxAge)
                 .build();
     }
 
@@ -153,7 +155,8 @@ public class GuestCapabilityExchangeController {
         throw new Rejected(Rejected.Reason.INVALID_REQUEST);
     }
 
-    @ExceptionHandler({MethodArgumentNotValidException.class, HttpMessageNotReadableException.class})
+    @ExceptionHandler({MethodArgumentNotValidException.class, HttpMessageNotReadableException.class,
+            ResponseAcceptanceJsonConfig.InvalidRequest.class})
     ResponseEntity<ExchangeProblem> invalidRequest(HttpServletRequest request) {
         return rejected(new Rejected(Rejected.Reason.INVALID_REQUEST), request);
     }
@@ -194,11 +197,6 @@ public class GuestCapabilityExchangeController {
     public record ExchangeRequest(@NotNull Family family, @NotNull UUID resourceId, @NotNull UUID publicationId,
             @NotNull Transport transport,
             @NotNull @Size(min = 47, max = 47) @Schema(accessMode = Schema.AccessMode.WRITE_ONLY) String invitation) {
-        @JsonAnySetter
-        void rejectUnknownField(String field, Object value) {
-            throw new IllegalArgumentException("Unrecognized exchange request field");
-        }
-
         @Override public String toString() { return "GuestCapabilityExchangeRequest[redacted]"; }
     }
 

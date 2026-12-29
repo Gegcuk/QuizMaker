@@ -62,7 +62,7 @@ import static uk.gegc.quizmaker.features.attempt.api.GuestCapabilityExchangeCont
         "app.cors.allowed-origins=https://example.test"
 })
 @Import({SecurityConfig.class, CorsConfig.class, TrustedProxyUtil.class, OpenApiConfig.class, OpenApiGroupConfig.class,
-        ApiDocumentationService.class, SpringDocConfiguration.class, SpringDocWebMvcConfiguration.class,
+        ResponseAcceptanceJsonConfig.class, ApiDocumentationService.class, SpringDocConfiguration.class, SpringDocWebMvcConfiguration.class,
         MultipleOpenApiSupportConfiguration.class, GuestCapabilityExchangeOpenApiTest.DocConfig.class})
 class GuestCapabilityExchangeOpenApiTest {
     @TestConfiguration(proxyBeanMethods = false)
@@ -178,6 +178,25 @@ class GuestCapabilityExchangeOpenApiTest {
         verifyNoInteractions(exchange);
     }
 
+    @Test void strictJsonRejectsUnknownDuplicateNumericAndTrailingInputBeforeExchange() throws Exception {
+        var valid = exchangeBody(Transport.WEB);
+        var invalidBodies = List.of(
+                valid.substring(0, valid.length() - 1) + ",\"unknown\":true}",
+                valid + " {}",
+                valid + " {",
+                valid.replace("\"family\":\"EXAM\"", "\"family\":0"),
+                valid.replace("\"transport\":\"WEB\"", "\"transport\":0"),
+                valid.replace("\"transport\":\"WEB\"", "\"transport\":\"WEB\",\"transport\":\"NATIVE\""));
+        for (var body : invalidBodies) {
+            assertThat(body).isNotEqualTo(valid);
+            mvc.perform(request(Transport.WEB).content(body))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value("GUEST_EXCHANGE_INVALID_REQUEST"))
+                    .andExpect(content().string(not(containsString(invitation.valueForTransport()))));
+        }
+        verifyNoInteractions(exchange);
+    }
+
     @Test void fullAndGroupedOpenApiPublishTheSamePublicOperationAndNamedSchemas() throws Exception {
         var matcher = new AntPathMatcher();
         assertThat(groups.stream().filter(group -> group.getPathsToMatch().stream()
@@ -202,8 +221,12 @@ class GuestCapabilityExchangeOpenApiTest {
     }
 
     private MockHttpServletRequestBuilder request(Transport transport) throws Exception {
-        var body = new ExchangeRequest(Family.EXAM, RESOURCE, PUBLICATION, transport, invitation.valueForTransport());
         return post(PATH).secure(true).header(IDEMPOTENCY_KEY, EXCHANGE_ID)
-                .contentType("application/json").content(json.writeValueAsString(body));
+                .contentType("application/json").content(exchangeBody(transport));
+    }
+
+    private String exchangeBody(Transport transport) throws Exception {
+        var body = new ExchangeRequest(Family.EXAM, RESOURCE, PUBLICATION, transport, invitation.valueForTransport());
+        return json.writeValueAsString(body);
     }
 }
