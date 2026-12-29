@@ -56,6 +56,12 @@ import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.shared.util.PrivateSqlText;
+import uk.gegc.quizmaker.features.certificate.application.CertificateCorrectionAuthority;
+import uk.gegc.quizmaker.features.certificate.application.CertificateLifecycleService;
+import uk.gegc.quizmaker.features.certificate.application.impl.CertificateLifecycleServiceImpl;
+import uk.gegc.quizmaker.features.certificate.domain.repository.CertificateLifecycleRepository;
+import uk.gegc.quizmaker.features.certificate.infra.JdbcCertificateLifecycleRepository;
+import uk.gegc.quizmaker.features.result.domain.model.ResultSelection;
 import uk.gegc.quizmaker.features.assignment.application.AssignmentAccommodationService;
 import uk.gegc.quizmaker.features.assignment.application.impl.AssignmentAccommodationServiceImpl;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentAccommodation.Operation;
@@ -256,6 +262,8 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStart
         uk.gegc.quizmaker.features.result.infra.repository.JdbcManualResultReleaseRepository.class,
         uk.gegc.quizmaker.features.certificate.application.impl.CertificateIssuanceServiceImpl.class,
         uk.gegc.quizmaker.features.certificate.infra.JdbcCertificateIssuanceRepository.class,
+        CertificateLifecycleServiceImpl.class, JdbcCertificateLifecycleRepository.class,
+        AttemptStartMySqlIntegrationTest.CorrectionAuthorityFixture.class,
         uk.gegc.quizmaker.features.attempt.application.impl.FormalExamOpportunityServiceImpl.class,
         uk.gegc.quizmaker.features.attempt.infra.repository.JdbcFormalExamOpportunityRepository.class,
         uk.gegc.quizmaker.features.result.application.impl.ResultSelectionServiceImpl.class,
@@ -574,8 +582,15 @@ class AttemptStartMySqlIntegrationTest {
 
     @AfterEach void cleanup() {
         observer().reset(); SecurityContextHolder.clearContext();
+        correctionAuthority.corrections.clear();
+        correctionAuthority.clarifications.clear();
         sql.update("DELETE FROM formal_exam_certificate_work");
-        sql.update("DELETE FROM formal_exam_certificates");
+        if (count("formal_certificate_transitions") > 0) {
+            truncateFixtureTables("formal_certificate_reason_clarifications", "formal_certificate_transitions",
+                    "formal_exam_certificates");
+        } else {
+            sql.update("DELETE FROM formal_exam_certificates");
+        }
         sql.update("DELETE FROM formal_manual_release_test_grant");
         sql.update("DELETE FROM attempt_manual_release_receipt");
         if (count("formal_exam_opportunities") > 0 || count("result_selection_entry") > 0) {
@@ -2786,6 +2801,317 @@ class AttemptStartMySqlIntegrationTest {
                 publication.captured().snapshot().definition().policy().formalExam().release().configurationId());
         clock.at(formalClose());
         assertThat(scheduledRelease.execute(grade.submissionId()).outcome()).isEqualTo(ScheduledResultReleaseService.Outcome.RELEASED);
+    }
+
+    @Autowired CertificateLifecycleService certificateLifecycle;
+    @Autowired CertificateLifecycleRepository certificateHistory;
+    @Autowired CorrectionAuthorityFixture correctionAuthority;
+
+    static class CorrectionAuthorityFixture implements CertificateCorrectionAuthority {
+        final Set<CertificateLifecycleService.Correction> corrections = ConcurrentHashMap.newKeySet();
+        final Map<CertificateLifecycleService.Clarification, CertificateLifecycleService.ReasonCode> clarifications =
+                new ConcurrentHashMap<>();
+
+        @Override public Optional<AuthorizedCorrection> authorize(CertificateLifecycleService.Correction command) {
+            return corrections.contains(command) ? Optional.of(new AuthorizedCorrection(null)) : Optional.empty();
+        }
+
+        @Override public Optional<CertificateLifecycleService.ReasonCode> authorize(
+                CertificateLifecycleService.Clarification command) {
+            return Optional.ofNullable(clarifications.get(command));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"6500,REVOKED", "7500,SUPERSEDED"})
+    void certificateLifecycleUsesCurrentReleasedCorrectionAndPreservesIssuance(
+            int score, CertificateLifecycleService.Outcome expected) {
+        var initial = issuedLifecycleCertificate();
+        var newer = projectCertificateCorrection(initial, 3, score);
+        var older = projectCertificateCorrection(initial, 2, 8000);
+        var binding = initial.binding();
+        var foreignScope = new CertificateLifecycleService.Binding(binding.assignmentId(), binding.publicationId(),
+                binding.participantId(), new Scope(ScopeKind.ORGANIZATION, UUID.randomUUID()));
+        var foreign = new CertificateLifecycleService.Correction(1, initial.id(), foreignScope, newer.resultEventId());
+        var forged = new CertificateLifecycleService.Correction(1, initial.id(), binding, UUID.randomUUID());
+        authenticate(username);
+        assertLifecycleRejection(() -> certificateLifecycle.apply(forged), CertificateLifecycleService.Rejection.DENIED);
+        correctionAuthority.corrections.add(foreign);
+        assertLifecycleRejection(() -> certificateLifecycle.apply(foreign), CertificateLifecycleService.Rejection.DENIED);
+        assertThat(certificateLifecycle.apply(older).outcome()).isEqualTo(CertificateLifecycleService.Outcome.STALE);
+        assertThat(certificateHistory.find(initial.id())).contains(initial);
+        assertThat(count("formal_certificate_transitions")).isZero();
+
+        var result = certificateLifecycle.apply(newer);
+        assertThat(result.outcome()).isEqualTo(expected);
+        var replay = applicationContext.getAutowireCapableBeanFactory()
+                .createBean(CertificateLifecycleServiceImpl.class);
+        assertThat(replay.apply(newer)).isEqualTo(result);
+        assertThat(replay.apply(older).outcome()).isEqualTo(CertificateLifecycleService.Outcome.STALE);
+        assertThat(count("formal_certificate_transitions")).isOne();
+        assertThat(certificateHistory.find(initial.id()).orElseThrow().resultVersion()).isEqualTo(1);
+        assertThat(certificateHistory.find(initial.id()).orElseThrow().current()).isFalse();
+        if (result.replacementId() == null) {
+            assertThat(certificateHistory.current(binding)).isEmpty();
+            assertThat(count("formal_exam_certificates")).isOne();
+        } else {
+            var replacement = certificateHistory.current(binding).orElseThrow();
+            assertThat(replacement.id()).isEqualTo(result.replacementId());
+            assertThat(replacement.resultId()).isEqualTo(initial.resultId());
+            assertThat(replacement.resultVersion()).isEqualTo(3);
+            assertThat(certificateHistory.find(initial.id()).orElseThrow().replacementId()).isEqualTo(replacement.id());
+            assertThat(count("formal_exam_certificates")).isEqualTo(2);
+            var conflicting = new CertificateLifecycleService.Correction(1, replacement.id(), binding, newer.resultEventId());
+            correctionAuthority.corrections.add(conflicting);
+            assertLifecycleRejection(() -> replay.apply(conflicting), CertificateLifecycleService.Rejection.CONFLICT);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource(value = {
+            "6500|UPDATE formal_exam_certificates SET current_slot",
+            "6500|INSERT INTO formal_certificate_transitions",
+            "7500|UPDATE formal_exam_certificates SET current_slot",
+            "7500|INSERT INTO formal_exam_certificates",
+            "7500|INSERT INTO formal_certificate_transitions"
+    }, delimiter = '|')
+    void certificateLifecycleRollsBackReachedWrites(int score, String checkpoint) {
+        var initial = issuedLifecycleCertificate();
+        var command = projectCertificateCorrection(initial, 2, score);
+        var reached = new AtomicBoolean();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.contains(checkpoint) && reached.compareAndSet(false, true)) {
+                throw new SQLException("Synthetic failure after certificate lifecycle write");
+            }
+        };
+        try {
+            assertLifecycleRejection(() -> certificateLifecycle.apply(command), CertificateLifecycleService.Rejection.UNAVAILABLE);
+        } finally {
+            observer().reset();
+        }
+        assertThat(reached).isTrue();
+        assertThat(certificateHistory.current(initial.binding())).contains(initial);
+        assertThat(count("formal_exam_certificates")).isOne();
+        assertThat(count("formal_certificate_transitions")).isZero();
+        tx.executeWithoutResult(status -> {
+            assertThat(certificateLifecycle.apply(command).outcome()).isNotEqualTo(CertificateLifecycleService.Outcome.STALE);
+            status.setRollbackOnly();
+        });
+        assertThat(certificateHistory.current(initial.binding())).contains(initial);
+        assertThat(count("formal_certificate_transitions")).isZero();
+        assertThat(certificateLifecycle.apply(command).outcome()).isNotEqualTo(CertificateLifecycleService.Outcome.STALE);
+        assertThat(count("formal_certificate_transitions")).isOne();
+    }
+
+    @Test void concurrentCertificateCorrectionsReturnTheSameCommittedTransition() throws Exception {
+        var initial = issuedLifecycleCertificate();
+        var command = projectCertificateCorrection(initial, 2, 7500);
+        var reached = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var pool = Executors.newFixedThreadPool(2);
+        observer().afterSql = (statement, connection) -> {
+            if (statement.contains("INSERT INTO formal_certificate_transitions")) {
+                reached.countDown();
+                awaitAssignmentGate(release);
+            }
+        };
+        try {
+            var first = pool.submit(() -> certificateLifecycle.apply(command));
+            assertThat(reached.await(15, TimeUnit.SECONDS)).isTrue();
+            var second = pool.submit(() -> certificateLifecycle.apply(command));
+            awaitAssignmentLock("attempt_formal_assignment_allowance_guard", second);
+            assertThat(certificateHistory.current(initial.binding())).contains(initial);
+            release.countDown();
+            var committed = first.get(20, TimeUnit.SECONDS);
+            assertThat(committed.outcome()).isEqualTo(CertificateLifecycleService.Outcome.SUPERSEDED);
+            assertThat(second.get(20, TimeUnit.SECONDS)).isEqualTo(committed);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
+        }
+        assertThat(count("formal_certificate_transitions")).isOne();
+        assertThat(count("formal_exam_certificates")).isEqualTo(2);
+    }
+
+    @Test void technicalInvalidationRecoversTheCommittedRevocationAfterLosingTheAcknowledgement() {
+        var initial = issuedLifecycleCertificate();
+        var fact = examSelection.projectVersion(new ResultSelection.Version(UUID.randomUUID(), initial.resultId(),
+                2, ResultSelection.Disposition.TECHNICALLY_INVALID, null));
+        var command = new CertificateLifecycleService.Correction(1, initial.id(), initial.binding(), fact.eventId());
+        correctionAuthority.corrections.add(command);
+        var written = new AtomicBoolean();
+        var lost = new AtomicBoolean();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.contains("INSERT INTO formal_certificate_transitions")) written.set(true);
+        };
+        observer().afterCommit = connection -> {
+            if (written.get() && lost.compareAndSet(false, true)) {
+                throw new SQLException("Synthetic lost certificate commit acknowledgement", "08006");
+            }
+        };
+        try {
+            assertLifecycleRejection(() -> certificateLifecycle.apply(command), CertificateLifecycleService.Rejection.UNAVAILABLE);
+        } finally {
+            observer().reset();
+        }
+        assertThat(lost).isTrue();
+        var committed = certificateHistory.transition(fact.eventId()).orElseThrow().transition();
+        assertThat(committed.outcome()).isEqualTo(CertificateLifecycleService.Outcome.REVOKED);
+        var restarted = applicationContext.getAutowireCapableBeanFactory().createBean(CertificateLifecycleServiceImpl.class);
+        assertThat(restarted.apply(command)).isEqualTo(committed);
+        assertThat(certificateHistory.current(initial.binding())).isEmpty();
+        assertThat(count("formal_certificate_transitions")).isOne();
+        assertThat(count("formal_exam_certificates")).isOne();
+    }
+
+    @Test void certificateMigrationUpgradesARealV229IssuanceRow() throws Exception {
+        var initial = issuedLifecycleCertificate();
+        var tables = List.of("formal_certificate_reason_clarifications", "formal_certificate_transitions",
+                "formal_exam_certificates", "formal_exam_certificate_work");
+        try {
+            executeCertificateMigration("V229__persist_formal_exam_certificate_issuance.sql", tables);
+            sql.update("""
+                    INSERT INTO upgrade_formal_exam_certificates
+                        (id, schema_version, assignment_id, participant_id, publication_id, finalized_at, result_id,
+                         result_version, release_id, release_version, issued_at, certificate_status)
+                    SELECT id, schema_version, assignment_id, participant_id, publication_id, finalized_at, result_id,
+                           result_version, release_id, release_version, issued_at, certificate_status
+                    FROM formal_exam_certificates
+                    """);
+            var issuance = """
+                    SELECT BIN_TO_UUID(id) id, schema_version, BIN_TO_UUID(assignment_id) assignment_id,
+                           BIN_TO_UUID(participant_id) participant_id, BIN_TO_UUID(publication_id) publication_id,
+                           finalized_at, BIN_TO_UUID(result_id) result_id, result_version,
+                           BIN_TO_UUID(release_id) release_id, release_version, issued_at, certificate_status
+                    FROM upgrade_formal_exam_certificates
+                    """;
+            var issued = sql.queryForMap(issuance);
+            executeCertificateMigration("V231__persist_formal_certificate_lifecycle.sql", tables);
+            assertThat(sql.queryForMap(issuance)).isEqualTo(issued);
+            assertThat(sql.queryForObject("SELECT current_slot FROM upgrade_formal_exam_certificates", Integer.class)).isOne();
+            assertThat(sql.queryForObject("SELECT initial_slot FROM upgrade_formal_exam_certificates", Integer.class)).isOne();
+            assertThat(count("upgrade_formal_certificate_transitions")).isZero();
+            assertThatThrownBy(() -> sql.update("""
+                    INSERT INTO upgrade_formal_exam_certificates
+                        (id, schema_version, assignment_id, participant_id, publication_id, finalized_at, result_id,
+                         result_version, release_id, release_version, issued_at, certificate_status)
+                    SELECT UUID_TO_BIN(?), schema_version, assignment_id, participant_id, publication_id,
+                           finalized_at, result_id, result_version, release_id, release_version, issued_at, certificate_status
+                    FROM formal_exam_certificates WHERE id=UUID_TO_BIN(?)
+                    """, UUID.randomUUID().toString(), initial.id().toString()))
+                    .isInstanceOf(org.springframework.dao.DuplicateKeyException.class);
+        } finally {
+            for (String table : tables) sql.execute("DROP TABLE IF EXISTS upgrade_" + table);
+        }
+    }
+
+    private void executeCertificateMigration(String migration, List<String> tables) throws java.io.IOException {
+        var resource = new org.springframework.core.io.ClassPathResource("db/migration/" + migration);
+        var script = resource.getContentAsString(java.nio.charset.StandardCharsets.UTF_8)
+                .replace("CONSTRAINT ", "CONSTRAINT upgrade_");
+        for (String table : tables) script = script.replace(table, "upgrade_" + table);
+        var shadowScript = new org.springframework.core.io.ByteArrayResource(
+                script.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        sql.execute((org.springframework.jdbc.core.ConnectionCallback<Void>) connection -> {
+            org.springframework.jdbc.datasource.init.ScriptUtils.executeSqlScript(connection, shadowScript);
+            return null;
+        });
+    }
+
+    @Test void replacementWaitsForGradedActivityEvidence() {
+        var initial = issuedLifecycleCertificate();
+        var command = projectCertificateCorrection(initial, 2, 7500);
+        var attempt = sql.queryForObject("SELECT BIN_TO_UUID(attempt_id) FROM attempt_automatic_result WHERE id=UUID_TO_BIN(?)",
+                String.class, initial.resultId().toString());
+        sql.update("UPDATE attempt_lifecycle_state SET activity_kind='UNGRADED' WHERE attempt_id=UUID_TO_BIN(?)", attempt);
+        assertLifecycleRejection(() -> certificateLifecycle.apply(command), CertificateLifecycleService.Rejection.NOT_READY);
+        assertThat(certificateHistory.current(initial.binding())).contains(initial);
+        assertThat(count("formal_certificate_transitions")).isZero();
+        sql.update("UPDATE attempt_lifecycle_state SET activity_kind='GRADED' WHERE attempt_id=UUID_TO_BIN(?)", attempt);
+        assertThat(certificateLifecycle.apply(command).outcome()).isEqualTo(CertificateLifecycleService.Outcome.SUPERSEDED);
+    }
+
+    @Test void retainedCertificateLifecycleAndClarificationDoNotRequireHolderLogin() {
+        var initial = issuedLifecycleCertificate();
+        var expiry = formalClose().plusSeconds(60);
+        sql.update("UPDATE formal_exam_certificates SET expires_at=? WHERE id=UUID_TO_BIN(?)",
+                LocalDateTime.ofInstant(expiry, ZoneOffset.UTC), initial.id().toString());
+        sql.update("UPDATE users SET is_deleted=TRUE, is_active=FALSE WHERE user_id=UUID_TO_BIN(?)",
+                initial.binding().participantId().toString());
+        assertThat(certificateHistory.find(initial.id()).orElseThrow().statusAt(expiry.minusSeconds(1)))
+                .isEqualTo(CertificateLifecycleRepository.Status.VALID);
+        assertThat(certificateHistory.find(initial.id()).orElseThrow().statusAt(expiry))
+                .isEqualTo(CertificateLifecycleRepository.Status.EXPIRED);
+
+        var supersede = certificateLifecycle.apply(projectCertificateCorrection(initial, 2, 7500));
+        var replacement = certificateHistory.find(supersede.replacementId()).orElseThrow();
+        assertThat(replacement.expiresAt()).isEqualTo(expiry);
+        var withdrawn = projectCertificateCorrection(replacement, 3, 6500);
+        assertThat(certificateLifecycle.apply(withdrawn).outcome()).isEqualTo(CertificateLifecycleService.Outcome.REVOKED);
+        assertThat(certificateHistory.find(initial.id()).orElseThrow().statusAt(expiry))
+                .isEqualTo(CertificateLifecycleRepository.Status.SUPERSEDED);
+        assertThat(certificateHistory.find(replacement.id()).orElseThrow().statusAt(expiry))
+                .isEqualTo(CertificateLifecycleRepository.Status.REVOKED);
+        assertThat(certificateHistory.current(initial.binding())).isEmpty();
+
+        var clarification = new CertificateLifecycleService.Clarification(1, replacement.id(), initial.binding(),
+                withdrawn.resultEventId(), UUID.randomUUID());
+        var reason = CertificateLifecycleService.ReasonCode.NO_LONGER_ELIGIBLE_AFTER_RECALCULATION;
+        assertLifecycleRejection(() -> certificateLifecycle.clarify(clarification), CertificateLifecycleService.Rejection.DENIED);
+        correctionAuthority.clarifications.put(clarification, CertificateLifecycleService.ReasonCode.RESULT_INVALIDATED);
+        assertLifecycleRejection(() -> certificateLifecycle.clarify(clarification), CertificateLifecycleService.Rejection.DENIED);
+        correctionAuthority.clarifications.put(clarification, reason);
+        var reached = new AtomicBoolean();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.contains("INSERT INTO formal_certificate_reason_clarifications")) {
+                reached.set(true);
+                throw new SQLException("Synthetic failure after writing a clarification");
+            }
+        };
+        try {
+            assertLifecycleRejection(() -> certificateLifecycle.clarify(clarification), CertificateLifecycleService.Rejection.UNAVAILABLE);
+        } finally {
+            observer().reset();
+        }
+        assertThat(reached).isTrue();
+        assertThat(certificateHistory.clarification(withdrawn.resultEventId())).isEmpty();
+        var clarified = certificateLifecycle.clarify(clarification);
+        assertThat(clarified.reason()).isEqualTo(reason);
+        var restarted = applicationContext.getAutowireCapableBeanFactory().createBean(CertificateLifecycleServiceImpl.class);
+        assertThat(restarted.clarify(clarification)).isEqualTo(clarified);
+        assertThat(certificateHistory.transition(withdrawn.resultEventId()).orElseThrow().reason()).isNull();
+        assertThat(certificateHistory.current(initial.binding())).isEmpty();
+        assertThat(count("formal_certificate_reason_clarifications")).isOne();
+        assertThat(count("formal_certificate_transitions")).isEqualTo(2);
+    }
+
+    private CertificateLifecycleRepository.Certificate issuedLifecycleCertificate() {
+        var participant = formalParticipant();
+        var publication = certificateExam(participant, new FormalExamPolicy.CertificateTerms(
+                FormalExamPolicy.CompletionMode.AUTOMATIC_SUCCESS, 3600, false, null, false), false, 1);
+        authenticate(participant.name());
+        var start = randomStarts().startFormalExam(assignmentCommand(publication, "certificate-lifecycle"), true);
+        var grade = gradeFormal(start, 16);
+        SecurityContextHolder.clearContext();
+        releaseFormalGrade(publication, grade);
+        var snapshot = publication.captured().snapshot();
+        return certificateHistory.current(new CertificateLifecycleService.Binding(snapshot.assignmentId(), snapshot.id(),
+                participant.id(), snapshot.scope())).orElseThrow();
+    }
+
+    private CertificateLifecycleService.Correction projectCertificateCorrection(
+            CertificateLifecycleRepository.Certificate certificate, long version, int score) {
+        var fact = examSelection.projectVersion(new ResultSelection.Version(UUID.randomUUID(), certificate.resultId(),
+                version, ResultSelection.Disposition.RELEASED, score));
+        var command = new CertificateLifecycleService.Correction(1, certificate.id(), certificate.binding(), fact.eventId());
+        correctionAuthority.corrections.add(command);
+        return command;
+    }
+
+    private static void assertLifecycleRejection(Runnable call, CertificateLifecycleService.Rejection reason) {
+        assertThatThrownBy(call::run).isInstanceOfSatisfying(CertificateLifecycleService.Rejected.class,
+                failure -> assertThat(failure.reason()).isEqualTo(reason));
     }
 
     @Test void rosteredLearnerResumesCapturedExamAfterRepublicationAndRevokeThenSeesOnlyReleasedScore() {

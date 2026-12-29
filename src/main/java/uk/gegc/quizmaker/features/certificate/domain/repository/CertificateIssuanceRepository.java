@@ -11,6 +11,7 @@ import uk.gegc.quizmaker.features.certificate.application.CertificateIssuanceSer
 import uk.gegc.quizmaker.features.result.domain.model.ResultRelease;
 
 public interface CertificateIssuanceRepository {
+    void insertReplacement(UUID id, Proof proof, Instant issuedAt, UUID predecessorId, Instant expiresAt);
     boolean enqueue(ResultRelease release);
     List<Cursor> due(Instant now, int limit, Cursor after);
     Optional<Candidate> dueCandidate(UUID releaseId, Instant now);

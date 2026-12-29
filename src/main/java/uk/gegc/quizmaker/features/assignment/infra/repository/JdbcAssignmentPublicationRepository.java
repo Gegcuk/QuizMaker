@@ -140,6 +140,20 @@ public class JdbcAssignmentPublicationRepository implements AssignmentPublicatio
                 ids(id).addValue("assignment",assignmentId.toString()), (rs,row) -> readSnapshot(rs, assignmentId, id, status))
                 .stream().findFirst());
     }
+
+    @Override public Optional<RetainedFormalPublication> retainedFormalPublication(UUID assignmentId, UUID publicationId) {
+        return safe(() -> sql.query("""
+                SELECT version, scope_kind, organization_id, quiz_revision_id, formal_exam, closes_at
+                FROM assignment_versions
+                WHERE assignment_id=UUID_TO_BIN(:assignment) AND id=UUID_TO_BIN(:id)
+                    AND status='PUBLISHED' AND formal_exam IS NOT NULL
+                """, ids(publicationId).addValue("assignment", PrivateSqlText.of(assignmentId.toString())), (row, n) ->
+                new RetainedFormalPublication(publicationId, row.getInt("version"),
+                        new Scope(ScopeKind.valueOf(row.getString("scope_kind")), uuid(row, "organization_id")),
+                        uuid(row, "quiz_revision_id"), json(row.getString("formal_exam"), new TypeReference<FormalExamPolicy>() {}),
+                        instant(row, "closes_at"))).stream().findFirst());
+    }
+
     private Captured readSnapshot(ResultSet rs, UUID assignmentId, UUID id, Status status) throws SQLException {
         try {
             var audience = new Audience(rs.getInt("audience_schema_version"), AudienceKind.valueOf(rs.getString("audience_kind")),

@@ -7,6 +7,7 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
@@ -96,18 +97,30 @@ public class JdbcCertificateIssuanceRepository implements CertificateIssuanceRep
     }
 
     @Override public void insert(UUID id, Proof proof, Instant issuedAt) {
+        insertCertificate(id, proof, issuedAt, null, null);
+    }
+
+    @Override public void insertReplacement(UUID id, Proof proof, Instant issuedAt, UUID predecessorId, Instant expiresAt) {
+        insertCertificate(id, proof, issuedAt, Objects.requireNonNull(predecessorId), expiresAt);
+    }
+
+    private void insertCertificate(UUID id, Proof proof, Instant issuedAt, UUID predecessorId, Instant expiresAt) {
+        var parameters = new MapSqlParameterSource()
+                .addValue("id", key(id)).addValue("assignment", key(proof.assignmentId()))
+                .addValue("participant", key(proof.participantId())).addValue("publication", key(proof.publicationId()))
+                .addValue("finalized", local(proof.finalizedAt())).addValue("result", key(proof.resultId()))
+                .addValue("resultVersion", proof.resultVersion()).addValue("release", key(proof.releaseId()))
+                .addValue("releaseVersion", proof.releaseVersion()).addValue("issued", local(issuedAt))
+                .addValue("predecessor", predecessorId == null ? null : key(predecessorId))
+                .addValue("expiry", expiresAt == null ? null : local(expiresAt));
         sql.update("""
                 INSERT INTO formal_exam_certificates (id, schema_version, assignment_id, participant_id,
                     publication_id, finalized_at, result_id, result_version, release_id, release_version,
-                    issued_at, certificate_status)
+                    issued_at, certificate_status, predecessor_id, expires_at)
                 VALUES (UUID_TO_BIN(:id), 1, UUID_TO_BIN(:assignment), UUID_TO_BIN(:participant),
                     UUID_TO_BIN(:publication), :finalized, UUID_TO_BIN(:result), :resultVersion,
-                    UUID_TO_BIN(:release), :releaseVersion, :issued, 'ISSUED')
-                """, Map.ofEntries(Map.entry("id", key(id)), Map.entry("assignment", key(proof.assignmentId())),
-                Map.entry("participant", key(proof.participantId())), Map.entry("publication", key(proof.publicationId())),
-                Map.entry("finalized", local(proof.finalizedAt())), Map.entry("result", key(proof.resultId())),
-                Map.entry("resultVersion", proof.resultVersion()), Map.entry("release", key(proof.releaseId())),
-                Map.entry("releaseVersion", proof.releaseVersion()), Map.entry("issued", local(issuedAt))));
+                    UUID_TO_BIN(:release), :releaseVersion, :issued, 'ISSUED', UUID_TO_BIN(:predecessor), :expiry)
+                """, parameters);
     }
 
     @Override public void defer(UUID releaseId, Instant dueAt) {

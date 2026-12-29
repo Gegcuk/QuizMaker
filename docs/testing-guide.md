@@ -1,5 +1,38 @@
 # QuizMaker Testing Guide
 
+## Formal certificate correction lifecycle (#635)
+
+```sh
+python3 -B tools/agent/verify.py test AttemptStartMySqlIntegrationTest ImmediateResultReleaseMySqlIntegrationTest
+```
+
+Issue a certificate through a real formal start, grade and official release on MySQL 8.4.13.
+Commit a newer result version through the result projection, then invoke the internal lifecycle
+consumer as a trusted correction source. A result below the saved passing threshold revokes the
+original. A current eligible corrected result supersedes it with one replacement using the
+initial issuer's finality, release and persistence rules. The original issuance, exact result
+versions and replacement link remain available in history.
+
+Check a stale version, exact replay, changed replay, wrong scope, technical invalidation and
+unavailable graded activity evidence.
+Race duplicate commands on the real entrant guard. Inject failures after closing the old
+certificate, inserting a replacement and writing the transition. Use fresh reads to verify
+rollback, then retry. Simulate a lost commit acknowledgement and recreate the consumer before
+replay. Repeat the lifecycle with a disabled holder and a retained expiry. Check that a verified
+clarification commits once and preserves the original revocation and validity.
+
+V231 preserves V229 issuance rows and the one-initial-certificate guarantee. It allows one
+current certificate per opportunity and retains older rows. The migration check applies the
+production DDL to a V229-shaped table with a real issuance row. When both changes ship, V230
+must be applied before V231 because production Flyway uses ordered migrations. The lifecycle
+uses indexed JDBC reads by certificate, opportunity, result or event key, without loading JPA
+relationships, audience rosters or the holder's profile.
+
+A correction source must supply one authoritative scoped adapter before using this consumer.
+The test adapter supplies source authority only. The certificate writes, result versions and
+release checks are real. Public verification (#558), event production (#837) and notification
+delivery (#800) have separate activation evidence. Invoke this consumer through its application service.
+
 ## Bound guest attempt access (#626)
 
 ```sh
