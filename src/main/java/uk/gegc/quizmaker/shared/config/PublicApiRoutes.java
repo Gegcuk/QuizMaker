@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.shared.config;
 import org.springframework.http.HttpMethod;
 import org.springframework.lang.Nullable;
 import org.springframework.util.AntPathMatcher;
+import uk.gegc.quizmaker.features.attempt.api.GuestCapabilityExchangeController;
 
 import java.util.List;
 
@@ -27,6 +28,7 @@ public final class PublicApiRoutes {
             anyMethod("/api/v1/auth/2fa/setup"),
             anyMethod("/api/v1/auth/2fa/verify"),
             route(HttpMethod.POST, "/api/v1/auth/oauth/exchange"),
+            route(HttpMethod.POST, GuestCapabilityExchangeController.PATH),
             anyMethod("/oauth2/**"),
             anyMethod("/login/oauth2/**"),
             route(HttpMethod.POST, "/api/v1/bug-reports"),

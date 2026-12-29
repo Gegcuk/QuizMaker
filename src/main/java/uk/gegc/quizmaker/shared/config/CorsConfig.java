@@ -6,6 +6,7 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
+import uk.gegc.quizmaker.features.attempt.api.GuestCapabilityExchangeController;
 
 import java.time.Duration;
 import java.util.Arrays;
@@ -84,6 +85,10 @@ public class CorsConfig {
         
         // Apply configuration to all endpoints or just /api/**
         UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
+        var guestExchange = new CorsConfiguration(configuration);
+        guestExchange.setAllowedHeaders(Arrays.asList(allowedHeaders));
+        guestExchange.addAllowedHeader(GuestCapabilityExchangeController.IDEMPOTENCY_KEY);
+        source.registerCorsConfiguration(GuestCapabilityExchangeController.PATH, guestExchange);
         
         // Register for core API endpoints
         source.registerCorsConfiguration("/api/**", configuration);

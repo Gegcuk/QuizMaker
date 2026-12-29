@@ -1,5 +1,30 @@
 # QuizMaker Testing Guide
 
+## Public guest invitation exchange (#801)
+
+```sh
+python3 -B tools/agent/verify.py test GuestCapabilityExchangeOpenApiTest GuestCapabilityMySqlIntegrationTest \
+  ParticipantSubjectResolverTest MySqlAuthRateLimitStoreTest TrustedProxyUtilTest \
+  ShareLinkRateLimitIntegrationTest ShareLinkControllerIntegrationTest OAuthCodeExchangeSecurityTest
+```
+
+The MVC contract covers the opt-in operation in the full and `attempts-v2` specifications
+and API Summary. It checks the web cookie, native response, browser preflight, error
+redaction, denial of mixed identities, and strict JSON rejection before the exchange service.
+The MySQL fixture resolves both HTTP transports through #625 and checks a subsecond cookie
+lifetime against the exact server-side expiry. It exercises a classroom of 25 or more guests,
+both rate dimensions, competing instances at the last IP slot, a reached-write rollback,
+and a committed replay after reconstructing the service. It also checks that the success
+timer advances only after the owning transaction commits.
+Run against disposable MySQL 8.4.13. The limiter and capability paths use indexed JDBC
+statements and introduce no JPA relationship reads.
+
+Alert on a sustained increase in the `unavailable` outcome of
+`quizmaker.attempt.guest.exchange`. The backend operator checks shared rate-store health,
+capability transactions and replica configuration. Protect credential values, IPs and command
+keys in diagnostics. Any user retry after 503 retains the original key and body. Existing
+access uses the normal resolver during a limiter outage.
+
 ## Initial formal-exam certificate issuance (#557)
 
 Use disposable MySQL 8.4.13 and run the certificate, opportunity and result-release scenarios:
