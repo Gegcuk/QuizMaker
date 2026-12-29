@@ -118,6 +118,12 @@ unchanged. The committed correction queues the original release once, and proces
 issues one certificate for the current result version. Replay of the correction has the
 same outcome. V230 adds the nullable blocker to existing work without changing its due time.
 
+For a risk retake with only an early score, a confirmed technical invalidation also makes the
+recorded predecessor's official release eligible for reprocessing. Exercise both event orders
+through the result projection and manual release services. A rollback of the technical
+invalidation leaves no queued work. Both committed orders issue once for the same released
+predecessor after the worker checks current selection, finality and eligibility.
+
 An ordinary retake's release can wake issuance for a previously selected result. The worker
 checks the stored activity kind of both results when they differ. The MySQL test injects a
 failure at the selected result's classification read and verifies that retry issues exactly

@@ -2220,6 +2220,71 @@ class AttemptStartMySqlIntegrationTest {
         assertThat(count("formal_exam_certificate_work")).isZero();
     }
 
+    @ParameterizedTest @ValueSource(booleans = {true, false})
+    void certificateIssuesAfterTechnicalRiskInvalidationInEitherReleaseOrder(boolean invalidationFirst) {
+        var participant = formalParticipant();
+        var organization = new Scope(ScopeKind.ORGANIZATION, UUID.randomUUID());
+        var roster = List.of(participant.id());
+        var terms = new FormalExamPolicy.CertificateTerms(FormalExamPolicy.CompletionMode.LEARNER_CHOICE,
+                7200, true, null, false);
+        var publication = publishFormalDraft(formalDraft(formalBooleanBank(), roster, 3, 0, null, organization,
+                new Capacity(null, null), true, terms, ReleaseConfiguration.Trigger.MANUAL), roster);
+        sql.update("""
+                INSERT INTO formal_manual_release_test_grant VALUES (UUID_TO_BIN(?), UUID_TO_BIN(?), UUID_TO_BIN(?))
+                """, publication.captured().snapshot().id().toString(), ownerId.toString(), organization.organizationId().toString());
+        authenticate(participant.name());
+        var initial = assignmentCommand(publication, "certificate-before-risk-invalidation");
+        var predecessor = gradeFormal(randomStarts().startFormalExam(initial, true), 16);
+        var offer = examOpportunities.offerRisk(initial.publication());
+        assertThat(offer.currentScoreBasisPoints()).isEqualTo(8_000);
+        var risk = new AttemptStartService.AssignmentCommand(initial.version(), initial.publication(),
+                CommandReceipt.Key.from("certificate-risk-invalidation"), offer.riskOffer().id());
+        var retake = gradeFormal(randomStarts().startFormalExam(risk, true), 12);
+        assertThat(examOpportunities.read(initial.publication()).currentScoreBasisPoints()).isEqualTo(6_000);
+
+        clock.at(formalClose());
+        examSelection.projectVersion(new uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Version(
+                UUID.randomUUID(), retake.id(), 2,
+                uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Disposition.INVALID, null));
+        var technical = new uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Version(
+                UUID.randomUUID(), retake.id(), 3,
+                uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Disposition.TECHNICALLY_INVALID, null);
+        if (invalidationFirst) {
+            examSelection.projectVersion(technical);
+            assertThat(count("formal_exam_certificate_work")).isZero();
+            assertThat(count("formal_exam_certificates")).isZero();
+        }
+
+        authenticate(username);
+        var publish = new uk.gegc.quizmaker.features.result.application.ManualResultReleaseService.Command(
+                predecessor.submissionId(), predecessor.id(), UUID.randomUUID());
+        var released = manualRelease.release(publish).release();
+        if (!invalidationFirst) {
+            assertThat(count("formal_exam_certificates")).isZero();
+            assertThat(count("formal_exam_certificate_work")).isZero();
+            tx.executeWithoutResult(status -> {
+                examSelection.projectVersion(technical);
+                assertThat(count("formal_exam_certificate_work")).isOne();
+                status.setRollbackOnly();
+            });
+            assertThat(count("formal_exam_certificate_work")).isZero();
+            examSelection.projectVersion(technical);
+            assertThat(sql.queryForList("SELECT BIN_TO_UUID(release_id) FROM formal_exam_certificate_work", String.class))
+                    .containsExactly(released.id().toString());
+        }
+        assertThat(examSelection.projectVersion(technical)).isEqualTo(technical);
+        assertThat(manualRelease.release(publish).replayed()).isTrue();
+        certificates.runBatch(10, null);
+        certificates.runBatch(10, null);
+        assertThat(sql.queryForList("SELECT BIN_TO_UUID(result_id) FROM attempt_result_release", String.class))
+                .containsExactly(predecessor.id().toString());
+        assertThat(sql.queryForList("SELECT BIN_TO_UUID(release_id) FROM formal_exam_certificates", String.class))
+                .containsExactly(released.id().toString());
+        assertThat(sql.queryForList("SELECT BIN_TO_UUID(result_id) FROM formal_exam_certificates", String.class))
+                .containsExactly(predecessor.id().toString());
+        assertThat(count("formal_exam_certificate_work")).isZero();
+    }
+
     @ParameterizedTest @ValueSource(strings = {
             "SELECT l.lifecycle_version, l.activity_kind", "INSERT INTO formal_exam_certificates"
     })

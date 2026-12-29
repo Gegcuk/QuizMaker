@@ -58,13 +58,28 @@ public class JdbcCertificateIssuanceRepository implements CertificateIssuanceRep
     @Override public void enqueueUpdatedResult(UUID resultId) {
         // The update owns a result selection lock, like the release writer. Do not lock the
         // opportunity here; issuance takes that lock before it reads current selection.
-        sql.query("SELECT BIN_TO_UUID(r.id) release_id, r.released_at " + RELEASE_SCOPE + """
-                WHERE r.result_id=UUID_TO_BIN(:result) AND r.schema_version=1
+        sql.query("""
+                WITH affected_results (result_id) AS (
+                    SELECT UUID_TO_BIN(:result)
+                    UNION DISTINCT
+                    SELECT risk.predecessor_id
+                    FROM result_selection_entry retake
+                    JOIN result_selection_risk risk ON risk.attempt_id=retake.attempt_id AND risk.scope_id=retake.scope_id
+                    JOIN result_selection_entry predecessor ON predecessor.result_id=risk.predecessor_id
+                        AND predecessor.scope_id=risk.scope_id AND predecessor.disposition='RELEASED'
+                    WHERE retake.result_id=UUID_TO_BIN(:result) AND retake.disposition='TECHNICALLY_INVALID'
+                      AND risk.settled=TRUE AND risk.cancellation_id IS NULL
+                )
+                SELECT BIN_TO_UUID(r.id) release_id, r.released_at
+                """ + RELEASE_SCOPE + """
+                JOIN affected_results affected ON affected.result_id=r.result_id
+                WHERE r.schema_version=1
                   AND NOT EXISTS (SELECT 1 FROM formal_exam_certificates c
                                   WHERE c.assignment_id=o.assignment_id AND c.participant_id=o.participant_id)
+                ORDER BY r.id
                 """, Map.of("result", key(resultId)), (row, index) ->
                 new Cursor(time(row, "released_at"), id(row, "release_id")))
-                .stream().findFirst().ifPresent(release -> enqueue(release.releaseId(), release.dueAt()));
+                .forEach(release -> enqueue(release.releaseId(), release.dueAt()));
     }
 
     private void enqueue(UUID releaseId, Instant releasedAt) {
