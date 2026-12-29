@@ -11,6 +11,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycl
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.retake.RetakeEligibility.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException;
+import uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException.AssignmentClassificationUnavailable;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptAllowanceRepository;
 import uk.gegc.quizmaker.features.attempt.infra.policy.CanonicalPolicyFormat;
 import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStartException.Reason.*;
@@ -224,9 +225,13 @@ public class JdbcAttemptAllowanceRepository implements AttemptAllowanceRepositor
                 LEFT JOIN attempt_lifecycle_state l ON l.attempt_id=b.attempt_id
                 WHERE b.assignment_id=:assignment AND b.formal_participant_id=:user
                 """, args, (r, i) -> {
-            require(r.getInt("lifecycle_version") == 1 && "GRADED".equals(r.getString("activity_kind"))
-                    && "FORMAL_EXAM".equals(r.getString("preset_id")) && r.getInt("preset_version") == 1,
-                    ELIGIBILITY_UNAVAILABLE);
+            boolean knownLifecycle = r.getInt("lifecycle_version") == 1;
+            String activity = r.getString("activity_kind");
+            if (!knownLifecycle || !"GRADED".equals(activity)) {
+                throw new AssignmentClassificationUnavailable(uuid(r.getBytes("attempt_id")),
+                        knownLifecycle && "UNGRADED".equals(activity));
+            }
+            require("FORMAL_EXAM".equals(r.getString("preset_id")) && r.getInt("preset_version") == 1, ELIGIBILITY_UNAVAILABLE);
             require(policy.maximumAttempts().toString().equals(r.getString("maximum_attempts"))
                     && Long.toString(policy.cooldown().getSeconds()).equals(r.getString("cooldown_seconds")),
                     ALLOWANCE_CONFLICT);

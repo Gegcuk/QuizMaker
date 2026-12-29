@@ -1960,7 +1960,7 @@ class AttemptStartMySqlIntegrationTest {
     }
 
     @ParameterizedTest @ValueSource(booleans = {false, true})
-    void certificateExcludesUngradedOrMissingAttemptEvidenceOnDeliveryAndReplay(boolean missingEvidence) {
+    void certificateWaitsForRestoredActivityEvidenceWithoutReplayingRelease(boolean missingEvidence) {
         var participant = formalParticipant();
         var due = formalClose().plusSeconds(60);
         var revision = formalBooleanBank();
@@ -1976,9 +1976,9 @@ class AttemptStartMySqlIntegrationTest {
         releaseFormalGrade(disputed, disputedGrade);
         assertThat(count("formal_exam_certificates")).isOne();
         assertThat(count("formal_exam_certificate_work")).isOne();
-        var release = scheduledRelease.execute(disputedGrade.submissionId()).release();
-
         // Exercise inconsistent restored evidence after a genuine result and release have committed.
+        var retained = sql.queryForMap("SELECT * FROM attempt_lifecycle_state WHERE attempt_id=UUID_TO_BIN(?)",
+                disputedGrade.attemptId().toString());
         if (missingEvidence) removeCertificateAttemptLifecycle(disputedGrade.attemptId());
         else markCertificateAttemptUngraded(disputedGrade.attemptId());
 
@@ -1987,16 +1987,103 @@ class AttemptStartMySqlIntegrationTest {
         clock.at(due);
         certificates.runBatch(10, null);
         assertThat(certificateOutcomeCount(outcome)).isEqualTo(excludedBefore + 1);
-        assertThat(count("formal_exam_certificate_work")).isZero();
+        assertThat(sql.queryForList("SELECT BIN_TO_UUID(blocked_attempt_id) FROM formal_exam_certificate_work", String.class))
+                .containsExactly(disputedGrade.attemptId().toString());
 
-        var event = new uk.gegc.quizmaker.features.result.application.FormalResultReleased(release);
-        tx.executeWithoutResult(status -> applicationContext.publishEvent(event));
-        assertThat(certificateOutcomeCount(outcome)).isEqualTo(excludedBefore + 2);
-        assertThat(count("formal_exam_certificate_work")).isZero();
+        certificates.runBatch(10, null);
+        assertThat(certificateOutcomeCount(outcome)).isEqualTo(excludedBefore + 1);
         assertThat(sql.queryForList("SELECT BIN_TO_UUID(result_id) FROM formal_exam_certificates", String.class))
                 .containsExactly(validGrade.id().toString());
+
+        if (missingEvidence) {
+            assertThat(new NamedParameterJdbcTemplate(sql).update("""
+                    INSERT INTO attempt_lifecycle_state (attempt_id, lifecycle_version, row_version, execution_state,
+                        answer_collection_state, created_at, updated_at, started_at, submitted_at, activity_kind)
+                    VALUES (:attempt_id,:lifecycle_version,:row_version,:execution_state,
+                        :answer_collection_state,:created_at,:updated_at,:started_at,:submitted_at,:activity_kind)
+                    """, retained)).isOne();
+        } else {
+            restoreCertificateAttemptGraded(disputedGrade.attemptId());
+        }
+        certificates.runBatch(10, null);
+        certificates.runBatch(10, null);
+        assertThat(sql.queryForList("SELECT BIN_TO_UUID(result_id) FROM formal_exam_certificates", String.class))
+                .containsExactlyInAnyOrder(validGrade.id().toString(), disputedGrade.id().toString());
+        assertThat(count("formal_exam_certificate_work")).isZero();
         assertThat(count("attempt_automatic_result")).isEqualTo(2);
         assertThat(count("attempt_result_release")).isEqualTo(2);
+    }
+
+    @Test void correctedReleasedResultQueuesInitialCertificateAtomically() {
+        var participant = formalParticipant();
+        var publication = certificateExam(participant, new FormalExamPolicy.CertificateTerms(
+                FormalExamPolicy.CompletionMode.AUTOMATIC_SUCCESS, 3600, false, null, false), false, 1);
+        authenticate(participant.name());
+        var first = gradeFormal(randomStarts().startFormalExam(assignmentCommand(publication, "certificate-score-correction"), true), 12);
+        releaseFormalGrade(publication, first);
+        assertThat(count("formal_exam_certificates")).isZero();
+        assertThat(count("formal_exam_certificate_work")).isZero();
+
+        var corrected = new uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Version(
+                UUID.randomUUID(), first.id(), 2,
+                uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Disposition.RELEASED, 8_000);
+        tx.executeWithoutResult(status -> {
+            examSelection.projectVersion(corrected);
+            assertThat(count("formal_exam_certificate_work")).isOne();
+            assertThat(count("formal_exam_certificates")).isZero();
+            status.setRollbackOnly();
+        });
+        assertThat(count("formal_exam_certificate_work")).isZero();
+        assertThat(count("result_selection_version")).isOne();
+
+        assertThat(examSelection.projectVersion(corrected)).isEqualTo(corrected);
+        assertThat(examSelection.projectVersion(corrected)).isEqualTo(corrected);
+        assertThat(count("formal_exam_certificate_work")).isOne();
+        certificates.runBatch(10, null);
+        assertThat(examSelection.projectVersion(corrected)).isEqualTo(corrected);
+        certificates.runBatch(10, null);
+        assertThat(sql.queryForList("SELECT BIN_TO_UUID(result_id) FROM formal_exam_certificates", String.class))
+                .containsExactly(first.id().toString());
+        assertThat(sql.queryForObject("SELECT result_version FROM formal_exam_certificates", Long.class)).isEqualTo(2L);
+        assertThat(count("formal_exam_certificate_work")).isZero();
+        assertThat(count("attempt_result_release")).isOne();
+    }
+
+    @Test void conflictingPredecessorParksBothReleasesAndRecoveryKeepsPageProgress() {
+        var participant = formalParticipant();
+        var due = formalClose().plusSeconds(60);
+        var publication = certificateExam(participant, new FormalExamPolicy.CertificateTerms(
+                FormalExamPolicy.CompletionMode.LEARNER_CHOICE, 7200, false, due, false), false, 3);
+        authenticate(participant.name());
+        var predecessor = gradeFormal(randomStarts().startFormalExam(
+                assignmentCommand(publication, "certificate-conflicting-predecessor"), true), 16);
+        var retake = gradeFormal(randomStarts().startFormalExam(
+                assignmentCommand(publication, "certificate-after-conflicting-predecessor"), true), 12);
+        releaseFormalGrade(publication, predecessor);
+        releaseFormalGrade(publication, retake);
+        markCertificateAttemptUngraded(predecessor.attemptId());
+        clock.at(due);
+
+        double unavailable = certificateOutcomeCount("unavailable");
+        double excluded = certificateOutcomeCount("excluded_ungraded");
+        for (int pass = 0; pass < 3; pass++) {
+            var first = certificates.runBatch(1, null);
+            assertThat(first).isNotNull();
+            var second = certificates.runBatch(1, first);
+            assertThat(second).isNotNull().isNotEqualTo(first);
+            assertThat(certificates.runBatch(1, second)).isNull();
+        }
+        assertThat(certificateOutcomeCount("excluded_ungraded")).isEqualTo(excluded + 2);
+        assertThat(certificateOutcomeCount("unavailable")).isEqualTo(unavailable);
+        assertThat(sql.queryForList("SELECT BIN_TO_UUID(blocked_attempt_id) FROM formal_exam_certificate_work", String.class))
+                .containsExactly(predecessor.attemptId().toString(), predecessor.attemptId().toString());
+        assertThat(count("formal_exam_certificates")).isZero();
+
+        restoreCertificateAttemptGraded(predecessor.attemptId());
+        certificates.runBatch(10, null);
+        assertThat(sql.queryForList("SELECT BIN_TO_UUID(result_id) FROM formal_exam_certificates", String.class))
+                .containsExactly(predecessor.id().toString());
+        assertThat(count("formal_exam_certificate_work")).isZero();
     }
 
     @Test void certificateChecksSelectedPredecessorWhenGradedRetakeWakesIssuance() {
@@ -2043,6 +2130,12 @@ class AttemptStartMySqlIntegrationTest {
     private void markCertificateAttemptUngraded(UUID attemptId) {
         assertThat(sql.update("""
                 UPDATE attempt_lifecycle_state SET activity_kind='UNGRADED' WHERE attempt_id=UUID_TO_BIN(?)
+                """, attemptId.toString())).isOne();
+    }
+
+    private void restoreCertificateAttemptGraded(UUID attemptId) {
+        assertThat(sql.update("""
+                UPDATE attempt_lifecycle_state SET activity_kind='GRADED' WHERE attempt_id=UUID_TO_BIN(?)
                 """, attemptId.toString())).isOne();
     }
 

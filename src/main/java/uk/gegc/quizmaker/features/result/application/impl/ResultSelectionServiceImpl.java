@@ -12,6 +12,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Supplier;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.dao.PessimisticLockingFailureException;
 import org.springframework.stereotype.Service;
@@ -25,6 +26,7 @@ import uk.gegc.quizmaker.features.result.application.CapturedResultRelease;
 import uk.gegc.quizmaker.features.result.domain.model.ResultReleaseException;
 import uk.gegc.quizmaker.features.result.domain.repository.ResultReleaseRepository;
 import uk.gegc.quizmaker.features.result.application.ResultSelectionService;
+import uk.gegc.quizmaker.features.result.application.ResultSelectionVersionApplied;
 import uk.gegc.quizmaker.features.result.domain.model.ResultSelection.*;
 import uk.gegc.quizmaker.features.result.domain.repository.ResultSelectionRepository;
 import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
@@ -46,10 +48,12 @@ public class ResultSelectionServiceImpl implements ResultSelectionService {
     private final PlatformTransactionManager manager;
     private final TransactionTemplate transaction;
     private final MeterRegistry metrics;
+    private final ApplicationEventPublisher events;
 
     public ResultSelectionServiceImpl(ResultSelectionRepository results, ResultReleaseRepository releases,
                                       AttemptLifecycleService lifecycle, Clock clock,
-                                      PlatformTransactionManager manager, MeterRegistry metrics) {
+                                      PlatformTransactionManager manager, MeterRegistry metrics,
+                                      ApplicationEventPublisher events) {
         this.results = results;
         this.releases = releases;
         this.lifecycle = lifecycle;
@@ -57,6 +61,7 @@ public class ResultSelectionServiceImpl implements ResultSelectionService {
         this.manager = manager;
         this.transaction = AttemptTransactions.readCommitted(manager);
         this.metrics = metrics;
+        this.events = events;
     }
 
     @Override public Location projectReleased(UUID resultId) {
@@ -195,6 +200,9 @@ public class ResultSelectionServiceImpl implements ResultSelectionService {
             }
             require(results.version(version.resultId(), version.number()).isEmpty(), CONFLICT);
             boolean applied = results.insertVersion(version);
+            if (applied && location.scope().contextKind() == ContextKind.ASSIGNMENT) {
+                events.publishEvent(new ResultSelectionVersionApplied(version.resultId()));
+            }
             committed("version", applied ? "applied" : "stale");
             return version;
         });

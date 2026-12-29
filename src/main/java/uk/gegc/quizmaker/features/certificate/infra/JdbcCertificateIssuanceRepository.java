@@ -32,6 +32,9 @@ public class JdbcCertificateIssuanceRepository implements CertificateIssuanceRep
             JOIN formal_exam_opportunities o ON o.assignment_id=b.assignment_id
                  AND o.participant_id=b.formal_participant_id AND o.publication_id=b.assignment_version_id
             """;
+    private static final String ACTIVITY_READY = """
+            (w.blocked_attempt_id IS NULL OR (restored.lifecycle_version=1 AND BINARY restored.activity_kind='GRADED'))
+            """;
     private final NamedParameterJdbcTemplate sql;
 
     public JdbcCertificateIssuanceRepository(NamedParameterJdbcTemplate sql) {
@@ -40,7 +43,7 @@ public class JdbcCertificateIssuanceRepository implements CertificateIssuanceRep
 
     @Override public boolean enqueue(ResultRelease release) {
         var parameters = Map.of("release", key(release.id()), "result", key(release.resultId()),
-                "due", local(release.releasedAt()), "version", release.version());
+                "version", release.version());
         // The release writer already owns result locks. Inspect scope without taking an
         // opportunity lock, which belongs to the issuer's separate transaction.
         var eligibleScope = sql.query("SELECT 1 " + RELEASE_SCOPE + """
@@ -48,15 +51,31 @@ public class JdbcCertificateIssuanceRepository implements CertificateIssuanceRep
                     AND r.schema_version=:version
                 """, parameters, (row, index) -> true);
         if (eligibleScope.isEmpty()) return false;
+        enqueue(release.id(), release.releasedAt());
+        return true;
+    }
+
+    @Override public void enqueueUpdatedResult(UUID resultId) {
+        // The update owns a result selection lock, like the release writer. Do not lock the
+        // opportunity here; issuance takes that lock before it reads current selection.
+        sql.query("SELECT BIN_TO_UUID(r.id) release_id, r.released_at " + RELEASE_SCOPE + """
+                WHERE r.result_id=UUID_TO_BIN(:result) AND r.schema_version=1
+                  AND NOT EXISTS (SELECT 1 FROM formal_exam_certificates c
+                                  WHERE c.assignment_id=o.assignment_id AND c.participant_id=o.participant_id)
+                """, Map.of("result", key(resultId)), (row, index) ->
+                new Cursor(time(row, "released_at"), id(row, "release_id")))
+                .stream().findFirst().ifPresent(release -> enqueue(release.releaseId(), release.dueAt()));
+    }
+
+    private void enqueue(UUID releaseId, Instant releasedAt) {
         sql.update("""
                 INSERT INTO formal_exam_certificate_work (release_id, due_at)
                 VALUES (UUID_TO_BIN(:release), :due)
                 ON DUPLICATE KEY UPDATE due_at=formal_exam_certificate_work.due_at
-                """, parameters);
-        return true;
+                """, Map.of("release", key(releaseId), "due", local(releasedAt)));
     }
 
-    @Override public List<Cursor> due(Instant now, int limit, Cursor after) {
+    @Override public List<WorkItem> due(Instant now, int limit, Cursor after) {
         var parameters = new MapSqlParameterSource("now", local(now)).addValue("limit", limit);
         String cursor = "";
         if (after != null) {
@@ -65,11 +84,19 @@ public class JdbcCertificateIssuanceRepository implements CertificateIssuanceRep
                     """;
             parameters.addValue("after", local(after.dueAt())).addValue("afterId", key(after.releaseId()));
         }
+        // Page before checking blockers so even a page of unresolved rows advances the cursor.
         return sql.query("""
-                SELECT BIN_TO_UUID(release_id) release_id, due_at FROM formal_exam_certificate_work
-                WHERE due_at<=:now
-                """ + cursor + " ORDER BY due_at, release_id LIMIT :limit", parameters,
-                (row, index) -> new Cursor(time(row, "due_at"), id(row, "release_id")));
+                SELECT BIN_TO_UUID(w.release_id) release_id, w.due_at, %s runnable
+                FROM (
+                    SELECT release_id, due_at, blocked_attempt_id FROM formal_exam_certificate_work
+                    WHERE due_at<=:now %s
+                    ORDER BY due_at, release_id LIMIT :limit
+                ) w
+                LEFT JOIN attempt_lifecycle_state restored ON restored.attempt_id=w.blocked_attempt_id
+                ORDER BY w.due_at, w.release_id
+                """.formatted(ACTIVITY_READY, cursor), parameters,
+                (row, index) -> new WorkItem(new Cursor(time(row, "due_at"), id(row, "release_id")),
+                        row.getBoolean("runnable")));
     }
 
     @Override public Optional<Candidate> dueCandidate(UUID releaseId, Instant now) {
@@ -82,31 +109,36 @@ public class JdbcCertificateIssuanceRepository implements CertificateIssuanceRep
                 JOIN assignment_versions v ON v.id=o.publication_id AND v.assignment_id=o.assignment_id
                 JOIN attempt_participant_subject s ON s.attempt_id=b.attempt_id AND s.user_id=o.participant_id
                     AND s.schema_version=1 AND BINARY s.subject_type='AUTHENTICATED_USER'
+                LEFT JOIN attempt_lifecycle_state restored ON restored.attempt_id=w.blocked_attempt_id
                 WHERE r.id=UUID_TO_BIN(:release) AND r.schema_version=1 AND w.due_at<=:now
-                """, Map.of("release", key(releaseId), "now", local(now)), (row, index) -> new Candidate(
+                  AND
+                """ + ACTIVITY_READY, Map.of("release", key(releaseId), "now", local(now)), (row, index) -> new Candidate(
                 new Reference(id(row, "assignment_id"), id(row, "publication_id"), row.getInt("publication_number")),
                 AttemptSubject.authenticated(id(row, "attempt_id"), id(row, "participant_id")), id(row, "result_id")))
                 .stream().findFirst();
     }
 
-    @Override public ResultActivity resultActivity(UUID resultId) {
+    @Override public Optional<ClassifiedAttempt> resultActivity(UUID resultId) {
         return sql.query("""
-                SELECT l.lifecycle_version, l.activity_kind
+                SELECT l.lifecycle_version, l.activity_kind, BIN_TO_UUID(g.attempt_id) attempt_id
                 FROM attempt_automatic_result g
-                JOIN attempt_lifecycle_state l ON l.attempt_id=g.attempt_id
+                LEFT JOIN attempt_lifecycle_state l ON l.attempt_id=g.attempt_id
                 WHERE g.id=UUID_TO_BIN(:result)
-                """, Map.of("result", key(resultId)), (row, index) -> {
-            try {
-                return switch (ActivityContract.classify(row.getObject("lifecycle_version", Integer.class),
-                        row.getString("activity_kind"))) {
-                    case GRADED -> ResultActivity.GRADED;
-                    case UNGRADED -> ResultActivity.UNGRADED;
-                    case LEGACY -> ResultActivity.UNKNOWN;
-                };
-            } catch (ActivityContractException invalidEvidence) {
-                return ResultActivity.UNKNOWN;
-            }
-        }).stream().findFirst().orElse(ResultActivity.UNKNOWN);
+                """, Map.of("result", key(resultId)), (row, index) -> new ClassifiedAttempt(id(row, "attempt_id"),
+                classify(row.getObject("lifecycle_version", Integer.class), row.getString("activity_kind"))))
+                .stream().findFirst();
+    }
+
+    private static ResultActivity classify(Integer version, String activity) {
+        try {
+            return switch (ActivityContract.classify(version, activity)) {
+                case GRADED -> ResultActivity.GRADED;
+                case UNGRADED -> ResultActivity.UNGRADED;
+                case LEGACY -> ResultActivity.UNKNOWN;
+            };
+        } catch (ActivityContractException invalidEvidence) {
+            return ResultActivity.UNKNOWN;
+        }
     }
 
     @Override public boolean exists(UUID assignmentId, UUID participantId) {
@@ -134,8 +166,17 @@ public class JdbcCertificateIssuanceRepository implements CertificateIssuanceRep
 
     @Override public void defer(UUID releaseId, Instant dueAt) {
         sql.update("""
-                UPDATE formal_exam_certificate_work SET due_at=:due WHERE release_id=UUID_TO_BIN(:release)
+                UPDATE formal_exam_certificate_work SET due_at=:due, blocked_attempt_id=NULL
+                WHERE release_id=UUID_TO_BIN(:release)
                 """, Map.of("due", local(dueAt), "release", key(releaseId)));
+    }
+
+    @Override public boolean waitForActivity(UUID releaseId, UUID attemptId) {
+        return sql.update("""
+                UPDATE formal_exam_certificate_work SET blocked_attempt_id=UUID_TO_BIN(:attempt)
+                WHERE release_id=UUID_TO_BIN(:release)
+                  AND NOT (blocked_attempt_id <=> UUID_TO_BIN(:attempt))
+                """, Map.of("attempt", key(attemptId), "release", key(releaseId))) == 1;
     }
 
     @Override public void complete(UUID releaseId) {

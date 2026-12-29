@@ -106,8 +106,17 @@ python3 -B tools/agent/verify.py test AttemptStartMySqlIntegrationTest AttemptSu
 Check that both ungraded response-retention modes can complete and replay without creating a
 numeric result, release, certificate or issuance work. The issuer fixtures commit real formal
 results and releases, then simulate ungraded or missing attempt evidence in the disposable
-catalog. Processing and redelivery clear the excluded work and preserve the participant's
-separate valid certificate. Outcome metrics use fixed labels and omit identifiers.
+catalog. Excluded work retains the blocking attempt while another valid certificate remains
+available. With a page size of one, the worker advances across blocked work without repeating
+eligibility checks. Restoring the original evidence makes the work runnable through the
+existing scheduler. Outcome metrics use fixed labels and omit identifiers.
+
+Publish a failing examination result and confirm there is no certificate or remaining work.
+Apply a passing result version through the real projection, first in a transaction that
+rolls back and then successfully. The rollback leaves both the grade version and work
+unchanged. The committed correction queues the original release once, and processing
+issues one certificate for the current result version. Replay of the correction has the
+same outcome. V230 adds the nullable blocker to existing work without changing its due time.
 
 An ordinary retake's release can wake issuance for a previously selected result. The worker
 checks the stored activity kind of both results when they differ. The MySQL test injects a
