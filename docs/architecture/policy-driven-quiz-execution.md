@@ -1727,9 +1727,9 @@ ALL_AT_ONCE
 ```
 
 ```text
-ADAPTIVE selection
+ADAPTIVE v1 selection
 + fully precomputed fixed form
-= invalid unless the adaptive policy explicitly precomputes
+= invalid (v1 requires a progressive form)
 ```
 
 ```text
@@ -4412,7 +4412,8 @@ AttemptForm
 
 Every progressive extension is persisted before the item is delivered.
 
-A progressive decision may record:
+This hypothetical v2 example illustrates the shape of a decision. Its topic
+mastery signal falls outside [Adaptive v1](adaptive-execution.md).
 
 ```text
 selectedItem: question-revision-219
@@ -7999,38 +8000,33 @@ vector pins the v1 evidence format. Existing policy snapshots retain their own c
 
 ## Adaptive Execution
 
-Adaptive selection is a progressive-form strategy.
+The [Adaptive v1 contract](adaptive-execution.md) and its
+[six executable scenarios](adaptive-execution.md#executable-examples) define
+the approved behavior for [#685](https://github.com/Gegcuk/QuizMaker/issues/685).
+Adaptive selects from the eligible bank. Branching follows authored edges.
+Both use the [progressive form](#neutral-progressive-append-contract-661).
 
-Inputs may include:
+1. Allow incomplete drafts. Before executable publication prove sufficient
+   distinct questions on every reachable path. Recheck dynamic eligibility at
+   start without consuming an allowance on rejection. Twenty questions in
+   total may still leave a required topic short.
+2. Apply deterministic rules to current-attempt accepted correctness and
+   versioned difficulty and topic metadata. From the fifth accepted answer,
+   stop at or above 8,000 basis points. Stop by item 20. Response time,
+   confidence, Learning history and external models are outside v1.
+3. Use only the author's ordered difficulty reserves after genuine requested
+   level exhaustion. Preserve all other constraints and the captured revision.
+   Commit the decision and any extension before delivery. Review exposes only
+   delivered content within current release rules.
+4. An empty pool cannot establish mastery or a grade. Preserve evidence and
+   isolate unresolved failures. [Q27](decision-register.md#quiz-certificate-followup-approved)
+   requires authorized confirmation of irrecoverability and inability to assess
+   before technical cancellation without a grade or automatic allowance refund.
 
-- previous correctness;
-- response time;
-- answer confidence;
-- topic mastery;
-- question difficulty;
-- prerequisites;
-- current attempt evidence;
-- prior learning state where privacy policy permits it.
-
-Stopping rules may include:
-
-- mastery threshold reached;
-- diagnostic confidence reached;
-- minimum questions completed;
-- maximum questions reached;
-- time exhausted;
-- no eligible questions remain.
-
-Every next-question decision is persisted before delivery.
-
-Initial adaptive execution should use deterministic project-owned rules rather than an opaque external model.
-
-[#685 D25](https://github.com/Gegcuk/QuizMaker/issues/685) approves current-attempt accepted correctness plus versioned difficulty/topic metadata, a minimum of five items, a maximum of twenty, and an 8000-basis-point mastery threshold after the minimum. The [approved Q18 contract](./decision-register.md#adaptive-bank-sufficiency-direction) permits incomplete drafts but requires sufficient distinct eligible questions for every supported selection path to its normal stopping bound before executable publication. Revalidate applicable participant-specific dynamic eligibility before start without partial attempt/allowance on rejection, and provide bounded author diagnostics by level/topic/reserve. Author-configured lower/higher reserve levels and their explicit preference order apply only after genuine requested-level depletion. No global fallback distance/direction/order default is selected. This narrowly refines the former blanket difficulty-fallback prohibition, not other topic/access/exclusion, grading or D25 evidence boundaries. Checking five questions or even twenty globally cannot prove all eligible paths; a non-mastering path may need twenty. The immutable policy/bank basis stays fixed; a later publication cannot repair an active attempt by substitution. The proof algorithm and conformance evidence are [engineering preparation](./open-questions.md#oq-adaptive-sufficiency-proposal). Unexpected integrity/storage/implementation failure remains exceptional. [Q27](./decision-register.md#quiz-certificate-followup-approved) selects technical cancellation without a grade after authorized confirmation of irrecoverability and inability to assess reliably. Saved evidence remains; a new attempt needs separate authorization and no allowance is automatically refunded. Temporary image outage remains Q02; unknown/recoverable states retain integrity/quarantine gates and exact repair preparation.
-
-Adaptive selection must remain distinct from branching:
-
-- adaptive selection chooses a suitable question from an eligible bank;
-- branching follows authored scenario edges.
+The [coverage proof](open-questions.md#oq-adaptive-sufficiency-proposal),
+[recovery integration](open-questions.md#oq-r15) and
+[activation evidence](adaptive-execution.md#delivery-and-verification) belong
+to the implementation issues.
 
 ---
 
