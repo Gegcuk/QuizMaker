@@ -4,6 +4,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.PolicyValidationException;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.StratifiedQuotas;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
@@ -16,7 +17,7 @@ class PolicyPurityTest {
     @Test
     @DisplayName("policy boundary: when the model is inspected then it has no transport persistence or mode-name dependency")
     void compiledPolicyHasNoFrameworkPersistenceOrExternalSystemDependency() throws Exception {
-        var pending = new ArrayDeque<>(List.of(ResolvedAttemptPolicy.class, PolicyValidationException.class,
+        var pending = new ArrayDeque<>(List.of(ResolvedAttemptPolicy.class, StratifiedQuotas.class, PolicyValidationException.class,
                 Class.forName(ResolvedAttemptPolicy.class.getPackageName() + ".PolicyValues")));
         var inspected = new ArrayList<Class<?>>();
         while (!pending.isEmpty()) {

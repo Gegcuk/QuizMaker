@@ -21,9 +21,11 @@ import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPol
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.SelectionPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicyException;
+import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelection;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelectionException;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.StructuredQuestionSelection;
 import uk.gegc.quizmaker.features.attempt.domain.repository.SectionExecutionPolicyRepository;
+import uk.gegc.quizmaker.features.attempt.domain.repository.FixedFormRepository;
 import uk.gegc.quizmaker.features.attempt.domain.repository.StructuredFormRepository;
 import uk.gegc.quizmaker.features.attempt.infra.policy.SectionExecutionPolicyFormat;
 import uk.gegc.quizmaker.features.question.application.QuestionRevisionContractService;
@@ -46,6 +48,7 @@ public class StructuredFormMaterializerImpl implements StructuredFormMaterialize
     private final SectionExecutionPolicyRepository policies;
     private final FormOptionOrderService orders;
     private final StructuredFormRepository layouts;
+    private final FixedFormRepository forms;
     private final MeterRegistry metrics;
     private final TransactionTemplate write;
     private final TransactionTemplate read;
@@ -53,13 +56,14 @@ public class StructuredFormMaterializerImpl implements StructuredFormMaterialize
 
     public StructuredFormMaterializerImpl(QuizRevisionRepository revisions, QuestionRevisionContractService contracts,
                                           SectionExecutionPolicyRepository policies, FormOptionOrderService orders,
-                                          StructuredFormRepository layouts, PlatformTransactionManager manager,
+                                          StructuredFormRepository layouts, FixedFormRepository forms, PlatformTransactionManager manager,
                                           MeterRegistry metrics) {
         this.revisions = revisions;
         this.contracts = contracts;
         this.policies = policies;
         this.orders = orders;
         this.layouts = layouts;
+        this.forms = forms;
         this.metrics = metrics;
         this.write = AttemptTransactions.readCommitted(manager);
         this.read = AttemptTransactions.readCommitted(manager);
@@ -121,6 +125,10 @@ public class StructuredFormMaterializerImpl implements StructuredFormMaterialize
         // The canonical form root serializes duplicate identities before recording section evidence.
         var optionOrder = orders.createOrReplay(ownerId, command.form(), base.answerOrdering());
         boolean replayed = layouts.createOrReplay(ownerId, layout);
+        if (command.evidence() != null) {
+            var ordered = command.form().items().stream().map(item -> item.sourceItemId()).toList();
+            forms.createSelectionOrReplay(ownerId, command.form(), new QuestionSelection.Result(1, command.evidence(), ordered));
+        }
         var safe = ParticipantFormProjector.projectStructured(command.form(), revision, optionOrder, resolved);
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
@@ -132,6 +140,14 @@ public class StructuredFormMaterializerImpl implements StructuredFormMaterialize
     }
 
     private static void requireSelectionMatchesPolicy(SelectionPolicy policy, Command command, Set<UUID> selected) {
+        var evidence = command.evidence();
+        require((policy.mode() == SelectionMode.STRATIFIED) == (evidence != null), INPUT_MISMATCH);
+        if (evidence != null) {
+            require(evidence.configuration().equals(policy.configuration())
+                    && evidence.quizRevisionId().equals(command.selection().source().revisionId())
+                    && evidence.revisionSchemaVersion() == command.selection().source().schemaVersion()
+                    && evidence.matchesItems(command.selection().itemIds()), INPUT_MISMATCH);
+        }
         if (policy.mode() == SelectionMode.MANUAL_SET) {
             require(selected.equals(Set.copyOf(policy.manualItemIds())), INPUT_MISMATCH);
             return;

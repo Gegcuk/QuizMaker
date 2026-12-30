@@ -4,9 +4,11 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
 import uk.gegc.quizmaker.features.attempt.application.SectionProgressService;
+import uk.gegc.quizmaker.features.attempt.application.QuestionSelectionService;
 import uk.gegc.quizmaker.features.attempt.application.StructuredFormMaterializer;
 import uk.gegc.quizmaker.features.attempt.config.SectionedStartProperties;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.FixedForm;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.AnswerChangeMode;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.DisclosureCategory;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.GradingMode;
@@ -30,6 +32,7 @@ import uk.gegc.quizmaker.features.quiz.domain.model.revision.RevisionCaseBlock;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
@@ -88,7 +91,8 @@ public class SectionedAttemptStart {
                     && published.orderedSectionIds().equals(revision.sections().stream().map(section -> section.id()).toList()),
                     UNSUPPORTED_CAPABILITY);
             var policy = resolution.global().base();
-            require(policy.questionSelection().mode() == SelectionMode.ALL
+            require((policy.questionSelection().mode() == SelectionMode.ALL
+                    || policy.questionSelection().mode() == SelectionMode.STRATIFIED)
                     && policy.answerChange().mode() == AnswerChangeMode.LOCK_ON_ACCEPTANCE
                     && policy.grading().mode() == GradingMode.BINARY
                     && policy.disclosure().releaseOf(DisclosureCategory.TOTAL_SCORE) == ReleaseMoment.AFTER_COMPLETION,
@@ -113,20 +117,30 @@ public class SectionedAttemptStart {
         }
     }
 
-    FixedForm materialize(UUID ownerId, QuizRevision revision) {
+    FixedForm materialize(UUID ownerId, QuizRevision revision, ResolvedAttemptPolicy policy, UUID commandId,
+                          QuestionSelectionService selector) {
+        var binding = RevisionBinding.from(revision);
+        var config = policy.questionSelection().configuration();
+        var context = config.strategy().random() ? new QuestionSelection.SelectionContext(1, commandId) : null;
+        var input = context == null ? null
+                : QuestionSelection.Input.fromRevision(policy.content(), revision, config, List.of(), context);
+        var chosen = input == null ? null : selector.select(input);
+        var selectedIds = chosen == null ? null : Set.copyOf(chosen.itemIds());
         var items = new ArrayList<FixedForm.Item>();
         for (var section : revision.sections()) {
             for (var sourceItemId : section.itemIds()) {
-                items.add(new FixedForm.Item(UUID.randomUUID(), sourceItemId, items.size()));
+                if (selectedIds == null || selectedIds.contains(sourceItemId))
+                    items.add(new FixedForm.Item(UUID.randomUUID(), sourceItemId, items.size()));
             }
         }
         var form = new FixedForm(UUID.randomUUID(), 1, revision.id(), items);
-        var binding = RevisionBinding.from(revision);
-        var candidates = new CandidatePool(binding, revision.items().stream()
-                .map(item -> new QuestionSelection.Item(item.id(), item.authoredPosition())).toList());
+        var candidates = input == null ? new CandidatePool(binding, revision.items().stream()
+                .map(item -> new QuestionSelection.Item(item.id(), item.authoredPosition())).toList())
+                : CandidatePool.from(input);
         var selected = new SelectedItems(binding, items.stream().map(FixedForm.Item::sourceItemId).toList());
         materializer.materialize(ownerId, new StructuredFormMaterializer.Command(form, launch.sectionPolicyId(),
-                candidates, selected, new Constraints(binding, List.of(), List.of())));
+                candidates, selected, new Constraints(binding, List.of(), List.of()),
+                chosen == null ? null : chosen.evidence()));
         return form;
     }
 

@@ -78,6 +78,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.navigation.FlatNavigation
 import uk.gegc.quizmaker.features.attempt.domain.model.navigation.NavigationException;
 import uk.gegc.quizmaker.features.attempt.domain.model.ordering.OptionOrderException;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.SelectionPolicy;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.SelectionMode;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.AnswerChangeMode;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.DeliveryMode;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.NavigationMode;
@@ -115,6 +116,9 @@ import uk.gegc.quizmaker.features.attempt.domain.model.trace.ExecutionTrace;
 import uk.gegc.quizmaker.features.attempt.infra.policy.CanonicalPolicyFormat;
 import uk.gegc.quizmaker.features.attempt.infra.receipt.CanonicalCommandInput;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelection;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.StratifiedQuotas;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.StratifiedQuotas.Bucket;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.StratifiedQuotas.Share;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.StructuredQuestionSelection.*;
 import uk.gegc.quizmaker.features.attempt.domain.repository.FixedFormRepository;
 import uk.gegc.quizmaker.features.attempt.domain.repository.FormOptionOrderRepository;
@@ -923,6 +927,28 @@ class StructuredFormMaterializerMySqlIntegrationTest {
                 || query.contains("quiz_revision_case_texts"));
         source.reset();
         return cost;
+    }
+
+    @Test void stratifiedSectionStartKeepsTheWholeCaseAndReplaysTheSavedLayout() {
+        var quotas = new StratifiedQuotas(1, UUID.randomUUID(), List.of(new Share(new Bucket(null, 2), 10_000)));
+        var selection = SelectionPolicy.from(QuestionSelection.Configuration.stratified(2, quotas));
+        var launch = publishLaunch(2, false, null, QuestionType.MCQ_SINGLE, selection);
+        var body = startBody(launch.revision().id(), launch.flat().version());
+        var ack = startAcknowledgement(startMvc(launch.settings(true), at(NOW), true), launch, "stratified-case", body, false);
+        var form = UUID.fromString(ack.path("formId").asText());
+        var layout = materializer.find(OWNER, form).orElseThrow();
+        var eligibleCase = launch.revision().caseBlocks().get(0);
+        assertThat(layout.cases()).extracting(StructuredFormLayout.CaseBlock::sourceId).containsExactly(eligibleCase.id());
+        assertThat(layout.members()).extracting(StructuredFormLayout.Membership::sourceItemId)
+                .containsExactlyElementsOf(eligibleCase.itemIds());
+        var saved = rc().execute(status -> new JdbcFixedFormRepository(named).findSelection(OWNER, form).orElseThrow());
+        assertThat(saved.configuration()).isEqualTo(selection.configuration());
+        assertThat(saved.matchesItems(eligibleCase.itemIds())).isTrue();
+        assertThat(ack.toString()).doesNotContain("quotas", "allocation", "Grammar shared case", "Vocabulary hidden case");
+        var replay = startAcknowledgement(startMvc(launch.settings(false), at(NOW.plusSeconds(1)), false),
+                launch, "stratified-case", body, true);
+        assertThat(replay.path("formId")).isEqualTo(ack.path("formId"));
+        assertThat(launchRows(launch, "attempt_form_structure")).isOne();
     }
 
     private static com.fasterxml.jackson.databind.JsonNode startAcknowledgement(
@@ -2080,6 +2106,8 @@ class StructuredFormMaterializerMySqlIntegrationTest {
                 metrics, proxy(new JdbcFixedFormRepository(named)));
         var starts = new AttemptStartServiceImpl(identity(metrics), sources, new AttemptPresetServiceImpl(), resolver,
                 snapshots(), contracts, new QuestionSelectionServiceImpl(request -> {
+                    if (request.configuration().strategy() == QuestionSelection.Strategy.STRATIFIED)
+                        return new QuestionSelection.SeedMaterial(1, new byte[32]);
                     throw new AssertionError("Authored section order does not use a seed");
                 }), fixedForms, new AttemptSubjectServiceImpl(new JdbcAttemptSubjectRepository(named), manager, metrics),
                 lifecycle(clock), new ExecutionTraceServiceImpl(new JdbcExecutionTraceRepository(named), manager, clock, metrics),
@@ -2133,6 +2161,11 @@ class StructuredFormMaterializerMySqlIntegrationTest {
     }
 
     private LaunchFixture publishLaunch(int sectionCount, boolean timed, Duration outerDuration, QuestionType firstType) {
+        return publishLaunch(sectionCount, timed, outerDuration, firstType, new SelectionPolicy(SelectionMode.ALL, 1));
+    }
+
+    private LaunchFixture publishLaunch(int sectionCount, boolean timed, Duration outerDuration, QuestionType firstType,
+                                        SelectionPolicy selection) {
         var quiz = UUID.randomUUID();
         sql.update("""
                 INSERT INTO quizzes(quiz_id,creator_id,category_id,title,visibility,difficulty,status,estimated_time_min,
@@ -2148,6 +2181,15 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         }
         seedQuestionSources(quiz, items);
         var questionIds = items.stream().map(item -> item.question().questionId()).toList();
+        boolean stratified = selection.mode() == SelectionMode.STRATIFIED;
+        if (stratified) {
+            for (int index = 0; index < questionIds.size(); index++) {
+                sql.update("""
+                        UPDATE questions SET difficulty=?, difficulty_scale_version='difficulty-scale/v1', difficulty_grade=?
+                        WHERE id=UUID_TO_BIN(?)
+                        """, index < 2 ? "EASY" : "HARD", index < 2 ? 2 : 4, questionIds.get(index).toString());
+            }
+        }
         authenticateOwner();
         var flat = flatPublisher().publish(new QuizPublication.Command(1, quiz, UUID.randomUUID(), 0, questionIds));
         var questionRevisions = flat.revisionItems().questionRevisionIds();
@@ -2167,8 +2209,9 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         var timing = outerDuration == null ? Set.<TimingPolicy>of()
                 : Set.of(new TimingPolicy(TimingMode.TOTAL_ATTEMPT, outerDuration, null));
         var grant = new AllowedChoices(Set.of(), Set.of(), Set.of(), Set.of(navigation), Set.of(delivery),
-                Set.of(), Set.of(), timing, Set.of());
+                stratified ? Set.of(selection) : Set.of(), Set.of(), timing, Set.of());
         var choices = new ArrayList<Choice>(List.of(new NavigationChoice(navigation), new DeliveryChoice(delivery)));
+        if (stratified) choices.add(new SelectionChoice(selection));
         timing.forEach(policy -> choices.add(new TimingChoice(policy)));
         var author = new SourceOverrides(OverrideSource.AUTHOR, 1, grant, choices);
         var base = resolver.resolveSectionBase(revision, BuiltInPracticePreset.REFERENCE, List.of(author));
@@ -4294,7 +4337,8 @@ class StructuredFormMaterializerMySqlIntegrationTest {
 
     private StructuredFormMaterializer service(QuestionRevisionContractService contractService) {
         return new StructuredFormMaterializerImpl(revisions, contractService, proxy(new JdbcSectionExecutionPolicyRepository(named)),
-                orderService(contractService), proxy(new JdbcStructuredFormRepository(named)), manager, metrics);
+                orderService(contractService), proxy(new JdbcStructuredFormRepository(named)),
+                proxy(new JdbcFixedFormRepository(named)), manager, metrics);
     }
 
     private static void seedAuthor() {

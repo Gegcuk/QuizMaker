@@ -125,14 +125,23 @@ public class JdbcFixedFormRepository implements FixedFormRepository {
     }
 
     private Optional<QuestionSelection.Evidence> selection(FixedForm form, boolean current) {
-        var query = "SELECT evidence_json FROM attempt_form_selection WHERE form_id=:id" + (current ? " FOR SHARE" : "");
+        var query = """
+                SELECT evidence.evidence_json, revision.schema_version
+                FROM attempt_form_selection evidence
+                JOIN quiz_revisions revision ON revision.id=:revision
+                WHERE evidence.form_id=:id
+                """ + (current ? " FOR SHARE OF evidence" : "");
+        var params = new MapSqlParameterSource("id", bytes(form.id())).addValue("revision", bytes(form.quizRevisionId()));
         try {
-            return jdbc.query(query, new MapSqlParameterSource("id", bytes(form.id())),
-                    (row, index) -> SelectionEvidenceJson.decode(row.getString(1))).stream().findFirst().map(evidence -> {
+            return jdbc.query(query, params, (row, index) -> {
+                var evidence = SelectionEvidenceJson.decode(row.getString(1));
                 if (!evidence.quizRevisionId().equals(form.quizRevisionId())
-                        || evidence.revisionSchemaVersion() != form.schemaVersion())
+                        || evidence.revisionSchemaVersion() != row.getInt(2))
                     throw new FixedFormException(INVALID_STORED_FORM);
                 if (evidence.random() != null && evidence.random().selectedCount() != form.items().size())
+                    throw new FixedFormException(INVALID_STORED_FORM);
+                if (evidence.allocation() != null
+                        && !evidence.matchesItems(form.items().stream().map(FixedForm.Item::sourceItemId).toList()))
                     throw new FixedFormException(INVALID_STORED_FORM);
                 if (evidence.configuration().strategy() == QuestionSelection.Strategy.MANUAL_SET) {
                     var ids = form.items().stream().map(FixedForm.Item::sourceItemId).toList();
@@ -140,7 +149,7 @@ public class JdbcFixedFormRepository implements FixedFormRepository {
                         throw new FixedFormException(INVALID_STORED_FORM);
                 }
                 return evidence;
-            });
+            }).stream().findFirst();
         } catch (DataAccessException failure) {
             throw SafeDataAccess.sanitize(failure);
         }

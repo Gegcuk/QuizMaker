@@ -15,6 +15,7 @@ class SelectionEvidenceJsonTest {
             String json = SelectionEvidenceJson.encode(evidence);
             assertThat(SelectionEvidenceJson.decode(json)).isEqualTo(evidence);
             assertThat(json).doesNotContain("seedBytes", "secret", "correctAnswer", "questionText", "eligibleItems");
+            assertThat(json).doesNotContain("\"allocation\"", "\"quotas\"");
         }
     }
     @Test void unknownVersionsMalformedAndNoncanonicalMetadataHaveABoundedFailure() {

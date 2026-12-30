@@ -10,6 +10,8 @@ import java.util.UUID;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPolicy.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.PolicyValidationException;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.StratifiedQuotas;
+import uk.gegc.quizmaker.features.attempt.infra.selection.SelectionEvidenceJson;
 
 /** Preserve historical ALL bytes; selection parameters are typed, explicit and canonical. */
 public final class SelectionPolicyJson {
@@ -23,6 +25,7 @@ public final class SelectionPolicyJson {
                         if (v.mode() == SelectionMode.MANUAL_SET) out.writeObjectField("manualItemIds", v.manualItemIds());
                         out.writeStringField("mode", v.mode().name());
                         if (v.percentageBasisPoints() != null) out.writeNumberField("percentageBasisPoints", v.percentageBasisPoints());
+                        if (v.quotas() != null) out.writeObjectField("quotas", SelectionEvidenceJson.quotaTree(v.quotas()));
                         out.writeEndObject();
                     }
                 }).addDeserializer(SelectionPolicy.class, new JsonDeserializer<SelectionPolicy>() {
@@ -36,13 +39,24 @@ public final class SelectionPolicyJson {
         require(v != null && v.isObject() && v.path("mode").isTextual());
         var mode = ResolvedAttemptPolicy.parseValue(SelectionMode.class, v.get("mode").textValue());
         int version = integer(v.get("algorithmVersion"));
-        require(v.size() == (mode == SelectionMode.ALL ? 2 : 3));
+        require(v.size() == switch (mode) {
+            case ALL -> 2;
+            case STRATIFIED -> 4;
+            default -> 3;
+        });
         List<UUID> ids = new ArrayList<>();
         Integer count = null, percentage = null;
+        StratifiedQuotas quotas = null;
         switch (mode) {
             case ALL -> require(!v.has("count") && !v.has("manualItemIds") && !v.has("percentageBasisPoints"));
             case RANDOM_COUNT -> count = integer(v.get("count"));
             case RANDOM_PERCENTAGE -> percentage = integer(v.get("percentageBasisPoints"));
+            case STRATIFIED -> {
+                count = integer(v.get("count"));
+                require(v.path("quotas").isObject());
+                try { quotas = SelectionEvidenceJson.readQuotas(v.get("quotas")); }
+                catch (uk.gegc.quizmaker.features.attempt.domain.model.form.FixedFormException failure) { throw invalid(); }
+            }
             case MANUAL_SET -> {
                 require(v.path("manualItemIds").isArray());
                 for (var id : v.get("manualItemIds")) {
@@ -54,7 +68,7 @@ public final class SelectionPolicyJson {
                 }
             }
         }
-        return new SelectionPolicy(mode, version, ids, count, percentage);
+        return new SelectionPolicy(mode, version, ids, count, percentage, quotas);
     }
     private static int integer(JsonNode v) {
         require(v != null && v.isIntegralNumber() && v.canConvertToInt()); return v.intValue();

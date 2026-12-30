@@ -103,24 +103,29 @@ public record ResolvedAttemptPolicy(
     }
 
     public record SelectionPolicy(SelectionMode mode, int algorithmVersion, List<UUID> manualItemIds,
-                                  Integer count, Integer percentageBasisPoints) {
+                                  Integer count, Integer percentageBasisPoints, StratifiedQuotas quotas) {
+        public SelectionPolicy(SelectionMode mode, int algorithmVersion, List<UUID> manualItemIds,
+                               Integer count, Integer percentageBasisPoints) {
+            this(mode, algorithmVersion, manualItemIds, count, percentageBasisPoints, null);
+        }
         public SelectionPolicy(SelectionMode mode, int algorithmVersion) {
             this(mode, algorithmVersion, List.of(), null, null);
         }
         public SelectionPolicy {
             present(mode, manualItemIds); strategyVersion(algorithmVersion);
+            require((mode == SelectionMode.STRATIFIED) == (quotas != null), INVALID_VALUE);
             var config = new QuestionSelection.Configuration(1, QuestionSelection.Strategy.valueOf(mode.name()),
-                    algorithmVersion, manualItemIds, count, percentageBasisPoints);
+                    algorithmVersion, manualItemIds, count, percentageBasisPoints, quotas);
             manualItemIds = config.manualItemIds();
         }
         public static SelectionPolicy from(QuestionSelection.Configuration value) {
             present(value);
             return new SelectionPolicy(SelectionMode.valueOf(value.strategy().name()), value.algorithmVersion(),
-                    value.manualItemIds(), value.count(), value.percentageBasisPoints());
+                    value.manualItemIds(), value.count(), value.percentageBasisPoints(), value.quotas());
         }
         public QuestionSelection.Configuration configuration() {
             return new QuestionSelection.Configuration(1, QuestionSelection.Strategy.valueOf(mode.name()),
-                    algorithmVersion, manualItemIds, count, percentageBasisPoints);
+                    algorithmVersion, manualItemIds, count, percentageBasisPoints, quotas);
         }
         @Override public String toString() { return "SelectionPolicy[mode=" + mode + "]"; }
     }
@@ -256,7 +261,7 @@ public record ResolvedAttemptPolicy(
     public enum FormMode { PRECOMPUTED, PROGRESSIVE }
     public enum SectionMode { IMPLICIT_FLAT, EXPLICIT }
     public enum CaseMode { NOT_CONFIGURED, REVISION_BOUND }
-    public enum SelectionMode { ALL, MANUAL_SET, RANDOM_COUNT, RANDOM_PERCENTAGE }
+    public enum SelectionMode { ALL, MANUAL_SET, RANDOM_COUNT, RANDOM_PERCENTAGE, STRATIFIED }
     public enum QuestionOrder { AUTHORED }
     public enum AnswerOrder { AUTHORED, SHUFFLED_PER_ATTEMPT }
     public enum DeliveryMode { ALL_AT_ONCE, ONE_AT_A_TIME }

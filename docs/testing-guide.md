@@ -545,6 +545,24 @@ bounded when the quiz grows. The flag tests cover controller-compatible values a
 HTTP test verifies the same policy-version error for equivalent path spellings. The
 OpenAPI check covers the full specification and both operation groups.
 
+## Stratified question selection (#604)
+
+```sh
+python3 -B tools/agent/verify.py test StratifiedQuestionSelectionTest SelectionEvidenceJsonTest \
+  RandomQuestionSelectionTest HmacSelectionSeedSourceTest AttemptStartMySqlIntegrationTest \
+  StructuredFormMaterializerMySqlIntegrationTest
+```
+
+Exercise a published bank with three recorded difficulty levels. The stratified
+form of ten has 4/4/2 questions and the ordinary random form still has ten without
+composition requirements. Verify exact replay, conflicting quotas under the same key,
+an impossible quota, and a fault after the selection evidence insert. Fresh reads
+must show the original committed form or a complete rollback. The sectioned fixture
+starts from a published policy, preserves the whole case, and reopens the saved layout
+after restart. Topic and joint quota fixtures cover a feasible reassignment, strict
+rounding and deterministic allocation. The start reuses the immutable revision read
+and stores selection evidence with JDBC, so it adds no JPA relationship loading.
+
 ## Versioned question difficulty (#1067)
 
 With JDK 17, the offline test environment, and disposable MySQL, run:

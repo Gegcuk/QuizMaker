@@ -3796,6 +3796,31 @@ ADAPTIVE
 
 ### Stratified selection
 
+[#604](https://github.com/Gegcuk/QuizMaker/issues/604) adds an explicit, server-owned
+`STRATIFIED` strategy. Existing starts retain their configured behavior. For a request
+for ten random questions without composition constraints, continue using `RANDOM_COUNT`
+with a count of ten. Stratification requires an exact total, an equivalence group, and
+versioned quota shares. For example, ten questions at 40% grade 2, 40% grade 3 and 20%
+grade 4 yield 4, 4 and 2 questions from the immutable published revision.
+
+- Shares sum to 10,000 basis points. Use largest-remainder rounding with ties in stable
+  bucket order. A quota can target a difficulty, a topic, or a topic/difficulty pair.
+  Allocation gives each selected question one place and can move a multi-topic question
+  between its eligible buckets to find a complete allocation.
+- The currently wired starts use recorded `difficulty-scale/v1` values. Legacy
+  display projections and draft edits cannot supply or alter those values. Topic-aware
+  starts require the versioned catalogue from #799. The topic allocator is covered with
+  trusted metadata fixtures.
+- The sectioned start uses the already-published policy and the existing structured
+  form validator. It selects an atomic case as a whole and preserves section and item
+  order. An impossible allocation fails within the start transaction before any
+  authoritative start effects commit.
+- The form stores exact selected occurrences and order. Its selection evidence stores
+  the quota configuration, equivalence group, allocation and existing bounded seed
+  provenance. Committed replay uses the saved form. Participant responses carry only
+  the selected presentation. Reporting still requires the same scoring and revision
+  contracts to compare forms in one equivalence group.
+
 Example:
 
 ```text

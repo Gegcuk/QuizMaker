@@ -175,11 +175,7 @@ public final class AttemptPolicyResolverImpl implements AttemptPolicyResolver {
                 } else if (choice instanceof SelectionChoice selected) {
                     check(sourceType == OverrideSource.AUTHOR && source.allowed().selection().contains(selected.value()), FORBIDDEN_OVERRIDE);
                     selection = selected.value();
-                    provenance.put("questionSelection.mode", origin);
-                    if (selection.count() != null) provenance.put("questionSelection.count", origin);
-                    if (selection.percentageBasisPoints() != null) provenance.put("questionSelection.percentageBasisPoints", origin);
-                    for (int i = 0; i < selection.manualItemIds().size(); i++)
-                        provenance.put("questionSelection.manualItemIds[" + i + "]", origin);
+                    format.authorSelectionFields(selection).forEach(field -> provenance.put(field, origin));
                 } else if (choice instanceof AttemptLimitChoice selected) {
                     check(sourceType == OverrideSource.AUTHOR && source.allowed().attemptLimits().contains(selected.value()), FORBIDDEN_OVERRIDE);
                     attempts = selected.value();

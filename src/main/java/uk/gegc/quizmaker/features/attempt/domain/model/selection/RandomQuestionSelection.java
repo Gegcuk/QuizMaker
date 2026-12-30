@@ -11,7 +11,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelecti
 import static uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelectionException.Reason.*;
 import static uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelectionException.require;
 
-/** Pure random-selection/v1: rank occurrence IDs by keyed digest, select a prefix, return authored order. */
+/** Rank occurrence IDs with the server seed and return the selected items in authored order. */
 public final class RandomQuestionSelection {
     private static final byte[] DOMAIN = "quizmaker/random-selection/v1\0".getBytes(StandardCharsets.US_ASCII);
     private RandomQuestionSelection() {}
@@ -35,14 +35,20 @@ public final class RandomQuestionSelection {
                 int order = Arrays.compareUnsigned(left.rank(), right.rank());
                 return order != 0 ? order : left.id().toString().compareTo(right.id().toString());
             });
-            var selected = new HashSet<UUID>();
-            for (int index = 0; index < size; index++) selected.add(ranked.get(index).id());
+            List<StratifiedQuestionSelection.Allocation> allocation = null;
+            Set<UUID> selected = new HashSet<>();
+            if (input.configuration().strategy() == Strategy.STRATIFIED) {
+                allocation = StratifiedQuestionSelection.allocate(input, ranked.stream().map(Ranked::id).toList());
+                allocation.forEach(place -> selected.add(place.itemId()));
+            } else {
+                for (int index = 0; index < size; index++) selected.add(ranked.get(index).id());
+            }
             var ids = input.eligibleItems().stream().map(Item::id).filter(selected::contains).toList();
             var fingerprint = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
             var evidence = new RandomEvidence(1, input.context(), seed.keyVersion(), fingerprint,
                     input.eligibleItems().size(), size);
             return new Result(1, new Evidence(1, input.version(), input.quizRevisionId(), input.revisionSchemaVersion(),
-                    input.configuration(), evidence), ids);
+                    input.configuration(), evidence, allocation), ids);
         } catch (GeneralSecurityException unavailable) {
             throw new QuestionSelectionException(SEED_UNAVAILABLE);
         }
