@@ -424,11 +424,23 @@ public class JdbcResultSelectionRepository implements ResultSelectionRepository 
     private static final String VERSION_DRIFT = """
             e.current_version<>v.version OR e.disposition<>v.disposition OR NOT (e.basis_points <=> v.basis_points)
             """;
+    private static final String RISK_WITH_RESULT = """
+            result_selection_risk r
+            LEFT JOIN result_selection_entry e ON e.attempt_id=r.attempt_id AND e.scope_id=r.scope_id
+            """;
+    private static final String EXPECTED_SETTLEMENT = "(r.cancellation_id IS NOT NULL OR e.result_id IS NOT NULL)";
+    private static final String SETTLEMENT_DRIFT = "r.settled<>" + EXPECTED_SETTLEMENT;
 
     @Override public boolean matchesCurrentVersions(UUID scopeId) {
         return one("SELECT 1 FROM result_selection_entry e LEFT JOIN " + LATEST_VERSION + """
                 WHERE e.scope_id=UUID_TO_BIN(:scope) AND (v.result_id IS NULL OR
-                """ + VERSION_DRIFT + ") LIMIT 1", id("scope", scopeId), (row, n) -> true).isEmpty();
+                """ + VERSION_DRIFT + """
+                )
+                UNION ALL
+                SELECT 1 FROM
+                """ + RISK_WITH_RESULT + """
+                WHERE r.scope_id=UUID_TO_BIN(:scope) AND
+                """ + SETTLEMENT_DRIFT + " LIMIT 1", id("scope", scopeId), (row, n) -> true).isEmpty();
     }
 
     @Override public boolean rebuild(UUID scopeId) {
@@ -436,13 +448,8 @@ public class JdbcResultSelectionRepository implements ResultSelectionRepository 
                 SET e.current_version=v.version,e.disposition=v.disposition,e.basis_points=v.basis_points
                 WHERE e.scope_id=UUID_TO_BIN(:scope) AND (
                 """ + VERSION_DRIFT + ")", id("scope", scopeId));
-        int risks = update("""
-                UPDATE result_selection_risk r
-                LEFT JOIN result_selection_entry e ON e.attempt_id=r.attempt_id AND e.scope_id=r.scope_id
-                SET r.settled=(r.cancellation_id IS NOT NULL OR e.result_id IS NOT NULL)
-                WHERE r.scope_id=UUID_TO_BIN(:scope)
-                    AND r.settled<>(r.cancellation_id IS NOT NULL OR e.result_id IS NOT NULL)
-                """, id("scope", scopeId));
+        int risks = update("UPDATE " + RISK_WITH_RESULT + "SET r.settled=" + EXPECTED_SETTLEMENT
+                + " WHERE r.scope_id=UUID_TO_BIN(:scope) AND " + SETTLEMENT_DRIFT, id("scope", scopeId));
         return entries > 0 || risks > 0;
     }
 

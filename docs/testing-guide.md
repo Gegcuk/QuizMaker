@@ -31,9 +31,11 @@ remains recorded if it committed. Test both delivery orders and the application 
 to existing issuance and revocation data.
 
 While holding the result selection scope lock, compare the projection's version, disposition
-and score to the latest immutable versions. Drift returns `NOT_READY` before any certificate
-write or receipt. Rebuild the projection and repeat the same event. Exercise mismatched scores
-in both directions, a mismatched disposition and a projection that is one version behind.
+and score to the latest immutable versions. Check that a risk retake is marked as settled exactly
+when it has a result in that scope or a recorded cancellation. Drift returns `NOT_READY` before
+writing the correction version and its selection effect or applying a certificate transition.
+Rebuild the projection and repeat the same event. Exercise mismatched scores in both directions,
+a mismatched disposition, a projection one version behind and a corrupted settlement flag.
 For a technically invalid risk retake, verify the exact captured predecessor. Then correct
 either the retake or the predecessor and compare the final certificate in both delivery orders.
 With ordinary retakes, change the higher score or invalidate its result and check that the

@@ -3334,6 +3334,56 @@ class AttemptStartMySqlIntegrationTest {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void riskRetakeSettlementDriftBlocksCorrectionUntilRebuild(boolean corruptBeforeVersionWrite) {
+        var original = issuedRetakes(true).certificate();
+        var resultId = original.resultId();
+        var eventId = UUID.randomUUID();
+        var location = selectionRepository.location(resultId).orElseThrow();
+        var version = new ResultSelection.Version(eventId, resultId, 2, ResultSelection.Disposition.RELEASED, 6500);
+        var command = new CertificateLifecycleService.Correction(1, original.id(), original.binding(), eventId);
+        correctionAuthority.corrections.add(command);
+        if (!corruptBeforeVersionWrite) assertThat(examSelection.projectVersion(version)).isEqualTo(version);
+
+        assertThat(sql.update("""
+                UPDATE result_selection_risk r JOIN result_selection_entry e
+                    ON e.attempt_id=r.attempt_id AND e.scope_id=r.scope_id
+                SET r.settled=FALSE WHERE e.result_id=UUID_TO_BIN(?) AND r.settled=TRUE
+                """, resultId.toString())).isOne();
+        if (corruptBeforeVersionWrite) {
+            assertThatThrownBy(() -> examSelection.projectVersion(version))
+                    .isInstanceOfSatisfying(ResultSelection.Failure.class,
+                            failure -> assertThat(failure.reason()).isEqualTo(ResultSelection.Reason.NOT_READY));
+            assertThat(selectionRepository.event(eventId)).isEmpty();
+            assertThat(selectionRepository.correctionEffect(eventId)).isEmpty();
+        } else {
+            assertLifecycleRejection(() -> certificateLifecycle.apply(command), CertificateLifecycleService.Rejection.NOT_READY);
+        }
+        assertThat(certificateHistory.current(original.binding())).contains(original);
+        assertThat(certificateHistory.transition(eventId)).isEmpty();
+        assertThat(certificateHistory.unchanged(eventId)).isEmpty();
+
+        var repaired = examSelection.rebuild(location);
+        assertThat(repaired.selected()).isEqualTo(new ResultSelection.Reference(resultId,
+                corruptBeforeVersionWrite ? 1 : 2, corruptBeforeVersionWrite ? 9000 : 6500));
+        assertThat(examSelection.projectVersion(version)).isEqualTo(version);
+        var effect = selectionRepository.correctionEffect(eventId).orElseThrow();
+        assertThat(effect.before()).isEqualTo(new ResultSelection.SelectedVersion(resultId, 1));
+        assertThat(effect.after()).isEqualTo(new ResultSelection.SelectedVersion(resultId, 2));
+        assertThat(examSelection.read(location).orElseThrow().selected())
+                .isEqualTo(new ResultSelection.Reference(resultId, 2, 6500));
+
+        var revocation = certificateLifecycle.apply(command);
+        assertThat(revocation.outcome()).isEqualTo(CertificateLifecycleService.Outcome.REVOKED);
+        assertThat(certificateLifecycle.apply(command)).isEqualTo(revocation);
+        assertThat(certificateHistory.current(original.binding())).isEmpty();
+        var recorded = certificateHistory.transition(eventId).orElseThrow();
+        assertThat(recorded.resultId()).isEqualTo(resultId);
+        assertThat(recorded.resultVersion()).isEqualTo(2);
+        assertThat(count("formal_certificate_transitions")).isOne();
+    }
+
+    @ParameterizedTest
     @EnumSource(value = ResultSelection.Disposition.class, names = {"TECHNICALLY_INVALID", "INVALID"})
     void confirmedTechnicalRiskInvalidationUsesTheReleasedPredecessorsCurrentVersion(ResultSelection.Disposition disposition) {
         var retakes = issuedRetakes(true);

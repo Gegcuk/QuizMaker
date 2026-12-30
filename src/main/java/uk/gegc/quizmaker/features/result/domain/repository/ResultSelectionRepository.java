@@ -31,7 +31,7 @@ public interface ResultSelectionRepository {
     void recordCorrectionEffect(UUID eventId, CorrectionEffect effect);
     Optional<CorrectionEffect> correctionEffect(UUID eventId);
     Optional<UUID> latestSelectionChange(UUID scopeId);
-    /** Compare the projection with immutable facts while holding the exact selection scope lock. */
+    /** Verify projected result versions and risk settlement while holding the selection scope lock. */
     boolean matchesCurrentVersions(UUID scopeId);
     boolean earlyScoreEnabled(UUID attemptId);
     List<UUID> earlyScoreAttempts(List<UUID> attemptIds);
