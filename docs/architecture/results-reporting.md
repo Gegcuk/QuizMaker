@@ -103,7 +103,9 @@ Count a technical cancellation without a valid result separately. Keep the learn
 in the assigned base and outside completed and failed counts. A cancelled retake
 with a retained eligible result follows that result. Never infer a hidden grade from
 completion. While grades are withheld, label interim success and coverage explicitly
-or withhold them. An empty denominator has no numerical rate.
+or withhold them. Missing evidence makes a rate unavailable. A known empty
+denominator has no numerical rate. Zero successes in a known nonempty population
+give a measured 0%. Apply cell protection before disclosing any of these facts.
 
 Apply the minimum of **five distinct eligible participants per released cell**
 after every permitted filter. Count people across pages, without counting retakes
@@ -188,11 +190,18 @@ to derivatives and restored reads. A cache cannot extend access or retain erased
 Invalidate affected cache entries immediately after the authoritative commit,
 including finalization, release, correction, invalidation and revocation. Separate readers,
 permissions, scopes, filters, pages and source versions. Bypass an unverifiable cache
-and withhold data if a safe read is impossible. Measure from source commit to
-projection visibility. D36 targets 95% within 60 seconds and 99% within five
-minutes. Mark lag over 60 seconds stale. Over five
-minutes, alert the reporting operator and reconcile. A stale marker never permits
-disclosure after access or release changes.
+and withhold data if a safe read is impossible. D36 defines two separate measures.
+
+- **Projection age at read time** is `readAt - asOf`. Compare the server's UTC
+  read time with the current projection's UTC snapshot time. Set `stale` when
+  the age exceeds 60 seconds. Serving a cached page does not reset `asOf`.
+- **Projection lag per change** is `visibleAt - committedAt`, from the authoritative
+  commit until the change becomes visible in the projection. The targets are 95%
+  within 60 seconds and 99% within five minutes. While a change is pending, measure
+  elapsed time since its commit. Lag over five minutes triggers an alert to the
+  reporting operator and reconciliation. Age alone never triggers this alert.
+
+A stale marker never permits disclosure after access or release changes.
 
 Bind an idempotent export request to the actor, exact scope, filters and source
 snapshot. Recheck authority and release before delivery, including any retry or
@@ -232,13 +241,24 @@ belong to the delivery issues above.
 The range of synthetic roster positions is fixed at publication. The first learner
 has two attempts. Use the selected result and count that learner once. The sets
 below represent independently disclosable facts. The interim calculation receives
-no withheld grades.
+no withheld grades. In this fixture `coverage_allowed` confirms permission to
+show coverage. Given the known total of 60 completions, apply the same two-part
+check as REPORTS-04 to the released group and its complement. Showing 56 of 60
+would reveal that four results are withheld.
+
+Here `None` means no available result and `empty_rate` identifies a known empty
+denominator in the calculation only. These are local test conventions. Even a
+known empty group gets the A32 marker when releasing its size or rate would
+expose a protected cell. The marker replaces the rate and its coverage together.
 
 ```pycon
 >>> from fractions import Fraction
+>>> empty_rate = object()
 >>> def percent(part, population):
+...     if part is None or population is None:
+...         return None
 ...     assert part <= population
-...     return Fraction(100 * len(part), len(population)) if population else None
+...     return Fraction(100 * len(part), len(population)) if population else empty_rate
 >>> roster = frozenset(range(100))
 >>> completed, cancelled = set(range(60)), set(range(60, 80))
 >>> attempts = [0, 0, *range(1, 60)]
@@ -248,17 +268,41 @@ no withheld grades.
 >>> assert completed.isdisjoint(cancelled) and cancelled <= roster
 >>> print(percent(completed, roster), percent(passed, roster), percent(passed, completed), len(cancelled))
 60 45 75 20
->>> assert percent(set(), set()) is None
+>>> assert percent(None, completed) is None
+>>> assert percent(set(), set()) is empty_rate
+>>> assert percent(set(), completed) == 0
+>>> hidden = "INSUFFICIENT_COHORT_SIZE"
+>>> def cell(distinct_count, *, reveals_other):
+...     if distinct_count is None:
+...         return None
+...     return distinct_count if distinct_count >= 5 and reveals_other is False else hidden
+>>> def breakdown(total, group):
+...     assert 0 <= group <= total
+...     other = total - group
+...     return cell(group, reveals_other=other < 5), cell(other, reveals_other=group < 5)
 >>> def interim(released, successes, finished, coverage_allowed):
+...     if coverage_allowed is not True or released is None or finished is None:
+...         return None
 ...     assert released <= finished
-...     if coverage_allowed and len(released) >= 5:
-...         return "among released", percent(successes, released), (len(released), len(finished))
+...     count, _ = breakdown(len(finished), len(released))
+...     if count == hidden:
+...         return hidden
+...     if successes is None:
+...         return None
+...     return "among released", percent(successes, released), (count, len(finished))
 >>> released = set(range(30)) | set(range(45, 55))
 >>> visible_passes = set(range(30))
 >>> interim(released, visible_passes, completed, True)
 ('among released', Fraction(75, 1), (40, 60))
 >>> assert interim(released, visible_passes, completed, False) is None
->>> assert interim({0, 1, 2, 3}, {0, 1}, completed, True) is None
+>>> assert interim(released, None, completed, True) is None
+>>> assert interim(set(), set(), completed, True) == hidden
+>>> interim({0, 1, 45, 46}, {0, 1}, completed, True)
+'INSUFFICIENT_COHORT_SIZE'
+>>> interim(set(range(56)), set(range(45)), completed, True)
+'INSUFFICIENT_COHORT_SIZE'
+>>> interim(set(range(45, 50)), set(), completed, True)
+('among released', Fraction(0, 1), (5, 60))
 
 ```
 
@@ -285,16 +329,10 @@ Releasing the count of five would reveal four. An independent five-person
 cell is safe only when the surrounding disclosures permit it.
 
 ```pycon
->>> hidden = "INSUFFICIENT_COHORT_SIZE"
->>> def cell(distinct_count, *, reveals_other):
-...     return distinct_count if distinct_count >= 5 and reveals_other is False else hidden
 >>> [cell(len(set(group)), reveals_other=False) for group in ([0, 1, 2, 3, 3], range(5))]
 ['INSUFFICIENT_COHORT_SIZE', 5]
+>>> assert cell(None, reveals_other=False) is None
 >>> assert cell(5, reveals_other=None) == hidden
->>> def breakdown(total, group):
-...     assert 0 <= group <= total
-...     other = total - group
-...     return cell(group, reveals_other=other < 5), cell(other, reveals_other=group < 5)
 >>> breakdown(9, 4)
 ('INSUFFICIENT_COHORT_SIZE', 'INSUFFICIENT_COHORT_SIZE')
 >>> breakdown(10, 5)
@@ -334,20 +372,40 @@ early score and an unreleased correction are both withheld from this teacher.
 
 ```
 
-The completion-only fixture has seven required and three optional items. Count
-distinct committed participation records against the saved form. Only a committed
-final submission establishes completion. Withhold unknown history and preserve
-incomplete terminal states separately.
+The completion-only fixture has seven required and three optional items. Use the
+verified activity outcome and count distinct committed participation records
+against the saved form. Only a confirmed absence of a start for an assigned learner
+supports `NOT_STARTED`. Withhold progress for unavailable or conflicting history.
+Preserve abandonment and expiry as distinct incomplete outcomes. Only a committed
+final submission supplies `COMPLETED` and its original UTC time.
 
 ```pycon
->>> def progress(started, items, submitted_at=None):
-...     status = "completed" if submitted_at else ("in progress" if started else "not started")
-...     return status, len(set(items)), 10, submitted_at
+>>> required, form = set(range(1, 8)), set(range(1, 11))
+>>> incomplete = {"NOT_STARTED", "IN_PROGRESS", "ABANDONED", "EXPIRED"}
+>>> def progress(status, items, submitted_at=None):
+...     if items is None or status not in incomplete | {"COMPLETED"}:
+...         return None
+...     answered = set(items)
+...     if not answered <= form or (status == "NOT_STARTED" and answered):
+...         return None
+...     if status == "COMPLETED":
+...         if not submitted_at or not required <= answered:
+...             return None
+...     elif submitted_at is not None:
+...         return None
+...     return status, len(answered), len(form), submitted_at
 >>> seven = [1, 2, 3, 4, 5, 6, 7, 7]
->>> progress(False, []), progress(True, []), progress(True, seven)
-(('not started', 0, 10, None), ('in progress', 0, 10, None), ('in progress', 7, 10, None))
->>> progress(True, range(10)), progress(True, seven, "2026-10-22T12:00:00Z")
-(('in progress', 10, 10, None), ('completed', 7, 10, '2026-10-22T12:00:00Z'))
+>>> submitted = "2026-10-22T12:00:00Z"
+>>> progress("NOT_STARTED", []), progress("IN_PROGRESS", [])
+(('NOT_STARTED', 0, 10, None), ('IN_PROGRESS', 0, 10, None))
+>>> [progress(status, seven) for status in ("IN_PROGRESS", "ABANDONED", "EXPIRED")]
+[('IN_PROGRESS', 7, 10, None), ('ABANDONED', 7, 10, None), ('EXPIRED', 7, 10, None)]
+>>> progress("IN_PROGRESS", form), progress("COMPLETED", seven, submitted)
+(('IN_PROGRESS', 10, 10, None), ('COMPLETED', 7, 10, '2026-10-22T12:00:00Z'))
+>>> assert progress(None, []) is None and progress("UNKNOWN", []) is None
+>>> assert progress("IN_PROGRESS", None) is None and progress("NOT_STARTED", seven) is None
+>>> assert progress("IN_PROGRESS", [11]) is None and progress("EXPIRED", seven, submitted) is None
+>>> assert progress("COMPLETED", seven) is None and progress("COMPLETED", range(2, 9), submitted) is None
 
 ```
 
@@ -411,8 +469,6 @@ ValueError: conflicting version
 >>> for cursor in [("other", "A", "all forms", 2), ("teacher", "B", "all forms", 2),
 ...                ("teacher", "A", "one form", 2)]:
 ...     assert page(expected, after, cursor, 0, grants) == "restart"
->>> [(seconds, seconds > 60, seconds > 300) for seconds in (60, 61, 300, 301)]
-[(60, False, False), (61, True, False), (300, True, False), (301, True, True)]
 
 ```
 
@@ -420,6 +476,33 @@ Here `None` removes the numerical contribution while keeping the roster entry.
 The `restart` outcome discards an obsolete continuation. A caller who has lost authority
 must be denied before processing the cursor. Test in-flight corrections, revoked
 access on a warm cache and real database rollbacks in #606/#607.
+
+A release commits at 10:00 UTC. The projection updates and becomes visible at
+10:00:05. At 10:10 the teacher reads a **595-second-old** snapshot with just
+**five seconds of lag**. Conversely, a newly visible snapshot can be fresh even
+when its update took more than five minutes.
+
+```pycon
+>>> from datetime import datetime, timedelta, timezone
+>>> def freshness(read_at, as_of):
+...     age = read_at - as_of
+...     return age.total_seconds(), age > timedelta(seconds=60)
+>>> def projection_lag(committed_at, visible_at):
+...     lag = visible_at - committed_at
+...     return lag.total_seconds(), lag > timedelta(minutes=5)
+>>> commit = datetime(2026, 10, 22, 10, 0, tzinfo=timezone.utc)
+>>> snapshot = commit + timedelta(seconds=5)
+>>> freshness(commit + timedelta(minutes=10), snapshot), projection_lag(commit, snapshot)
+((595.0, True), (5.0, False))
+>>> delayed = commit + timedelta(seconds=301)
+>>> freshness(delayed, delayed), projection_lag(commit, delayed)
+((0.0, False), (301.0, True))
+>>> [freshness(snapshot + timedelta(seconds=s), snapshot) for s in (60, 61)]
+[(60.0, False), (61.0, True)]
+>>> [projection_lag(commit, commit + timedelta(seconds=s)) for s in (300, 301)]
+[(300.0, False), (301.0, True)]
+
+```
 
 ### CSV-01 and CSV-02 — both bounds apply
 
