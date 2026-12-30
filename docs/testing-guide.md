@@ -89,9 +89,14 @@ and one audit on the first attempt.
 
 Change the guest while keeping the attempt ID and expiry fixed. Check that replay leaves
 the original row, audit count and checkpoint untouched. Repeat with changed entry, access
-and security evidence. A confirmed withdrawal can explain only its own timestamp. Withhold
-the transition evidence and check that replay stays pending. Also exercise an invitation
-issued and retired after the snapshot. Its missing denial key must prevent certification.
+and security evidence. Replay the changes since the snapshot in separate windows with
+withdrawal first and removal first for both entries and access grants. Also put removal
+between first use and withdrawal. Retry each step from a fresh service and verify the same
+receipt, original time, audit count and final inventory. Withhold transition evidence, change
+the guest to match only the receipt or shift the grant or journal time by one microsecond.
+Each mismatch must leave removal pending without advancing the checkpoint. Also exercise
+an invitation issued and retired after the snapshot. Its missing denial key must prevent
+certification.
 Restore the submissions and scores with the guest rows. After two replays verify the exact
 submission, attempt, form, policy and revision links and use the independent result grant
 through the real guest access and release checks.

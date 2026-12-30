@@ -69,7 +69,7 @@ public class JdbcGuestRetentionRepository implements GuestRetentionRepository {
     private List<Row> rows(Resource resource, Kind kind, UUID key, int limit, Instant now, boolean lock) {
         // All SQL fragments come from this closed list. Bind a preview to the entire original
         // association, including changes which do not move its expiry or primary key.
-        String columns = columns(kind, JdbcGuestRetentionRepository::stateColumn);
+        String columns = columns(kind);
         boolean binding = kind == Kind.BINDING;
         String id = binding ? "attempt_id" : "id";
         String filter = key == null ? "" : " AND " + id + (lock ? "=" : ">") + "UUID_TO_BIN(?)";
@@ -89,17 +89,9 @@ public class JdbcGuestRetentionRepository implements GuestRetentionRepository {
         }, params.toArray());
     }
 
-    private static String columns(Kind kind, Function<Event, String> state) {
+    private static String columns(Kind kind) {
         return switch (kind) {
-            case ENTRY -> """
-                    expires_at, SHA2(CONCAT_WS('/', mode, issued_at, IFNULL(HEX(fingerprint),'-'),
-                    IFNULL(HEX(legacy_link_id),'-'), IFNULL(%s,'-'), IFNULL(%s,'-')),256), FALSE
-                    """.formatted(state.apply(Event.CLOSED), state.apply(Event.CONSUMED));
-            case ACCESS -> """
-                    expires_at, SHA2(CONCAT_WS('/', HEX(fingerprint), HEX(entry_id), HEX(root_id), HEX(subject_id),
-                    scope, HEX(target_id), issued_at, IFNULL(%s,'-'), IFNULL(%s,'-'),
-                    IFNULL(%s,'-'), IFNULL(HEX(exchange_id),'-'), IFNULL(HEX(predecessor_id),'-')),256), FALSE
-                    """.formatted(state.apply(Event.ROTATED), state.apply(Event.FIRST_USE), state.apply(Event.WITHDRAWN));
+            case ENTRY, ACCESS -> "expires_at, " + capabilityDigest(kind, JdbcGuestRetentionRepository::stateColumn) + ", FALSE";
             case BINDING -> """
                     guest_admission_expires_at, SHA2(CONCAT_WS('/', HEX(guest_entry_id), HEX(guest_subject_id)),256),
                     EXISTS(SELECT 1 FROM guest_access_capabilities a
@@ -109,27 +101,57 @@ public class JdbcGuestRetentionRepository implements GuestRetentionRepository {
         };
     }
 
-    @Override public boolean matchesAfter(Resource resource, Source expected, Map<Event, Instant> transitions) {
-        require(expected.kind() == Kind.ENTRY || expected.kind() == Kind.ACCESS, UNAVAILABLE);
+    private static String capabilityDigest(Kind kind, Function<Event, String> state) {
+        return switch (kind) {
+            case ENTRY -> """
+                    SHA2(CONCAT_WS('/', mode, issued_at, IFNULL(HEX(fingerprint),'-'),
+                    IFNULL(HEX(legacy_link_id),'-'), IFNULL(%s,'-'), IFNULL(%s,'-')),256)
+                    """.formatted(state.apply(Event.CLOSED), state.apply(Event.CONSUMED));
+            case ACCESS -> """
+                    SHA2(CONCAT_WS('/', HEX(fingerprint), HEX(entry_id), HEX(root_id), HEX(subject_id),
+                    scope, HEX(target_id), issued_at, IFNULL(%s,'-'), IFNULL(%s,'-'),
+                    IFNULL(%s,'-'), IFNULL(HEX(exchange_id),'-'), IFNULL(HEX(predecessor_id),'-')),256)
+                    """.formatted(state.apply(Event.ROTATED), state.apply(Event.FIRST_USE), state.apply(Event.WITHDRAWN));
+            default -> throw new IllegalArgumentException("Expected a guest capability");
+        };
+    }
+
+    @Override public boolean lockTransition(Resource resource, Source before, Source expected, Map<Event, Instant> transitions) {
+        // Only the independently attested fields can differ. Reconstruct the two fingerprints from
+        // the same locked row without changing the live timestamps or trusting either version alone.
+        var snapshot = capabilityDigest(expected.kind(), event -> transitions.containsKey(event) ? "NULL" : stateColumn(event));
         var params = new ArrayList<>();
-        var conditions = new StringBuilder();
-        // Use the receipt's exact SQL encoding. Only project an independently recorded time
-        // onto a previously empty field. Identity, issuance and existing times come from the row.
-        String projection = columns(expected.kind(), event -> {
-            String column = stateColumn(event);
-            if (!transitions.containsKey(event)) return column;
+        var receipt = capabilityDigest(expected.kind(), event -> {
+            if (!transitions.containsKey(event)) return stateColumn(event);
             params.add(time(transitions.get(event)));
-            conditions.append(" AND ").append(column).append(" IS NULL");
             return "CAST(? AS DATETIME(6))";
         });
         params.add(bind(expected.id()));
         params.add(resource.family().name());
         params.add(bind(resource.id()));
         params.add(bind(resource.publication()));
-        return sql.query("SELECT schema_version, " + projection + " FROM " + table(expected.kind())
-                        + " WHERE id=UUID_TO_BIN(?) AND " + RESOURCE + conditions,
-                (rs, i) -> rs.getInt(1) == expected.version() && instant(rs, 2).equals(expected.at())
-                        && expected.digest().equals(rs.getString(3)), params.toArray()).contains(true);
+        params.add(expected.version());
+        params.add(time(expected.at()));
+
+        // An earlier step may already have set a field. Accept it only with its exact journal fact.
+        var conditions = new StringBuilder();
+        transitions.forEach((event, at) -> {
+            String column = stateColumn(event);
+            conditions.append("""
+                    AND (g.%1$s IS NULL OR (g.%1$s=? AND EXISTS (
+                        SELECT 1 FROM guest_security_event e
+                        WHERE e.source_id=g.id AND e.kind=? AND e.recorded_at=g.%1$s
+                          AND e.schema_version=g.schema_version AND e.family=g.family
+                          AND e.resource_id=g.resource_id AND e.publication_id=g.publication_id)))
+                    """.formatted(column));
+            params.add(time(at));
+            params.add(event.name());
+        });
+        return sql.query("SELECT " + snapshot + ", " + receipt + " FROM " + table(expected.kind())
+                        + " g WHERE id=UUID_TO_BIN(?) AND " + RESOURCE + " AND schema_version=? AND expires_at=? "
+                        + conditions + " FOR UPDATE",
+                (rs, i) -> before.digest().equals(rs.getString(1)) && expected.digest().equals(rs.getString(2)),
+                params.toArray()).contains(true);
     }
 
     private static boolean knownEvent(String kind) {

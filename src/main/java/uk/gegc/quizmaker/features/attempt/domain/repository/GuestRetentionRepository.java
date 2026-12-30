@@ -18,8 +18,8 @@ public interface GuestRetentionRepository {
     boolean current(GuestAttemptSubject guest);
     List<Row> page(Resource resource, Kind kind, UUID after, int limit, Instant now);
     Optional<Row> lock(Resource resource, Kind kind, UUID id, Instant now);
-    /** Compare the already locked snapshot row with the receipt without persisting intermediate state. */
-    boolean matchesAfter(Resource resource, Source expected, Map<Event, Instant> transitions);
+    /** Lock a capability and verify both versions, including any already replayed transitions. */
+    boolean lockTransition(Resource resource, Source before, Source expected, Map<Event, Instant> transitions);
     void retire(Resource resource, Source source);
     void reconcile(Security security);
     Optional<Change> receipt(UUID commandId);

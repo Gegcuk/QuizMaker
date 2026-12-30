@@ -33,6 +33,7 @@ final class GuestRetentionFixture implements GuestRetentionAuthority, GuestResto
     boolean missing;
     boolean incomplete;
     boolean withholdTransitions;
+    private int eventsBeforeRemovals;
     int controlCalls;
     long before;
     long selects;
@@ -74,9 +75,10 @@ final class GuestRetentionFixture implements GuestRetentionAuthority, GuestResto
         var removals = archive.query("SELECT BIN_TO_UUID(command_id) FROM guest_retention_receipt "
                         + "WHERE publication_id=UUID_TO_BIN(?) ORDER BY removed_at,command_id",
                 (row, index) -> UUID.fromString(row.getString(1)), r.publication().toString());
-        if (position <= removals.size()) {
+        long removalIndex = position - 1 - eventsBeforeRemovals;
+        if (removalIndex >= 0 && removalIndex < removals.size()) {
             var repository = new JdbcGuestRetentionRepository(archive);
-            var change = repository.receipt(removals.get((int) position - 1)).orElseThrow();
+            var change = repository.receipt(removals.get((int) removalIndex)).orElseThrow();
             var source = change.command().target().source();
             // Original rows in the archive are the exact pre-change snapshot.
             var before = repository.lock(r, source.kind(), source.id(), clock.instant()).map(row -> row.source());
@@ -84,12 +86,12 @@ final class GuestRetentionFixture implements GuestRetentionAuthority, GuestResto
         }
         return archive.queryForObject("""
                 SELECT BIN_TO_UUID(id),BIN_TO_UUID(source_id),kind,recorded_at
-                FROM retained_guest_security_event WHERE publication_id=UUID_TO_BIN(?)
+                FROM new_security_events WHERE publication_id=UUID_TO_BIN(?)
                 ORDER BY recorded_at,id LIMIT 1 OFFSET ?
                 """, (rs, i) -> new Security(w.evidenceId(), position, w.scope(), UUID.fromString(rs.getString(1)),
                 UUID.fromString(rs.getString(2)), Event.valueOf(rs.getString(3)),
                 rs.getObject(4, LocalDateTime.class).toInstant(ZoneOffset.UTC)),
-                r.publication().toString(), position - removals.size() - 1);
+                r.publication().toString(), position - 1 - (position <= eventsBeforeRemovals ? 0 : removals.size()));
     }
 
     @Override public Map<Event, Instant> transitions(Window w, Removal removal) {
@@ -97,11 +99,10 @@ final class GuestRetentionFixture implements GuestRetentionAuthority, GuestResto
         var resource = w.scope().resource();
         var source = removal.change().command().target().source();
         return archive.query("""
-                SELECT e.kind,e.recorded_at FROM retained_guest_security_event e
+                SELECT e.kind,e.recorded_at FROM new_security_events e
                 WHERE e.family=? AND e.resource_id=UUID_TO_BIN(?) AND e.publication_id=UUID_TO_BIN(?)
                     AND e.source_id=UUID_TO_BIN(?) AND e.schema_version=?
                     AND e.kind IN ('CLOSED','CONSUMED','ROTATED','FIRST_USE','WITHDRAWN')
-                    AND NOT EXISTS (SELECT 1 FROM guest_security_event b WHERE b.id=e.id)
                 """, (rs, i) -> Map.entry(Event.valueOf(rs.getString(1)),
                 rs.getObject(2, LocalDateTime.class).toInstant(ZoneOffset.UTC)), resource.family().name(),
                 resource.id().toString(), resource.publication().toString(), source.id().toString(), source.version())
@@ -144,8 +145,12 @@ final class GuestRetentionFixture implements GuestRetentionAuthority, GuestResto
             for (String table : TABLES.keySet()) sql.execute("CREATE TABLE " + catalog + "." + table + " AS SELECT * FROM " + table);
         }
 
-        // Archive the real committed changes, then put back exactly the earlier working data.
         GuestRetentionFixture restore(Scope scope, Clock clock) {
+            return restore(scope, clock, 0);
+        }
+
+        // Each restore pins an ordering of the independent changes since the snapshot.
+        GuestRetentionFixture restore(Scope scope, Clock clock, int eventsBeforeRemovals) {
             for (String table : TABLES.keySet()) {
                 sql.execute("CREATE TABLE " + catalog + ".retained_" + table + " AS SELECT * FROM " + table);
             }
@@ -172,12 +177,17 @@ final class GuestRetentionFixture implements GuestRetentionAuthority, GuestResto
             }
             archive.execute("RENAME TABLE guest_retention_receipt TO before_receipts");
             archive.execute("CREATE TABLE guest_retention_receipt AS SELECT * FROM retained_guest_retention_receipt");
+            archive.execute("""
+                    CREATE TABLE new_security_events AS SELECT e.* FROM retained_guest_security_event e
+                    WHERE NOT EXISTS (SELECT 1 FROM guest_security_event b WHERE b.id=e.id)
+                    """);
             var steps = archive.queryForObject("""
                     SELECT (SELECT COUNT(*) FROM guest_retention_receipt WHERE publication_id=UUID_TO_BIN(?))
-                         + (SELECT COUNT(*) FROM retained_guest_security_event WHERE publication_id=UUID_TO_BIN(?))
+                         + (SELECT COUNT(*) FROM new_security_events WHERE publication_id=UUID_TO_BIN(?))
                     """, Long.class, scope.resource().publication().toString(), scope.resource().publication().toString());
             var fresh = new GuestRetentionFixture(sql, clock, scope.installationId());
             fresh.archive = archive;
+            fresh.eventsBeforeRemovals = eventsBeforeRemovals;
             fresh.window = new Window(scope, UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), steps);
             return fresh;
         }

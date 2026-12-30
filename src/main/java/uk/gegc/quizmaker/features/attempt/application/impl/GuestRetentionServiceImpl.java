@@ -194,9 +194,13 @@ public class GuestRetentionServiceImpl implements GuestRetentionService {
             var before = removal.snapshot().get();
             require(existing.isEmpty(), UNAVAILABLE);
             if (!valid(before) || before.kind() != source.kind() || !before.id().equals(source.id())
-                    || !before.at().equals(source.at()) || !matches(scope, before, now())) return false;
-            if (!source.equals(before) && !confirmedTransition(window, removal, source)) return false;
-            store.retire(scope.resource(), before);
+                    || !before.at().equals(source.at())) return false;
+            if (source.equals(before)) {
+                if (!matches(scope, source, now())) return false;
+            } else if (!confirmedTransition(window, removal, before, source)) {
+                return false;
+            }
+            store.retire(scope.resource(), source);
         } else {
             require(store.lock(scope.resource(), source.kind(), source.id(), now()).isEmpty(), UNAVAILABLE);
         }
@@ -204,7 +208,7 @@ public class GuestRetentionServiceImpl implements GuestRetentionService {
         return true;
     }
 
-    private boolean confirmedTransition(Window window, Removal removal, Source source) {
+    private boolean confirmedTransition(Window window, Removal removal, Source before, Source source) {
         if (source.kind() != Kind.ENTRY && source.kind() != Kind.ACCESS) return false;
         var facts = restore.transitions(window, removal);
         if (facts == null || facts.isEmpty() || facts.size() > 3) return false;
@@ -218,7 +222,7 @@ public class GuestRetentionServiceImpl implements GuestRetentionService {
             };
             if (!applicable) return false;
         }
-        return store.matchesAfter(window.scope().resource(), source, facts);
+        return store.lockTransition(window.scope().resource(), before, source, facts);
     }
 
     private boolean matches(Scope scope, Source expected, Instant at) {

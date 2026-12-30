@@ -3520,12 +3520,19 @@ recovery evidence through commit. Only a positively identified live publication 
 For a restore, bind the installation, tenant, publication, snapshot, lineage, restore identity
 and complete ordered evidence. Require positive coverage even for an empty history.
 Replay a single verified removal or security fact per step, with its audit and checkpoint.
-Match the locked row to the authenticated snapshot and the removal receipt. Binding and
-security sources must match exactly. For an entry or access grant, the installation can supply
-independently recorded state changes between snapshot and removal through
-`GuestRestoreControl.transitions`. Project only those times onto empty fields and require
-the full resulting fingerprint to match the receipt before deleting anything. A changed guest,
-unconfirmed transition or mismatched event leaves the row intact and replay pending.
+The authenticated order is fixed for a window. A security event can precede or follow the
+removal it affects. Binding and security sources must match the snapshot and receipt exactly.
+For an entry or access grant, `GuestRestoreControl.transitions` supplies the independently
+confirmed changes between snapshot and removal, including those already replayed. Reconstruct
+both fingerprints from the same locked row. Use empty fields for those transitions at snapshot
+time and the confirmed timestamps at removal. Every other field must match both versions.
+An already populated transition field must match its timestamp and the scoped security event
+in the working journal. Missing proof or a changed guest leaves the row and checkpoint intact.
+
+For example, if a withdrawal replays first, the next step can retire the withdrawn grant.
+If removal replays first, the later journal step records the withdrawal without reissuing the
+grant. Both orders preserve the original removal time and backup deadline.
+
 A scheduling hold stops new removal. A preservation conflict also stops affected replay and
 requires restriction until explicit resolution. Verify every surviving grant, denial key,
 binding, protected result and security fact against independent evidence before serving the

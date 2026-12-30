@@ -21,7 +21,8 @@ public interface GuestRestoreControl {
 
     /**
      * Independently authenticated, write-once state changes between this snapshot and removal.
-     * Bind each fact to this exact history, publication, source ID and version. Omit existing facts.
+     * Bind each fact to this exact history, publication, source ID and version. Include transitions
+     * already replayed in this window as well as those still ahead. Omit facts present in the snapshot.
      * An adapter without this evidence can replay only exact source matches.
      */
     default Map<Event, Instant> transitions(Window window, Removal removal) { return Map.of(); }

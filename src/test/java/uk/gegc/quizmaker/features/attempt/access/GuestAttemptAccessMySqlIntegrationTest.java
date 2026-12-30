@@ -755,30 +755,134 @@ class GuestAttemptAccessMySqlIntegrationTest {
     @ParameterizedTest
     @EnumSource(value = Kind.class, names = {"ENTRY", "ACCESS"})
     void replayAcceptsOnlyIndependentlyConfirmedWithdrawalAfterSnapshot(Kind kind) {
+        replayWithdrawal(kind, 0, false);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Kind.class, names = {"ENTRY", "ACCESS"})
+    void replayCanRetireAfterWithdrawalHasAlreadyBeenApplied(Kind kind) {
+        replayWithdrawal(kind, 1, false);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1, 2})
+    void retirementCanPrecedeFollowOrSeparateFirstUseAndWithdrawal(int eventsFirst) {
+        replayWithdrawal(Kind.ACCESS, eventsFirst, true);
+    }
+
+    private void replayWithdrawal(Kind kind, int eventsFirst, boolean includeFirstUse) {
         var owner = attempt(false);
         var resource = owner.entry().resource();
         var installation = installation(resource);
         var scope = installation.scope(resource);
         var service = retention(installation);
+        var grant = includeFirstUse ? owner.execute().grant() : owner.start();
         try (var snapshot = new GuestRetentionFixture.Snapshot(sql)) {
+            if (includeFirstUse) {
+                time.set(NOW.plusSeconds(5));
+                access(managed(installation)).withGuestAccess(owner.id(), VIEW, owner.execute().transport(), a -> a.attemptId());
+            }
             time.set(NOW.plusSeconds(10).plusNanos(123456000));
-            var id = kind == Kind.ACCESS ? owner.start().id() : owner.entry().id();
-            if (kind == Kind.ACCESS) managed(installation).revokeAccess(owner.start().target(), id);
+            var id = kind == Kind.ACCESS ? grant.id() : owner.entry().id();
+            if (kind == Kind.ACCESS) managed(installation).revokeAccess(grant.target(), id);
             else managed(installation).revokeEntry(resource, id);
             time.set(NOW.plus(Duration.ofDays(32)));
             var target = service.preview(scope, kind, null, 10).eligible().stream()
                     .filter(t -> t.source().id().equals(id)).findFirst().orElseThrow();
-            var original = service.remove(new Command(UUID.randomUUID(), scope, target));
+            var command = new Command(UUID.randomUUID(), scope, target);
+            var original = service.remove(command);
             assertThat(original.outcome()).isEqualTo(Outcome.APPLIED);
-            var fresh = snapshot.restore(scope, clock);
+            var fresh = snapshot.restore(scope, clock, eventsFirst);
             var window = fresh.window;
-            var recovery = retention(fresh);
-            fresh.withholdTransitions = true;
-            assertThat(recovery.replay(scope, window.restoreId(), 0).outcome()).isEqualTo(Outcome.PENDING);
-            fresh.withholdTransitions = false;
-            assertThat(recovery.replay(scope, window.restoreId(), 0).original()).isEqualTo(original);
-            for (long i = 1; i < window.steps(); i++) recovery.replay(scope, window.restoreId(), i);
-            assertThat(retention(fresh).replay(scope, window.restoreId(), 0).complete()).isTrue();
+            assertThat(window.steps()).isEqualTo(includeFirstUse ? 3 : 2);
+            var store = new JdbcGuestRetentionRepository(sql);
+            int audits = count("execution_audit_fact");
+            for (long i = 0; i < window.steps(); i++) {
+                if (i == eventsFirst) {
+                    var row = store.lock(resource, kind, id, clock.instant()).orElseThrow();
+                    assertThat(row.source().equals(target.source())).isEqualTo(i == window.steps() - 1);
+                    fresh.withholdTransitions = true;
+                    var pending = retention(fresh).replay(scope, window.restoreId(), i);
+                    assertThat(pending.outcome()).isEqualTo(Outcome.PENDING);
+                    assertThat(pending.position()).isEqualTo(i);
+                    assertThat(store.receipt(command.id())).isEmpty();
+                    assertThat(store.lock(resource, kind, id, clock.instant())).contains(row);
+                    fresh.withholdTransitions = false;
+                }
+                var applied = retention(fresh).replay(scope, window.restoreId(), i);
+                assertThat(applied.outcome()).isEqualTo(Outcome.APPLIED);
+                assertThat(applied.position()).isEqualTo(i + 1);
+                assertThat(applied.complete()).isEqualTo(i + 1 == window.steps());
+                if (i == eventsFirst) assertThat(applied.original()).isEqualTo(original);
+                assertThat(retention(fresh).replay(scope, window.restoreId(), i)).isEqualTo(applied);
+            }
+            assertThat(retention(fresh).replay(scope, window.restoreId(), eventsFirst).complete()).isTrue();
+            assertThat(store.lock(resource, kind, id, clock.instant())).isEmpty();
+            assertThat(store.receipt(command.id()).orElseThrow().command()).isEqualTo(command);
+            assertThat(count("execution_audit_fact")).isEqualTo(audits + (int) window.steps());
+            assertThat(fresh.verifyRemaining(window)).isTrue();
+        }
+    }
+
+    private enum ReplayDrift { IDENTITY, GRANT_TIME, EVENT_TIME }
+
+    @ParameterizedTest
+    @EnumSource(ReplayDrift.class)
+    void alreadyReplayedWithdrawalCannotHideDrift(ReplayDrift drift) {
+        var owner = attempt(false);
+        var resource = owner.entry().resource();
+        var installation = installation(resource);
+        var scope = installation.scope(resource);
+        var grant = owner.start();
+        var id = grant.id().toString();
+        var other = UUID.randomUUID().toString();
+        var service = retention(installation);
+        var store = new JdbcGuestRetentionRepository(sql);
+        try (var snapshot = new GuestRetentionFixture.Snapshot(sql)) {
+            if (drift == ReplayDrift.IDENTITY) {
+                sql.update("UPDATE guest_access_capabilities SET subject_id=UUID_TO_BIN(?) WHERE id=UUID_TO_BIN(?)", other, id);
+            }
+            time.set(NOW.plusSeconds(10));
+            managed(installation).revokeAccess(grant.target(), grant.id());
+            time.set(NOW.plus(Duration.ofDays(32)));
+            var target = service.preview(scope, Kind.ACCESS, null, 10).eligible().stream()
+                    .filter(t -> t.source().id().equals(grant.id())).findFirst().orElseThrow();
+            var command = new Command(UUID.randomUUID(), scope, target);
+            assertThat(service.remove(command).outcome()).isEqualTo(Outcome.APPLIED);
+            var fresh = snapshot.restore(scope, clock, 1);
+            var restoreId = fresh.window.restoreId();
+            assertThat(retention(fresh).replay(scope, restoreId, 0).position()).isOne();
+            int changed = switch (drift) {
+                // The working row now matches the receipt but no longer matches the authenticated snapshot.
+                case IDENTITY -> sql.update("UPDATE guest_access_capabilities SET subject_id=UUID_TO_BIN(?) WHERE id=UUID_TO_BIN(?)",
+                        other, id);
+                case GRANT_TIME -> sql.update("""
+                        UPDATE guest_access_capabilities SET withdrawn_at=withdrawn_at + INTERVAL 1 MICROSECOND
+                        WHERE id=UUID_TO_BIN(?)
+                        """, id);
+                case EVENT_TIME -> sql.update("""
+                        UPDATE guest_security_event SET recorded_at=recorded_at + INTERVAL 1 MICROSECOND
+                        WHERE source_id=UUID_TO_BIN(?) AND kind='WITHDRAWN'
+                        """, id);
+            };
+            assertThat(changed).isOne();
+            var row = store.lock(resource, Kind.ACCESS, grant.id(), clock.instant()).orElseThrow();
+            assertThat(row.source().equals(target.source())).isEqualTo(drift != ReplayDrift.GRANT_TIME);
+            var checkpoint = store.checkpoint(resource, restoreId).orElseThrow();
+            int audits = count("execution_audit_fact");
+            int keys = count("guest_retired_key");
+            for (int retry = 0; retry < 2; retry++) {
+                var result = retention(fresh).replay(scope, restoreId, 1);
+                assertThat(result.outcome()).isEqualTo(Outcome.PENDING);
+                assertThat(result.position()).isOne();
+                assertThat(result.complete()).isFalse();
+            }
+            assertThat(store.receipt(command.id())).isEmpty();
+            assertThat(store.checkpoint(resource, restoreId)).contains(checkpoint);
+            assertThat(store.lock(resource, Kind.ACCESS, grant.id(), clock.instant())).contains(row);
+            assertThat(count("execution_audit_fact")).isEqualTo(audits);
+            assertThat(count("guest_retired_key")).isEqualTo(keys);
+            unavailable(() -> managed(fresh).resolve(owner.start().target(), transport(owner.startCredential())));
         }
     }
 
