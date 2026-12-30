@@ -123,6 +123,11 @@ public class FixedFormMaterializerImpl implements FixedFormMaterializer {
         }
     }
 
+    @Override
+    public void verifyCapturedStratification(UUID ownerId, UUID attemptId, UUID formId, UUID revisionId) {
+        forms.verifyCapturedStratification(ownerId, attemptId, formId, revisionId);
+    }
+
     /** Retain only the bounded conflict kind/reason, never driver causes or suppressed diagnostics. */
     private static RuntimeException persistenceFailure(RuntimeException failure) {
         var conflict = DatabaseConflictException.from(failure);
@@ -134,8 +139,7 @@ public class FixedFormMaterializerImpl implements FixedFormMaterializer {
         var selection = command.selection();
         var evidence = selection.evidence();
         var supplied = command.questionOrder();
-        require(evidence.quizRevisionId().equals(revision.id())
-                && evidence.revisionSchemaVersion() == revision.schemaVersion(), INPUT_MISMATCH);
+        require(evidence.matchesRevision(revision), INPUT_MISMATCH);
         var expected = AuthoredQuestionOrder.order(new AuthoredQuestionOrder.Input(AuthoredQuestionOrder.VERSION,
                 revision.id(), revision.schemaVersion(), supplied.evidence().policy(),
                 revision.items().stream().map(item -> new AuthoredQuestionOrder.Item(item.id(), item.authoredPosition())).toList(),

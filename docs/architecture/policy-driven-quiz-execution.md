@@ -3796,6 +3796,44 @@ ADAPTIVE
 
 ### Stratified selection
 
+[#604](https://github.com/Gegcuk/QuizMaker/issues/604) adds an explicit, server-owned
+`STRATIFIED` strategy. Existing starts retain their configured behavior. For a request
+for ten random questions without composition constraints, continue using `RANDOM_COUNT`
+with a count of ten. Stratification requires an exact total, an equivalence group, and
+versioned quota shares. For example, ten questions at 40% grade 2, 40% grade 3 and 20%
+grade 4 yield 4, 4 and 2 questions from the immutable published revision.
+
+- Shares sum to 10,000 basis points. Use largest-remainder rounding with ties in stable
+  bucket order. A quota can target a difficulty, a topic, or a topic/difficulty pair.
+  Allocation gives each selected question one place and can move a multi-topic question
+  between its eligible buckets to find a complete allocation.
+- The currently wired starts use recorded `difficulty-scale/v1` values. Legacy
+  display projections and draft edits cannot supply or alter those values. Topic-aware
+  starts require the versioned catalogue from #799. The topic allocator is covered with
+  trusted metadata fixtures.
+- The sectioned start uses the already-published policy and the existing structured
+  form validator. It selects an atomic case as a whole and preserves section and item
+  order. Publication checks that the immutable revision can satisfy the policy.
+  Selection solves independent difficulty quotas separately when every eligible case
+  belongs to a single quota. With mixed cases, publication and start run the same
+  bounded search for the number of cases of each difficulty composition. The start seed
+  selects the concrete cases and remaining independent questions after that calculation.
+  If the search reaches its work limit, the operation reports temporary unavailability.
+  An impossible allocation fails before any authoritative start effects commit.
+- The form stores exact selected occurrences and order. Its selection evidence stores
+  the quota configuration, equivalence group, allocation and existing bounded seed
+  provenance. Materialization and later use validate the saved allocation and bank size
+  against the immutable revision. Current stratified starts pass the entire revision
+  into selection, with quota eligibility and case constraints applied inside the selector.
+  Committed replay uses the saved form and verifies its evidence
+  without selecting again. Participant responses carry only the selected presentation.
+  Reporting still requires the same scoring and revision contracts to compare forms
+  in one equivalence group.
+- The authenticated D38 formal assignment uses its captured `RANDOM_COUNT` policy.
+  The current practice and published section-policy paths exercise `STRATIFIED`.
+  Proving rejection of an impossible quota on an authenticated formal assignment
+  requires a formal route with an approved stratified policy.
+
 Example:
 
 ```text

@@ -26,6 +26,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 
 import static uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResolution.Source.*;
@@ -280,6 +281,8 @@ public final class CanonicalPolicyFormat {
                 origins.put(field, author);
             }
         }
+        if (!policy.questionSelection().equals(baseline.questionSelection()))
+            authorSelectionFields(policy.questionSelection()).forEach(field -> origins.put(field, author));
         return encodeSection(BuiltInPracticePreset.REFERENCE, policy, origins);
     }
 
@@ -312,6 +315,14 @@ public final class CanonicalPolicyFormat {
             // Do not attach the exception: serializer diagnostics can include policy values.
             throw new PolicyResolutionException(CANONICALIZATION_FAILED);
         }
+    }
+
+    /** Only the algorithm version is defined by the platform for an explicit author selection. */
+    public Set<String> authorSelectionFields(ResolvedAttemptPolicy.SelectionPolicy selection) {
+        var fields = new TreeMap<String, ValueSource>();
+        collect(mapper.valueToTree(selection), "questionSelection", fields);
+        fields.remove("questionSelection.algorithmVersion");
+        return fields.keySet();
     }
 
     private Map<String, ValueSource> defaultProvenance(ResolvedAttemptPolicy policy) {

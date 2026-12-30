@@ -2235,7 +2235,7 @@ class AttemptSubmissionMySqlIntegrationTest {
             case MANUAL_SET -> QuestionSelection.Configuration.manualSet(List.of(bank.get(2), bank.get(0)));
             case RANDOM_COUNT -> QuestionSelection.Configuration.randomCount(2);
             case RANDOM_PERCENTAGE -> QuestionSelection.Configuration.randomPercentage(5_000);
-            case ALL -> throw new AssertionError("Expected a selection");
+            case ALL, STRATIFIED -> throw new AssertionError("Expected one of the original selected strategies");
         });
         assertThat(f.items()).hasSize(2);
         var ready = answerEditableSelection(f);

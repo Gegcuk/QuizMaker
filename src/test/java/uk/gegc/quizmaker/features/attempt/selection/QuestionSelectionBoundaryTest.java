@@ -7,6 +7,7 @@ import uk.gegc.quizmaker.features.attempt.application.impl.QuestionSelectionServ
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelection;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelectionException;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.RandomQuestionSelection;
+import uk.gegc.quizmaker.features.attempt.domain.model.selection.StratifiedQuestionSelection;
 import uk.gegc.quizmaker.features.attempt.infra.selection.HmacSelectionSeedSource;
 
 import java.nio.charset.StandardCharsets;
@@ -27,7 +28,8 @@ class QuestionSelectionBoundaryTest {
 
     @Test
     void compiledSelectionContract_whenInspected_hasNoIoPersistenceTransportOrMutableAuthoringDependency() throws Exception {
-        var pending = new ArrayDeque<>(List.of(QuestionSelection.class, QuestionSelectionException.class, RandomQuestionSelection.class));
+        var pending = new ArrayDeque<>(List.of(QuestionSelection.class, QuestionSelectionException.class,
+                RandomQuestionSelection.class, StratifiedQuestionSelection.class));
         while (!pending.isEmpty()) {
             var type = pending.remove();
             pending.addAll(List.of(type.getDeclaredClasses()));

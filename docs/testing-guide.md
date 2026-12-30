@@ -545,6 +545,44 @@ bounded when the quiz grows. The flag tests cover controller-compatible values a
 HTTP test verifies the same policy-version error for equivalent path spellings. The
 OpenAPI check covers the full specification and both operation groups.
 
+## Stratified question selection (#604)
+
+```sh
+python3 -B tools/agent/verify.py test StratifiedQuestionSelectionTest SelectionEvidenceJsonTest \
+  RandomQuestionSelectionTest HmacSelectionSeedSourceTest AttemptStartMySqlIntegrationTest \
+  StructuredFormMaterializerMySqlIntegrationTest
+```
+
+Exercise a published bank with three recorded difficulty levels. The stratified
+form of ten has 4/4/2 questions and the ordinary random form still has ten without
+composition requirements. Verify exact replay, conflicting quotas under the same key,
+an impossible quota, and a fault after the selection evidence insert. Fresh reads
+must show the original committed form or a complete rollback. The sectioned fixture
+starts from a published policy, preserves the whole case, and reopens the saved layout
+after restart. Publication rejects an odd-sized form from a large bank of atomic pairs.
+A published 120-question bank across five grades starts and replays a sixty-question
+form with twelve questions per grade. Run the scenario with pairs from one grade
+and with a cycle of mixed pairs across all five grades. The selector repeats both
+compositions at bank sizes of 120 and 200 across twelve seeds and checks that cases
+stay whole and a repeated seed gives the same form.
+The selector fixtures also cover mixed case sizes and an impossible difficulty split
+at a reachable total. Topic and joint quota fixtures cover a feasible reassignment,
+strict rounding, deterministic allocation and bounded search.
+
+Both materializers reject incorrect grades and an inconsistent candidate count.
+MySQL cases swap two saved allocations or alter just the saved bank size and verify
+that replay, delivery, response, submission and grading reject the discrepancy. The
+section expiry worker preserves the attempt and its section journal until the evidence
+is valid. Start, materialization and grading reuse the immutable revision they already
+load. Replay and authorized access verify the selected grades and one index-scoped
+count of the same revision in a single JDBC query. The ordinary paths add no JPA
+relationship loading.
+
+The authenticated D38 fixture starts and replays its captured `RANDOM_COUNT` form.
+Impossible quotas are covered through practice and published section policies. The
+formal acceptance case needs a formal assignment route with an approved stratified
+policy before it can be exercised through authenticated start.
+
 ## Versioned question difficulty (#1067)
 
 With JDK 17, the offline test environment, and disposable MySQL, run:

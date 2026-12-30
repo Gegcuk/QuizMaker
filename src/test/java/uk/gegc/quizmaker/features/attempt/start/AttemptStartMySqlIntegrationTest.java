@@ -121,6 +121,13 @@ import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelecti
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelection.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelection.Configuration;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelectionException;
+import uk.gegc.quizmaker.features.attempt.domain.model.selection.StratifiedQuestionSelection.Allocation;
+import uk.gegc.quizmaker.features.attempt.infra.selection.SelectionEvidenceJson;
+import uk.gegc.quizmaker.features.attempt.domain.model.form.FormMaterializationException;
+import uk.gegc.quizmaker.features.result.domain.model.AutomaticResultException;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.StratifiedQuotas;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.StratifiedQuotas.Bucket;
+import uk.gegc.quizmaker.features.attempt.domain.model.policy.StratifiedQuotas.Share;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.FixedFormException;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.FixedForm;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.AttemptDeliveryException;
@@ -1733,6 +1740,9 @@ class AttemptStartMySqlIntegrationTest {
         var policy = stored.policy();
         assertThat(stored.preset()).isEqualTo(FormalExamPolicy.REFERENCE);
         assertThat(policy.questionSelection().configuration()).isEqualTo(Configuration.randomCount(20));
+        var selectionEvidence = tx.execute(s -> formRepository.findSelection(ownerId, result.formId()).orElseThrow());
+        assertThat(selectionEvidence.configuration()).isEqualTo(Configuration.randomCount(20));
+        assertThat(selectionEvidence.allocation()).isNull();
         assertThat(policy.delivery().mode()).isEqualTo(DeliveryMode.ONE_AT_A_TIME);
         assertThat(policy.navigation()).isEqualTo(new NavigationPolicy(NavigationMode.SEQUENTIAL, new NavigationRules(1, false, false)));
         assertThat(policy.results().passThresholdBasisPoints()).isEqualTo(7_000);
@@ -6131,8 +6141,14 @@ class AttemptStartMySqlIntegrationTest {
     }
 
     private UUID draft(QuestionType type) {
+        return draft(type, null);
+    }
+
+    private UUID draft(QuestionType type, Integer grade) {
         return tx.execute(s -> {
             var q = new Question(); q.setType(type); q.setDifficulty(Difficulty.EASY); q.setQuestionText("Frozen " + type);
+            if (grade != null) q.recordDifficulty(new uk.gegc.quizmaker.features.question.domain.model.DifficultyLevel(
+                    uk.gegc.quizmaker.features.question.domain.model.DifficultyLevel.V1, grade));
             var content = (ObjectNode) QuestionContracts.example(type, QuestionContracts.View.AUTHOR);
             if (type == QuestionType.FILL_GAP)
                 content.putArray("options").add("Paris").add("Rome").add("London").add("Berlin").add("Madrid").add("Lisbon").add("Vienna");
@@ -6204,7 +6220,7 @@ class AttemptStartMySqlIntegrationTest {
         assertThat(replay.replayed()).isTrue(); assertThat(replay.attemptId()).isEqualTo(result.attemptId());
     }
 
-    @ParameterizedTest @EnumSource(SelectionMode.class)
+    @ParameterizedTest @EnumSource(value = SelectionMode.class, names = "STRATIFIED", mode = EnumSource.Mode.EXCLUDE)
     void selectedStartsPersistRealAlgorithmEvidenceAndResumeWithoutRequiringTheSeedAgain(SelectionMode mode) throws Exception {
         UUID revision = prepared();
         var bank = revisions.findById(ownerId, revision).orElseThrow().items().stream().map(i -> i.id()).toList();
@@ -6213,6 +6229,7 @@ class AttemptStartMySqlIntegrationTest {
             case MANUAL_SET -> Configuration.manualSet(List.of(bank.get(3), bank.get(1)));
             case RANDOM_COUNT -> Configuration.randomCount(2);
             case RANDOM_PERCENTAGE -> Configuration.randomPercentage(3300); // ceil(5 * .33) = 2
+            case STRATIFIED -> throw new AssertionError("Stratified selection uses its own immutable bank fixture");
         };
         var command = selected(command(revision, AnswerOrder.SHUFFLED_PER_ATTEMPT, "selected"), config);
         var result = randomStarts().start(command);
@@ -6239,6 +6256,174 @@ class AttemptStartMySqlIntegrationTest {
         assertThat(replay.attemptId()).isEqualTo(result.attemptId()); assertThat(replay.replayed()).isTrue();
         assertThat(targetSnapshot()).isEqualTo(before);
         assertThat(JSON.writeValueAsString(result)).doesNotContain("seed", "candidate", "selection", "configuration");
+    }
+
+    @Test void stratifiedStartPersistsTenQuestionsWithExactRevisionQuotasAndReplaysWithoutSelecting() throws Exception {
+        var revision = gradedBank();
+        var config = stratifiedTen(4_000, 4_000, 2_000);
+        var command = selected(command(revision, AnswerOrder.AUTHORED, "stratified-ten"), config);
+        var started = randomStarts().start(command);
+        assertCoherent(started, 10);
+        var evidence = tx.execute(status -> formRepository.findSelection(ownerId, started.formId()).orElseThrow());
+        var immutableItems = revisions.findById(ownerId, revision).orElseThrow().items().stream()
+                .collect(java.util.stream.Collectors.toMap(item -> item.id(), item -> item.question().difficultyLevel().grade()));
+        assertThat(evidence.configuration()).isEqualTo(config);
+        assertThat(evidence.random().candidateCount()).isEqualTo(15);
+        assertThat(evidence.allocation()).hasSize(10).allSatisfy(entry ->
+                assertThat(immutableItems.get(entry.itemId())).isEqualTo(entry.bucket().difficulty()));
+        assertThat(evidence.allocation().stream().collect(java.util.stream.Collectors.groupingBy(
+                entry -> entry.bucket().difficulty(), java.util.stream.Collectors.counting())))
+                .containsExactlyInAnyOrderEntriesOf(Map.of(2, 4L, 3, 4L, 4, 2L));
+        var before = targetSnapshot();
+        var replay = withSelector(input -> { throw new AssertionError("Committed replay must use the saved form"); }).start(command);
+        assertThat(replay.replayed()).isTrue();
+        assertThat(replay.formId()).isEqualTo(started.formId());
+        denied(() -> randomStarts().start(selected(command, stratifiedTen(3_000, 4_000, 3_000))), CONFLICT);
+        assertThat(targetSnapshot()).isEqualTo(before);
+        assertThat(JSON.writeValueAsString(started)).doesNotContain("allocation", "quotas", "seed", "equivalenceGroup");
+    }
+
+    @Test void ordinaryRandomTenKeepsItsExistingStrategyWithoutQuotaEvidence() {
+        var revision = gradedBank();
+        var ordinary = randomStarts().start(selected(command(revision, AnswerOrder.AUTHORED, "plain-random-ten"),
+                Configuration.randomCount(10)));
+        assertCoherent(ordinary, 10);
+        var ordinaryEvidence = tx.execute(status -> formRepository.findSelection(ownerId, ordinary.formId()).orElseThrow());
+        assertThat(ordinaryEvidence.configuration()).isEqualTo(Configuration.randomCount(10));
+        assertThat(ordinaryEvidence.random().selectedCount()).isEqualTo(10);
+        assertThat(ordinaryEvidence.allocation()).isNull();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void flatMaterializationRejectsFalseQuotaEvidence(boolean corruptBankSize) {
+        var revisionId = gradedBank();
+        var revision = revisions.findById(ownerId, revisionId).orElseThrow();
+        var config = stratifiedTen(4_000, 4_000, 2_000);
+        var bank = corruptBankSize ? IntStream.of(0, 1, 2, 3, 5, 6, 7, 8, 10, 11)
+                .mapToObj(revision.items()::get).toList() : revision.items().stream().limit(10).toList();
+        var ids = bank.stream().map(item -> item.id()).toList();
+        var order = AuthoredQuestionOrder.order(AuthoredQuestionOrder.Input.fromRevision(
+                BuiltInPracticePreset.V1.bindContent(content(revisionId)), revision, ids));
+        var form = new FixedForm(UUID.randomUUID(), 1, revisionId, IntStream.range(0, ids.size())
+                .mapToObj(i -> new FixedForm.Item(UUID.randomUUID(), ids.get(i), i)).toList());
+        var allocation = IntStream.range(0, ids.size()).mapToObj(i -> new Allocation(
+                ids.get(i), config.quotas().shares().get(i / 4).bucket())).toList();
+        var evidence = new Evidence(1, 1, revisionId, 1, config,
+                new RandomEvidence(1, new SelectionContext(1, UUID.randomUUID()), 7, "0".repeat(64), corruptBankSize ? 14 : 15, 10),
+                allocation);
+        var result = new QuestionSelection.Result(1, evidence, ids);
+        var supplied = new FixedFormMaterializer.Command(form, result, order,
+                new AnswerOrderingPolicy(AnswerOrder.AUTHORED, 1));
+        assertThatThrownBy(() -> materializer.materializeSelected(ownerId, supplied))
+                .isInstanceOfSatisfying(FormMaterializationException.class,
+                        failure -> assertThat(failure.reason()).isEqualTo(FormMaterializationException.Reason.INPUT_MISMATCH));
+        assertNoTargetRows();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void corruptedQuotaEvidenceDeniesReplayDeliveryAnswersSubmissionAndGrading(boolean corruptBankSize) {
+        var revision = gradedBank();
+        grant(ownerId, "ATTEMPT_READ", "ATTEMPT_CREATE");
+        var command = selected(command(revision, AnswerOrder.AUTHORED, "allocated-then-corrupted"),
+                stratifiedTen(4_000, 4_000, 2_000));
+        var starts = randomStarts();
+        var start = starts.start(command);
+        var visible = delivery.read(start.attemptId());
+        var clean = tx.execute(status -> formRepository.findSelection(ownerId, start.formId()).orElseThrow());
+        var corrupted = corruptBankSize ? smallerCandidateCount(clean) : swappedDifficulty(clean);
+        writeSelection(start.formId(), corrupted);
+
+        assertThatThrownBy(() -> tx.execute(status -> formRepository.findSelection(ownerId, start.formId())))
+                .isInstanceOfSatisfying(FixedFormException.class,
+                        failure -> assertThat(failure.reason()).isEqualTo(FixedFormException.Reason.INVALID_STORED_FORM));
+        denied(() -> starts.start(command), MATERIAL_UNAVAILABLE);
+        assertThatThrownBy(() -> delivery.read(start.attemptId())).isInstanceOf(AttemptDeliveryException.class);
+        var item = visible.form().items().get(0);
+        var answer = new ResponseAcceptanceService.Command(start.attemptId(), item.id(), visible.stateVersion(),
+                CommandReceipt.Key.from("answer"), QuestionType.TRUE_FALSE, JSON.createObjectNode().put("answer", true));
+        var submit = new AttemptSubmissionService.Command(start.attemptId(), visible.stateVersion(), true,
+                CommandReceipt.Key.from("submit"));
+        assertThatThrownBy(() -> responseAcceptance.accept(answer)).isInstanceOf(ResponseAcceptanceException.class);
+        assertThatThrownBy(() -> submissions.submit(submit)).isInstanceOf(AttemptSubmissionException.class);
+        assertThat(count("attempt_accepted_response")).isZero();
+        assertThat(count("attempt_submission")).isZero();
+
+        writeSelection(start.formId(), clean);
+        assertThat(starts.start(command).replayed()).isTrue();
+        var accepted = responseAcceptance.accept(answer);
+        var submitted = submissions.submit(new AttemptSubmissionService.Command(start.attemptId(), accepted.stateVersion(),
+                true, CommandReceipt.Key.from("submit")));
+        writeSelection(start.formId(), corrupted);
+        assertThatThrownBy(() -> grades.finalizeSubmission(submitted.submissionId()))
+                .isInstanceOfSatisfying(AutomaticResultException.class,
+                        failure -> assertThat(failure.reason()).isEqualTo(AutomaticResultException.Reason.CORRUPT));
+        assertThat(count("attempt_automatic_result")).isZero();
+        writeSelection(start.formId(), clean);
+        assertThat(grades.finalizeSubmission(submitted.submissionId()).items()).hasSize(10);
+    }
+
+    private void writeSelection(UUID form, Evidence evidence) {
+        assertThat(sql.update("UPDATE attempt_form_selection SET evidence_json=? WHERE form_id=UUID_TO_BIN(?)",
+                SelectionEvidenceJson.encode(evidence), form.toString())).isOne();
+    }
+
+    private static Evidence swappedDifficulty(Evidence evidence) {
+        var allocation = new ArrayList<>(evidence.allocation());
+        var first = allocation.get(0);
+        var other = allocation.stream().filter(place -> !place.bucket().equals(first.bucket())).findFirst().orElseThrow();
+        allocation.set(allocation.indexOf(other), new Allocation(other.itemId(), first.bucket()));
+        allocation.set(0, new Allocation(first.itemId(), other.bucket()));
+        return new Evidence(evidence.version(), evidence.inputVersion(), evidence.quizRevisionId(),
+                evidence.revisionSchemaVersion(), evidence.configuration(), evidence.random(), allocation);
+    }
+
+    private static Evidence smallerCandidateCount(Evidence evidence) {
+        var random = evidence.random();
+        assertThat(random.candidateCount()).isEqualTo(15);
+        var changed = new RandomEvidence(random.version(), random.context(), random.keyVersion(), random.seedFingerprint(),
+                14, random.selectedCount());
+        return new Evidence(evidence.version(), evidence.inputVersion(), evidence.quizRevisionId(),
+                evidence.revisionSchemaVersion(), evidence.configuration(), changed, evidence.allocation());
+    }
+
+    @Test void stratifiedStartRejectsAnImpossibleQuotaAndRollsBackAfterEvidenceWasWritten() {
+        var revision = gradedBank();
+        var command = command(revision, AnswerOrder.AUTHORED, "stratified-fault");
+        denied(() -> randomStarts().start(selected(command, stratifiedTen(2_000, 2_000, 6_000))), SELECTION_REJECTED);
+        assertNoTargetRows();
+
+        var valid = selected(command, stratifiedTen(4_000, 4_000, 2_000));
+        var reached = new AtomicBoolean();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.contains("INSERT INTO attempt_form_selection") && reached.compareAndSet(false, true)) {
+                assertThat(count("attempt_form_selection")).isEqualTo(1);
+                assertThat(count("attempt_form_item")).isEqualTo(10);
+                throw new SQLException("Synthetic quota evidence write failure", "08006");
+            }
+        };
+        try {
+            denied(() -> randomStarts().start(valid), PERSISTENCE_UNAVAILABLE);
+        } finally {
+            observer().reset();
+        }
+        assertThat(reached).isTrue();
+        assertNoTargetRows();
+        assertCoherent(randomStarts().start(valid), 10);
+    }
+
+    private UUID gradedBank() {
+        var bank = IntStream.range(0, 15).mapToObj(index -> draft(QuestionType.TRUE_FALSE, 2 + index / 5)).toList();
+        var revision = publish(0, bank);
+        binding.bind(quizId, revision);
+        return revision;
+    }
+
+    private static Configuration stratifiedTen(int easy, int medium, int hard) {
+        return Configuration.stratified(10, new StratifiedQuotas(1, new UUID(0, 604),
+                List.of(new Share(new Bucket(null, 2), easy), new Share(new Bucket(null, 3), medium),
+                        new Share(new Bucket(null, 4), hard))));
     }
 
     @ParameterizedTest @ValueSource(strings = {"INSERT INTO attempt_form_selection", "INSERT INTO attempt_participant_subject", "UPDATE attempt_command_receipt SET"})

@@ -55,7 +55,9 @@ public final class HmacSelectionSeedSource implements SelectionSeedSource {
         try {
             var mac = Mac.getInstance("HmacSHA256");
             mac.init(new SecretKeySpec(key, "HmacSHA256"));
-            return new SeedMaterial(keyVersion, mac.doFinal(message.array()));
+            mac.update(message.array());
+            if (configuration.quotas() != null) mac.update(SelectionEvidenceJson.quotaBytes(configuration.quotas()));
+            return new SeedMaterial(keyVersion, mac.doFinal());
         } catch (GeneralSecurityException unavailable) {
             throw new QuestionSelectionException(SEED_UNAVAILABLE);
         }

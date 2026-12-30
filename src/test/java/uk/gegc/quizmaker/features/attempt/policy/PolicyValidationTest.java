@@ -44,7 +44,8 @@ class PolicyValidationTest {
     @Test
     @DisplayName("vocabulary: when deferred modes are requested then there is no implicit activation")
     void deferredModesAndInvalidParserArgumentsFailClosed() {
-        rejected(() -> ResolvedAttemptPolicy.parseValue(SelectionMode.class, "STRATIFIED"), UNKNOWN_VALUE);
+        assertThat(ResolvedAttemptPolicy.parseValue(SelectionMode.class, "STRATIFIED")).isEqualTo(SelectionMode.STRATIFIED);
+        rejected(() -> new SelectionPolicy(SelectionMode.STRATIFIED, 1), INVALID_VALUE);
         rejected(() -> ResolvedAttemptPolicy.parseValue(DeliveryMode.class, "NOT_IMPLEMENTED"), UNKNOWN_VALUE);
         rejected(() -> ResolvedAttemptPolicy.parseValue(TimingMode.class, "PER_SECTION"), UNKNOWN_VALUE);
         rejected(() -> ResolvedAttemptPolicy.parseValue(ParticipantMode.class, "GUEST"), UNKNOWN_VALUE);
@@ -179,12 +180,13 @@ class PolicyValidationTest {
         for (Object record : records) {
             var components = record.getClass().getRecordComponents();
             for (int index = 0; index < components.length; index++) {
-                // Only the historical FREE representation omits navigation rules.
+                // Each of these values is required only for specific modes.
                 if (!components[index].getType().isPrimitive()
                         && !(record instanceof TimingPolicy && Set.of("duration", "overallDeadline").contains(components[index].getName()))
                         && !(record instanceof NavigationPolicy && components[index].getName().equals("rules"))
                         && !(record instanceof AttemptLimitPolicy && components[index].getName().equals("maximumAttempts"))
-                        && !(record instanceof SelectionPolicy && Set.of("count", "percentageBasisPoints").contains(components[index].getName()))) {
+                        && !(record instanceof SelectionPolicy
+                                && Set.of("count", "percentageBasisPoints", "quotas").contains(components[index].getName()))) {
                     arguments.add(Arguments.of(record, index, record.getClass().getSimpleName() + "." + components[index].getName()));
                 }
             }

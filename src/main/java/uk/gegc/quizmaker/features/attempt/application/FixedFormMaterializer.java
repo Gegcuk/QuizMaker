@@ -24,4 +24,7 @@ public interface FixedFormMaterializer {
 
     /** Canonical start boundary: also persist exact immutable selection evidence in the same transaction. */
     ParticipantForm materializeSelected(UUID ownerId, Command command);
+
+    /** Recheck saved allocation in the receipt owner's transaction without running selection again. */
+    void verifyCapturedStratification(UUID ownerId, UUID attemptId, UUID formId, UUID revisionId);
 }

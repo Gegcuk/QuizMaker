@@ -170,8 +170,8 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
                     """, parameters, (row, index) -> true);
             if (bound.isEmpty()) return Optional.empty();
 
-            // The participant binding is now locked through transaction completion. Read only bounded metadata;
-            // no questions, answers, policy JSON, user secrets or mutable content. The kind
+            // The participant binding is now locked through transaction completion. Return only bounded metadata.
+            // SQL reduces the captured selection mode to a boolean before returning the row. The kind
             // is on the lifecycle row. Use its primary key even if the kind filter denies,
             // so the locking read does not visit a missing (attempt, kind) index entry.
             return jdbc.query("""
@@ -190,7 +190,7 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
                         AND BINARY v.preset_id='FORMAL_EXAM' AND v.preset_version=1
                         AND v.audience_schema_version=1 AND BINARY v.audience_kind='ROSTER'
                         AND JSON_CONTAINS(v.audience_members, JSON_QUOTE(:user))) valid_formal_binding,
-                      %s, %s
+                      %s, %s, (%s) stratified
                     FROM attempt_lifecycle_state l FORCE INDEX (PRIMARY)
                     JOIN attempt_trace_stream s ON s.attempt_id=l.attempt_id
                     JOIN attempt_form f ON f.id=s.form_id
@@ -225,7 +225,7 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
                               AND n.assignment_version_id=v.id AND q.quiz_revision_id=r.id AND q.quiz_id=r.quiz_id
                               AND q.policy_version=1 AND q.notice_version=1)) valid_activity
                         """ : "(BINARY v.preset_id='ASSIGNED_COMPLETION_ACTIVITY') assigned_activity, FALSE valid_activity",
-                    switch (formKind) {
+                    JdbcStratifiedSelection.STRATIFIED_POLICY, switch (formKind) {
                 case FLAT -> "r.schema_version=1";
                 case BRANCH -> """
                         r.schema_version=4 AND EXISTS (SELECT 1 FROM attempt_branch_path bp
@@ -245,13 +245,19 @@ public class JdbcAttemptAccessRepository implements AttemptAccessRepository {
                             || (activityKind == Kind.GRADED && revisionVersion == 1 && !practiceStart);
                     var evidence = new Evidence(id(row, "quiz_id"), id(row, "owner_id"), id(row, "revision_id"),
                             id(row, "form_id"), id(row, "policy_id"), lifecycle,
-                            revisionVersion == 2 || revisionVersion == 3, assignment);
+                            revisionVersion == 2 || revisionVersion == 3, assignment, row.getBoolean("stratified"));
                     return new AccessRow(evidence, assignmentPreset, verifyPreset);
                 } catch (RuntimeException invalidEvidence) { throw new AttemptAccessException(DENIED); }
             }).stream().findFirst().map(this::verifyPreset);
         } catch (DataAccessException failure) {
             throw SafeDataAccess.sanitize(failure);
         }
+    }
+
+    @Override
+    public void verifyStratifiedForm(UUID attemptId, Evidence evidence) {
+        new JdbcStratifiedSelection(jdbc).verifyAttempt(evidence.contentOwnerId(), attemptId, evidence.formId(),
+                evidence.revisionId());
     }
 
     private Evidence verifyPreset(AccessRow row) {

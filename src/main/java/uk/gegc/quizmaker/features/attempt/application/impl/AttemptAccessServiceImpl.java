@@ -194,6 +194,7 @@ public class AttemptAccessServiceImpl implements AttemptAccessService {
             if (!resource.ownerId().equals(evidence.contentOwnerId())) throw new AttemptAccessException(DENIED);
             canCreateAttempt = resource.canCreateAttempt();
         }
+        if (evidence.stratified()) attempts.verifyStratifiedForm(attemptId, evidence);
         var granted = new Access(attemptId, operation, evidence.quizId(), evidence.revisionId(), evidence.formId(),
                 evidence.policySnapshotId(), evidence.lifecycle().rowVersion(), evidence.contentOwnerId(), evidence.lifecycle(),
                 canCreateAttempt);

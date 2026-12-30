@@ -14,6 +14,7 @@ import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransac
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions;
 import uk.gegc.quizmaker.features.attempt.domain.model.draft.AnswerDraft;
 import uk.gegc.quizmaker.features.attempt.domain.model.draft.AnswerDraftException;
+import uk.gegc.quizmaker.features.attempt.domain.model.form.FixedFormException;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.StructuredFormLayout;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.CompletionFacts;
@@ -228,6 +229,7 @@ public class SectionProgressServiceImpl implements SectionProgressService {
             var locked = lifecycle.lock(attempt);
             var bound = bindings.lockSectionEvidence(attempt, subject).orElseThrow(() -> new SectionCommandException(NOT_FOUND));
             require(locked.equals(bound.lifecycle()), CORRUPT);
+            if (bound.stratified()) bindings.verifyStratifiedForm(attempt, bound);
             var evidence = evidence(new Access(attempt, Operation.ANSWER, bound.quizId(), bound.revisionId(),
                     bound.formId(), bound.policySnapshotId(), locked.rowVersion(), bound.contentOwnerId(), locked, false));
             var prior = progress.byCommand(attempt, event.eventId());
@@ -756,6 +758,8 @@ public class SectionProgressServiceImpl implements SectionProgressService {
     private static SectionCommandException safe(RuntimeException failure) {
         AttemptTransactionException.preserve(failure);
         if (failure instanceof SectionCommandException known) return known;
+        if (failure instanceof FixedFormException form && form.reason() == FixedFormException.Reason.INVALID_STORED_FORM)
+            return new SectionCommandException(CORRUPT);
         if (failure instanceof LifecycleException denials) return new SectionCommandException(switch (denials.reason()) {
             case INCOMPLETE_REQUIRED_SCOPE -> INCOMPLETE;
             case CONFIRMATION_REQUIRED -> CONFIRMATION_REQUIRED;

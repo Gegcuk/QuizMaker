@@ -18,6 +18,8 @@ public interface FixedFormRepository {
     Optional<QuestionSelection.Evidence> findSelection(UUID ownerId, UUID formId);
     /** Reads immutable selection evidence for a form already verified in the same RC transaction. */
     Optional<QuestionSelection.Evidence> readSelection(FixedForm verifiedForm);
+    /** Validates the captured start form after receipt authorization, even if the selection row is absent. */
+    void verifyCapturedStratification(UUID ownerId, UUID attemptId, UUID formId, UUID revisionId);
     List<FixedForm> findByIds(UUID ownerId, Collection<UUID> formIds);
 
     /** Current shared reads of both roots and items in the caller transaction. */

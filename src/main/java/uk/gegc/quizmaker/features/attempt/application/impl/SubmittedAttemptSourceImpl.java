@@ -78,6 +78,8 @@ public class SubmittedAttemptSourceImpl implements SubmittedAttemptSource {
             // The structured materializer validates exclusions and pins the selected membership.
             // The section writer validates that exact layout before creating the terminal journal.
             check(p.content().sections() == SectionMode.EXPLICIT && p.content().formMode() == FormMode.PRECOMPUTED, CORRUPT);
+            if (p.questionSelection().mode() == SelectionMode.STRATIFIED)
+                verifySelectedForm(h.revisionOwnerId(), p, fixed, revision, true);
         } else if (p.content().formMode() == FormMode.PROGRESSIVE) {
             var path = branches.head(s.attemptId(), s.formId(), s.quizRevisionId(), s.policySnapshotId());
             check(revision.scenarioGraph() != null && path.formVersion() == fixed.items().size()
@@ -86,7 +88,7 @@ public class SubmittedAttemptSourceImpl implements SubmittedAttemptSource {
             check(fixed.items().stream().map(i->i.sourceItemId()).collect(Collectors.toSet())
                     .equals(revision.items().stream().map(i->i.id()).collect(Collectors.toSet())),CORRUPT);
         } else {
-            verifySelectedForm(h.revisionOwnerId(), p, fixed, revision);
+            verifySelectedForm(h.revisionOwnerId(), p, fixed, revision, false);
         }
         var resolved=contracts.resolve(h.revisionOwnerId(),revision.id());
         var responses=repository.responses(s.attemptId());
@@ -108,18 +110,21 @@ public class SubmittedAttemptSourceImpl implements SubmittedAttemptSource {
         return new Facts(s,snapshot,fixed,revision,resolved,responses);
     }
 
-    private void verifySelectedForm(UUID owner, ResolvedAttemptPolicy policy, FixedForm form, QuizRevision revision) {
+    private void verifySelectedForm(UUID owner, ResolvedAttemptPolicy policy, FixedForm form, QuizRevision revision,
+                                    boolean sectioned) {
         try {
             var selection = forms.readSelection(form).orElseThrow(() -> new Failure(CORRUPT));
             var configuration = policy.questionSelection().configuration();
             int candidateCount = revision.items().size();
             check(selection.configuration().equals(configuration)
-                    && selection.revisionSchemaVersion() == revision.schemaVersion()
+                    && selection.matchesRevision(revision)
                     && form.items().size() == configuration.selectionSize(candidateCount)
-                    && (selection.random() == null || selection.random().candidateCount() == candidateCount), CORRUPT);
-            var selected = form.items().stream().map(FixedForm.Item::sourceItemId).toList();
-            var authored = AuthoredQuestionOrder.order(AuthoredQuestionOrder.Input.fromRevision(policy, revision, selected));
-            check(authored.itemIds().equals(selected), CORRUPT);
+                    && selection.matchesCandidateCount(candidateCount), CORRUPT);
+            if (!sectioned) {
+                var selected = form.items().stream().map(FixedForm.Item::sourceItemId).toList();
+                var authored = AuthoredQuestionOrder.order(AuthoredQuestionOrder.Input.fromRevision(policy, revision, selected));
+                check(authored.itemIds().equals(selected), CORRUPT);
+            }
 
             // The existing fingerprint binds exact items and positions. Random evidence alone
             // proves the strategy and size; it cannot identify a same-size substituted set.

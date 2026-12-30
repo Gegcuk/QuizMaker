@@ -581,6 +581,7 @@ class AttemptAccessMySqlIntegrationTest {
     }
 
     @Test void metadataReadsStayBoundedAcrossSeveralOwnersQuizzesAndLargerForms() {
+        String selectionModeBit = "(BINARY JSON_UNQUOTE(JSON_EXTRACT(p.canonical_json,'$.policy.questionSelection.mode'))='STRATIFIED') stratified";
         List<Integer> totals = new ArrayList<>();
         for (int size : List.of(1, 20)) {
             List<AttemptStartService.Result> attempts = new ArrayList<>();
@@ -598,7 +599,10 @@ class AttemptAccessMySqlIntegrationTest {
                 authenticate(names.get(i)); access.requireAccess(attempts.get(i).attemptId(), Operation.VIEW);
             }
             totals.add(observer().selects.size());
-            assertThat(observer().selects).noneMatch(query -> query.contains("question_revisions") || query.contains("canonical_json") || query.contains("hashed_password"));
+            assertThat(observer().selects.stream().filter(query -> query.contains(selectionModeBit))).hasSize(attempts.size());
+            assertThat(observer().selects).noneMatch(query -> query.contains("question_revisions")
+                    || query.contains("attempt_form_selection") || query.contains("hashed_password")
+                    || query.replace(selectionModeBit, "").contains("canonical_json"));
             String bindingRead = observer().selects.stream()
                     .filter(query -> query.contains("FROM attempt_participant_subject")).findFirst().orElseThrow();
             var plan = sql.queryForMap("EXPLAIN " + bindingRead, ownerId.toString(), attempts.get(2).attemptId().toString());
