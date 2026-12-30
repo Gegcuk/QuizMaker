@@ -119,7 +119,7 @@ public class SubmittedAttemptSourceImpl implements SubmittedAttemptSource {
             check(selection.configuration().equals(configuration)
                     && selection.matchesRevision(revision)
                     && form.items().size() == configuration.selectionSize(candidateCount)
-                    && (selection.random() == null || selection.random().candidateCount() == candidateCount), CORRUPT);
+                    && selection.matchesCandidateCount(candidateCount), CORRUPT);
             if (!sectioned) {
                 var selected = form.items().stream().map(FixedForm.Item::sourceItemId).toList();
                 var authored = AuthoredQuestionOrder.order(AuthoredQuestionOrder.Input.fromRevision(policy, revision, selected));

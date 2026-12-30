@@ -3814,14 +3814,17 @@ grade 4 yield 4, 4 and 2 questions from the immutable published revision.
 - The sectioned start uses the already-published policy and the existing structured
   form validator. It selects an atomic case as a whole and preserves section and item
   order. Publication checks that the immutable revision can satisfy the policy.
-  Selection checks attainable form sizes and records reachable difficulty allocations
-  without enumerating equivalent case combinations. If the search reaches its work
-  limit, the operation reports temporary unavailability. An impossible allocation
+  Selection solves independent difficulty quotas separately when every eligible case
+  belongs to a single quota. Mixed cases use the bounded search over reachable quota
+  allocations. If the search reaches its work limit, the operation reports temporary
+  unavailability. An impossible allocation
   fails before any authoritative start effects commit.
 - The form stores exact selected occurrences and order. Its selection evidence stores
   the quota configuration, equivalence group, allocation and existing bounded seed
-  provenance. Materialization and later use validate the saved allocation against the
-  immutable grades. Committed replay uses the saved form and verifies its allocation
+  provenance. Materialization and later use validate the saved allocation and bank size
+  against the immutable revision. Current stratified starts pass the entire revision
+  into selection, with quota eligibility and case constraints applied inside the selector.
+  Committed replay uses the saved form and verifies its evidence
   without selecting again. Participant responses carry only the selected presentation.
   Reporting still requires the same scoring and revision contracts to compare forms
   in one equivalence group.

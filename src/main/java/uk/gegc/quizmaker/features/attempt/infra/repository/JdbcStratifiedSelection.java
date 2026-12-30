@@ -29,6 +29,9 @@ final class JdbcStratifiedSelection {
              JOIN question_revisions q ON q.id=i.question_revision_id
              WHERE fi.form_id=f.id)
             """;
+    private static final String REVISION_ITEM_COUNT = """
+            (SELECT COUNT(*) FROM quiz_revision_items bank WHERE bank.quiz_revision_id=f.quiz_revision_id)
+            """;
     private static final JsonMapper JSON = JsonMapper.builder().addModule(SelectionPolicyJson.module()).build();
     private final NamedParameterJdbcTemplate jdbc;
 
@@ -40,7 +43,7 @@ final class JdbcStratifiedSelection {
         try {
             var verified = jdbc.query("""
                     SELECT r.schema_version, JSON_EXTRACT(p.canonical_json,'$.policy.questionSelection') AS captured,
-                        e.evidence_json, %2$s AS grades
+                        e.evidence_json, %2$s AS grades, %3$s AS candidate_count
                     FROM attempt_trace_stream s
                     JOIN attempt_form f ON f.id=s.form_id AND f.id=UUID_TO_BIN(:form)
                     JOIN quiz_revisions r ON r.id=f.quiz_revision_id AND r.id=UUID_TO_BIN(:revision)
@@ -48,12 +51,12 @@ final class JdbcStratifiedSelection {
                     JOIN attempt_form_selection e ON e.form_id=f.id
                     WHERE s.attempt_id=UUID_TO_BIN(:attempt) AND r.owner_id=UUID_TO_BIN(:owner) AND %1$s
                     FOR SHARE OF e
-                    """.formatted(STRATIFIED_POLICY, GRADES), params, (row, index) -> {
+                    """.formatted(STRATIFIED_POLICY, GRADES, REVISION_ITEM_COUNT), params, (row, index) -> {
                 var evidence = SelectionEvidenceJson.decode(row.getString("evidence_json"));
                 return evidence.quizRevisionId().equals(revisionId)
                         && evidence.revisionSchemaVersion() == row.getInt("schema_version")
                         && evidence.configuration().equals(capturedPolicy(row.getString("captured")).configuration())
-                        && matches(evidence, row.getString("grades"));
+                        && matches(evidence, row.getString("grades"), row.getLong("candidate_count"));
             });
             if (!verified.equals(java.util.List.of(true))) throw corrupt();
         } catch (DataAccessException failure) {
@@ -62,9 +65,11 @@ final class JdbcStratifiedSelection {
     }
 
     void verifyForm(UUID formId, Evidence evidence) {
-        var grades = jdbc.queryForObject("SELECT " + GRADES + " FROM attempt_form f WHERE f.id=UUID_TO_BIN(:form)",
-                Map.of("form", privateId(formId)), String.class);
-        if (!matches(evidence, grades)) throw corrupt();
+        var verified = jdbc.queryForObject("""
+                SELECT %s AS grades, %s AS candidate_count FROM attempt_form f WHERE f.id=UUID_TO_BIN(:form)
+                """.formatted(GRADES, REVISION_ITEM_COUNT), Map.of("form", privateId(formId)),
+                (row, index) -> matches(evidence, row.getString("grades"), row.getLong("candidate_count")));
+        if (!Boolean.TRUE.equals(verified)) throw corrupt();
     }
 
     private static SelectionPolicy capturedPolicy(String policy) {
@@ -72,7 +77,8 @@ final class JdbcStratifiedSelection {
         catch (Exception invalid) { throw corrupt(); }
     }
 
-    private static boolean matches(Evidence evidence, String projection) {
+    private static boolean matches(Evidence evidence, String projection, long candidateCount) {
+        if (!evidence.matchesCandidateCount(candidateCount)) return false;
         try {
             var node = JSON.readTree(projection);
             if (node == null || !node.isObject()) return false;

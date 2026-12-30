@@ -286,6 +286,10 @@ public final class QuestionSelection {
             });
         }
 
+        public boolean matchesCandidateCount(long eligibleCount) {
+            return random == null || random.candidateCount() == eligibleCount;
+        }
+
         /** The persisted strategy currently admits only recorded difficulty, never draft or legacy grades. */
         public boolean matchesRecordedGrades(Map<UUID, Integer> selected) {
             return allocation != null && selected.size() == allocation.size() && allocation.stream().allMatch(place ->
@@ -295,6 +299,8 @@ public final class QuestionSelection {
         public boolean matchesRevision(QuizRevision revision) {
             if (!quizRevisionId.equals(revision.id()) || revisionSchemaVersion != revision.schemaVersion()) return false;
             if (allocation == null) return true;
+            // The persisted stratified contract uses the entire immutable revision as input.
+            if (!matchesCandidateCount(revision.items().size())) return false;
             var ids = new HashSet<UUID>();
             allocation.forEach(place -> ids.add(place.itemId()));
             var grades = new HashMap<UUID, Integer>();

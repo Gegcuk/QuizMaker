@@ -11,6 +11,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.*;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.attempt.application.*;
+import uk.gegc.quizmaker.features.attempt.domain.model.form.FixedFormException;
 import uk.gegc.quizmaker.features.attempt.domain.model.lifecycle.AttemptLifecycle;
 import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionCommandException;
@@ -87,6 +88,7 @@ public class AttemptExpiryServiceImpl implements AttemptExpiryService {
         var captured=new AttemptAccessService.Access(attempt,AttemptAccessService.Operation.ANSWER,bound.quizId(),bound.revisionId(),
                 bound.formId(),bound.policySnapshotId(),state.rowVersion(),bound.contentOwnerId(),state,false);
         if (flatOrBranch.isEmpty()) {
+            if (bound.stratified()) bindings.verifyStratifiedForm(attempt, bound);
             var observedAt = CommandReceipt.time(clock.instant());
             var result = sections.expireDue(captured, observedAt);
             if (result.isEmpty()) return new Result(Outcome.NOT_DUE, null);
@@ -146,6 +148,8 @@ public class AttemptExpiryServiceImpl implements AttemptExpiryService {
     }
     private static Failure safe(RuntimeException failure) {
         if (failure instanceof Failure known) return new Failure(known.reason());
+        if (failure instanceof FixedFormException form && form.reason() == FixedFormException.Reason.INVALID_STORED_FORM)
+            return new Failure(CORRUPT);
         if (failure instanceof AttemptSubmissionException submission) return new Failure(switch (submission.reason()) {
             case UNSUPPORTED -> UNSUPPORTED;
             case IN_PROGRESS, RETRYABLE, UNAVAILABLE, UNKNOWN_OUTCOME -> UNAVAILABLE;

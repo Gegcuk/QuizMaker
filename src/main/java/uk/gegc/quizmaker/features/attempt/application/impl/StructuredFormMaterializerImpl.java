@@ -161,7 +161,8 @@ public class StructuredFormMaterializerImpl implements StructuredFormMaterialize
             if (!excluded.contains(candidate.id())) eligibleCount++;
         }
         try {
-            require(selected.size() == policy.configuration().selectionSize(eligibleCount), INPUT_MISMATCH);
+            require(selected.size() == policy.configuration().selectionSize(eligibleCount)
+                    && (evidence == null || evidence.matchesCandidateCount(eligibleCount)), INPUT_MISMATCH);
         } catch (QuestionSelectionException failure) {
             throw new FormMaterializationException(INPUT_MISMATCH);
         }

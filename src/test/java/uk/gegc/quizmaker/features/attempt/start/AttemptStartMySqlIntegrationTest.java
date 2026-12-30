@@ -6294,11 +6294,14 @@ class AttemptStartMySqlIntegrationTest {
         assertThat(ordinaryEvidence.allocation()).isNull();
     }
 
-    @Test void flatMaterializationRejectsFiveEasyFiveMediumAndZeroHardWithFalseAllocation() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void flatMaterializationRejectsFalseQuotaEvidence(boolean corruptBankSize) {
         var revisionId = gradedBank();
         var revision = revisions.findById(ownerId, revisionId).orElseThrow();
         var config = stratifiedTen(4_000, 4_000, 2_000);
-        var bank = revision.items().stream().limit(10).toList();
+        var bank = corruptBankSize ? IntStream.of(0, 1, 2, 3, 5, 6, 7, 8, 10, 11)
+                .mapToObj(revision.items()::get).toList() : revision.items().stream().limit(10).toList();
         var ids = bank.stream().map(item -> item.id()).toList();
         var order = AuthoredQuestionOrder.order(AuthoredQuestionOrder.Input.fromRevision(
                 BuiltInPracticePreset.V1.bindContent(content(revisionId)), revision, ids));
@@ -6307,7 +6310,7 @@ class AttemptStartMySqlIntegrationTest {
         var allocation = IntStream.range(0, ids.size()).mapToObj(i -> new Allocation(
                 ids.get(i), config.quotas().shares().get(i / 4).bucket())).toList();
         var evidence = new Evidence(1, 1, revisionId, 1, config,
-                new RandomEvidence(1, new SelectionContext(1, UUID.randomUUID()), 7, "0".repeat(64), 15, 10),
+                new RandomEvidence(1, new SelectionContext(1, UUID.randomUUID()), 7, "0".repeat(64), corruptBankSize ? 14 : 15, 10),
                 allocation);
         var result = new QuestionSelection.Result(1, evidence, ids);
         var supplied = new FixedFormMaterializer.Command(form, result, order,
@@ -6318,7 +6321,9 @@ class AttemptStartMySqlIntegrationTest {
         assertNoTargetRows();
     }
 
-    @Test void corruptedQuotaEvidenceDeniesReplayDeliveryAnswersSubmissionAndGrading() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void corruptedQuotaEvidenceDeniesReplayDeliveryAnswersSubmissionAndGrading(boolean corruptBankSize) {
         var revision = gradedBank();
         grant(ownerId, "ATTEMPT_READ", "ATTEMPT_CREATE");
         var command = selected(command(revision, AnswerOrder.AUTHORED, "allocated-then-corrupted"),
@@ -6327,7 +6332,7 @@ class AttemptStartMySqlIntegrationTest {
         var start = starts.start(command);
         var visible = delivery.read(start.attemptId());
         var clean = tx.execute(status -> formRepository.findSelection(ownerId, start.formId()).orElseThrow());
-        var corrupted = swappedDifficulty(clean);
+        var corrupted = corruptBankSize ? smallerCandidateCount(clean) : swappedDifficulty(clean);
         writeSelection(start.formId(), corrupted);
 
         assertThatThrownBy(() -> tx.execute(status -> formRepository.findSelection(ownerId, start.formId())))
@@ -6372,6 +6377,15 @@ class AttemptStartMySqlIntegrationTest {
         allocation.set(0, new Allocation(first.itemId(), other.bucket()));
         return new Evidence(evidence.version(), evidence.inputVersion(), evidence.quizRevisionId(),
                 evidence.revisionSchemaVersion(), evidence.configuration(), evidence.random(), allocation);
+    }
+
+    private static Evidence smallerCandidateCount(Evidence evidence) {
+        var random = evidence.random();
+        assertThat(random.candidateCount()).isEqualTo(15);
+        var changed = new RandomEvidence(random.version(), random.context(), random.keyVersion(), random.seedFingerprint(),
+                14, random.selectedCount());
+        return new Evidence(evidence.version(), evidence.inputVersion(), evidence.quizRevisionId(),
+                evidence.revisionSchemaVersion(), evidence.configuration(), changed, evidence.allocation());
     }
 
     @Test void stratifiedStartRejectsAnImpossibleQuotaAndRollsBackAfterEvidenceWasWritten() {

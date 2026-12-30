@@ -1,6 +1,8 @@
 package uk.gegc.quizmaker.features.attempt.selection;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.PolicyValidationException;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.StratifiedQuotas;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.StratifiedQuotas.Bucket;
@@ -13,12 +15,15 @@ import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelecti
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelection.SelectionContext;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelectionException;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.RandomQuestionSelection;
+import uk.gegc.quizmaker.features.attempt.domain.model.selection.StratifiedQuestionSelection;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.StratifiedQuestionSelection.Allocation;
 import uk.gegc.quizmaker.features.attempt.infra.selection.SelectionEvidenceJson;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.IntStream;
@@ -119,6 +124,45 @@ class StratifiedQuestionSelectionTest {
         assertImpossibleQuickly(input(config(48, new Share(EASY, 6_000), new Share(MEDIUM, 4_000)), bank, cases));
         assertThat(RandomQuestionSelection.select(input(config(48, new Share(EASY, 5_000),
                 new Share(MEDIUM, 5_000)), bank, cases), SEED).itemIds()).hasSize(48);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {12, 20})
+    void publishedHomogeneousPairsFitFiveIndependentQuotasAcrossSeeds(int pairsPerGrade) {
+        int perGrade = pairsPerGrade * 2;
+        int bankSize = 5 * perGrade;
+        var bank = IntStream.range(0, bankSize).mapToObj(i -> item(i + 1, 1 + i / perGrade)).toList();
+        var cases = IntStream.range(0, bankSize / 2).mapToObj(i ->
+                new AtomicGroup(1, List.of(id(2 * i + 1), id(2 * i + 2)))).toList();
+        var shares = IntStream.rangeClosed(1, 5).mapToObj(grade -> new Share(new Bucket(null, grade), 2_000))
+                .toArray(Share[]::new);
+        var input = input(config(bankSize / 2, shares), bank, cases);
+        StratifiedQuestionSelection.requireFeasible(input);
+        var forms = new HashSet<List<UUID>>();
+        for (int seed = 0; seed < 12; seed++) {
+            var material = new byte[32];
+            new Random(seed).nextBytes(material);
+            var result = RandomQuestionSelection.select(input, new SeedMaterial(1, material));
+            forms.add(result.itemIds());
+            assertThat(result.evidence().random().candidateCount()).isEqualTo(bankSize);
+            assertThat(result.evidence().matchesAllocation(bank)).isTrue();
+            for (var share : shares) {
+                assertThat(result.evidence().allocation().stream().filter(place -> place.bucket().equals(share.bucket())))
+                        .hasSize(pairsPerGrade);
+            }
+            var selected = new HashSet<>(result.itemIds());
+            assertThat(cases).allSatisfy(group -> assertThat(selected.contains(group.itemIds().get(0)))
+                    .isEqualTo(selected.contains(group.itemIds().get(1))));
+        }
+        assertThat(forms.size()).isGreaterThan(1);
+    }
+
+    @Test void aFullDifficultyBucketDoesNotConsumeTheBudgetForOtherBuckets() {
+        var bank = IntStream.rangeClosed(1, 2_000).mapToObj(i -> item(i, i <= 1_500 ? 2 : 3)).toList();
+        var input = input(config(1_000, new Share(EASY, 5_000), new Share(MEDIUM, 5_000)), bank, List.of());
+        var selected = RandomQuestionSelection.select(input, SEED);
+        assertThat(selected.itemIds()).hasSize(1_000);
+        assertThat(selected.evidence().matchesAllocation(bank)).isTrue();
     }
 
     @Test void mixedCaseSizesDoNotTreatAnEvenTargetAsAttainable() {

@@ -118,6 +118,7 @@ import uk.gegc.quizmaker.features.attempt.infra.policy.CanonicalPolicyFormat;
 import uk.gegc.quizmaker.features.attempt.infra.receipt.CanonicalCommandInput;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelection;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.StratifiedQuestionSelection.Allocation;
+import uk.gegc.quizmaker.features.attempt.infra.selection.SelectionEvidenceJson;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.StratifiedQuotas;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.StratifiedQuotas.Bucket;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.StratifiedQuotas.Share;
@@ -186,6 +187,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.IntUnaryOperator;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
@@ -964,6 +966,32 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         assertThat(sql.queryForObject("SELECT COUNT(*) FROM section_execution_policies", Integer.class)).isEqualTo(before);
     }
 
+    @Test void publishedSixtyCaseBankStartsAndReplaysAnExactSixtyQuestionForm() throws Exception {
+        var shares = IntStream.rangeClosed(1, 5).mapToObj(grade -> new Share(new Bucket(null, grade), 2_000)).toList();
+        var quotas = new StratifiedQuotas(1, UUID.randomUUID(), shares);
+        var selection = SelectionPolicy.from(QuestionSelection.Configuration.stratified(60, quotas));
+        var launch = publishLaunch(60, false, null, QuestionType.MCQ_SINGLE, selection, index -> 1 + index / 24);
+        assertThat(launch.revision().items()).hasSize(120);
+        assertThat(launch.revision().caseBlocks()).hasSize(60);
+        var body = startBody(launch.revision().id(), launch.flat().version());
+        var start = startAcknowledgement(startMvc(launch.settings(true), at(NOW), true), launch, "five-grades", body, false);
+        var formId = UUID.fromString(start.path("formId").asText());
+        var saved = rc().execute(status -> new JdbcFixedFormRepository(named).findSelection(OWNER, formId).orElseThrow());
+        assertThat(saved.random().candidateCount()).isEqualTo(120);
+        assertThat(saved.allocation()).hasSize(60);
+        for (var share : shares) {
+            assertThat(saved.allocation().stream().filter(place -> place.bucket().equals(share.bucket()))).hasSize(12);
+        }
+        var selected = saved.allocation().stream().map(Allocation::itemId).collect(java.util.stream.Collectors.toSet());
+        assertThat(launch.revision().caseBlocks()).allSatisfy(group -> assertThat(selected.contains(group.itemIds().get(0)))
+                .isEqualTo(selected.contains(group.itemIds().get(1))));
+
+        var replay = startAcknowledgement(startMvc(launch.settings(false), at(NOW.plusSeconds(1)), false),
+                launch, "five-grades", body, true);
+        assertThat(replay.path("formId")).isEqualTo(start.path("formId"));
+        assertThat(launchRows(launch, "attempt_form_structure")).isOne();
+    }
+
     @Test void sectionMaterializationRejectsAWholeCaseFromTheWrongDifficulty() {
         var selection = onlyEasy(2);
         var launch = publishLaunch(2, false, null, QuestionType.MCQ_SINGLE, selection);
@@ -978,6 +1006,26 @@ class StructuredFormMaterializerMySqlIntegrationTest {
                 draft.selection(), draft.constraints(), evidence));
     }
 
+    @Test void sectionMaterializationRejectsABankSizeThatDisagreesWithItsRevisionOrWithItsEligiblePool() {
+        var selection = onlyEasy(2);
+        var launch = publishLaunch(2, false, null, QuestionType.MCQ_SINGLE, selection);
+        var revision = launch.revision();
+        var chosen = revision.caseBlocks().get(0).itemIds();
+        var draft = command(revision, launch.policy(), chosen);
+        var allocation = chosen.stream().map(id -> new Allocation(id, selection.quotas().shares().get(0).bucket())).toList();
+        var context = new QuestionSelection.SelectionContext(1, UUID.randomUUID());
+        var smallerBank = new QuestionSelection.Evidence(1, 1, revision.id(), revision.schemaVersion(),
+                selection.configuration(), new QuestionSelection.RandomEvidence(1, context, 1, "0".repeat(64), 3, 2), allocation);
+        assertSelectionRejectedBeforeWrite(new Command(draft.form(), draft.policyId(), draft.candidates(),
+                draft.selection(), draft.constraints(), smallerBank));
+
+        var fullBank = new QuestionSelection.Evidence(1, 1, revision.id(), revision.schemaVersion(),
+                selection.configuration(), new QuestionSelection.RandomEvidence(1, context, 1, "0".repeat(64), 4, 2), allocation);
+        var excluded = new Constraints(draft.constraints().source(), List.of(), List.of(revision.caseBlocks().get(1).itemIds().get(0)));
+        assertSelectionRejectedBeforeWrite(new Command(draft.form(), draft.policyId(), draft.candidates(),
+                draft.selection(), excluded, fullBank));
+    }
+
     @Test void sectionedReplayRejectsMissingQuotaEvidence() throws Exception {
         var launch = publishLaunch(2, false, null, QuestionType.MCQ_SINGLE, onlyEasy(2));
         var body = startBody(launch.revision().id(), launch.flat().version());
@@ -989,6 +1037,43 @@ class StructuredFormMaterializerMySqlIntegrationTest {
                 .andExpect(status().isServiceUnavailable())
                 .andExpect(jsonPath("$.code").value("START_MATERIAL_UNAVAILABLE"));
         assertThat(launchRows(launch, "attempt_form_structure")).isOne();
+    }
+
+    @Test void sectionExpiryDoesNotFinalizeAnAttemptWithAnIncorrectCandidateCount() throws Exception {
+        var launch = publishLaunch(2, true, null, QuestionType.MCQ_SINGLE, onlyEasy(2));
+        var body = startBody(launch.revision().id(), launch.flat().version());
+        var ack = startAcknowledgement(startMvc(launch.settings(true), at(NOW), true), launch, "expiry-bank", body, false);
+        var form = UUID.fromString(ack.path("formId").asText());
+        var attempt = UUID.fromString(ack.path("attemptId").asText());
+        var fixture = new SectionFixture(attempt, materializer.find(OWNER, form).orElseThrow(), launch.revision());
+        var due = due(fixture, 0, 0);
+        var later = at(due.deadline().plusSeconds(1));
+        var clean = rc().execute(status -> new JdbcFixedFormRepository(named).findSelection(OWNER, form).orElseThrow());
+        assertThat(clean.random().candidateCount()).isEqualTo(4);
+        var corrupted = new QuestionSelection.Evidence(clean.version(), clean.inputVersion(), clean.quizRevisionId(),
+                clean.revisionSchemaVersion(), clean.configuration(), new QuestionSelection.RandomEvidence(1,
+                clean.random().context(), clean.random().keyVersion(), clean.random().seedFingerprint(), 3, 2), clean.allocation());
+        String update = "UPDATE attempt_form_selection SET evidence_json=? WHERE form_id=UUID_TO_BIN(?)";
+        assertThat(sql.update(update, SelectionEvidenceJson.encode(corrupted), form.toString())).isOne();
+
+        SecurityContextHolder.clearContext();
+        assertThatThrownBy(() -> progression(later).applyExpiry(due))
+                .isInstanceOfSatisfying(SectionCommandException.class,
+                        failure -> assertThat(failure.reason()).isEqualTo(SectionCommandException.Reason.CORRUPT));
+        var worker = expiryWorker(later);
+        assertThatThrownBy(() -> worker.expire(attempt)).isInstanceOfSatisfying(AttemptExpiryService.Failure.class,
+                failure -> assertThat(failure.reason()).isEqualTo(AttemptExpiryService.Failure.Reason.CORRUPT));
+        assertThat(sectionRows(fixture)).isZero();
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM attempt_submission WHERE attempt_id=UUID_TO_BIN(?)",
+                Integer.class, attempt.toString())).isZero();
+
+        assertThat(sql.update(update, SelectionEvidenceJson.encode(clean), form.toString())).isOne();
+        var expired = worker.expire(attempt);
+        assertThat(expired.outcome()).isEqualTo(AttemptExpiryService.Outcome.EXPIRED);
+        var submission = expired.acknowledgement().resultId();
+        grading(later).finalizePublicPractice(submission);
+        publicResultRelease(later).releasePublicPractice(submission);
+        assertThat(releaseRows(fixture, "attempt_result_release")).isOne();
     }
 
     private static SelectionPolicy onlyEasy(int count) {
@@ -2211,6 +2296,11 @@ class StructuredFormMaterializerMySqlIntegrationTest {
 
     private LaunchFixture publishLaunch(int sectionCount, boolean timed, Duration outerDuration, QuestionType firstType,
                                         SelectionPolicy selection) {
+        return publishLaunch(sectionCount, timed, outerDuration, firstType, selection, index -> index < 2 ? 2 : 4);
+    }
+
+    private LaunchFixture publishLaunch(int sectionCount, boolean timed, Duration outerDuration, QuestionType firstType,
+                                        SelectionPolicy selection, IntUnaryOperator gradeAtPosition) {
         var quiz = UUID.randomUUID();
         sql.update("""
                 INSERT INTO quizzes(quiz_id,creator_id,category_id,title,visibility,difficulty,status,estimated_time_min,
@@ -2229,10 +2319,11 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         boolean stratified = selection.mode() == SelectionMode.STRATIFIED;
         if (stratified) {
             for (int index = 0; index < questionIds.size(); index++) {
+                int grade = gradeAtPosition.applyAsInt(index);
                 sql.update("""
                         UPDATE questions SET difficulty=?, difficulty_scale_version='difficulty-scale/v1', difficulty_grade=?
                         WHERE id=UUID_TO_BIN(?)
-                        """, index < 2 ? "EASY" : "HARD", index < 2 ? 2 : 4, questionIds.get(index).toString());
+                        """, grade <= 2 ? "EASY" : grade == 3 ? "MEDIUM" : "HARD", grade, questionIds.get(index).toString());
             }
         }
         authenticateOwner();
@@ -2995,13 +3086,16 @@ class StructuredFormMaterializerMySqlIntegrationTest {
     }
 
     private PublicPracticeResultWorkImpl resultWorker(Clock clock) {
+        return new PublicPracticeResultWorkImpl(new JdbcPublicPracticeResultWorkRepository(named), grading(clock),
+                publicResultRelease(clock), clock, metrics, manager);
+    }
+
+    private ImmediateResultReleaseServiceImpl publicResultRelease(Clock clock) {
         QuizPracticeSourceService sources = proxy(new QuizPracticeSourceServiceImpl(new JdbcQuizPracticeSourceRepository(named), revisions));
-        var release = new ImmediateResultReleaseServiceImpl(submittedSource(clock), sources,
+        return new ImmediateResultReleaseServiceImpl(submittedSource(clock), sources,
                 proxy(new JdbcAutomaticResultRepository(named)), proxy(new JdbcResultReleaseRepository(named)),
                 new ExecutionTraceServiceImpl(new JdbcExecutionTraceRepository(named), manager, clock, metrics),
                 proxy(new JdbcResultNotificationEventRepository(named)), clock, metrics, manager);
-        return new PublicPracticeResultWorkImpl(new JdbcPublicPracticeResultWorkRepository(named), grading(clock),
-                release, clock, metrics, manager);
     }
 
     @Test

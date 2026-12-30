@@ -83,16 +83,22 @@ public final class StratifiedQuestionSelection {
             else usable.add(members);
         });
         eligible.removeIf(candidate -> unavailable.contains(candidate.id()));
+
+        boolean disjoint = eligible.stream().allMatch(candidate -> candidate.buckets().size() == 1);
+        if (disjoint && usable.stream().allMatch(StratifiedQuestionSelection::homogeneous)) {
+            return allocations(quotas, independentBuckets(usable, singletons, capacities, budget));
+        }
+
         require(reachableSize(usable, singletons.size(), config.count(), budget), INSUFFICIENT_CANDIDATES);
 
         var groups = usable.stream().map(group -> group.stream().map(Candidate::id).toList()).toList();
-        var relaxed = match(eligible, capacities, new CaseChoices(Set.of(), Set.of()), config.count(), budget);
+        var relaxed = disjoint ? complete(capacities, null, eligible)
+                : match(eligible, capacities, new CaseChoices(Set.of(), Set.of()), config.count(), budget);
         require(relaxed.size() == config.count(), INSUFFICIENT_CANDIDATES);
         if (splitCase(groups, relaxed.keySet(), budget).isEmpty()) return allocations(quotas, relaxed);
 
-        // Each runtime difficulty candidate fits at most one bucket. Merge case subsets that
-        // consume the same quota counts; the remaining independent questions are interchangeable.
-        if (eligible.stream().allMatch(candidate -> candidate.buckets().size() == 1))
+        // Mixed cases couple the quotas. Merge case subsets that consume the same quota counts.
+        if (disjoint)
             return allocations(quotas, disjointBuckets(usable, singletons, capacities, budget));
 
         // Overlapping topic quotas use matching with bounded branching on split cases.
@@ -139,6 +145,65 @@ public final class StratifiedQuestionSelection {
             if (reachable.previousSetBit(count) >= count - singles) return true;
         }
         return reachable.previousSetBit(count) >= count - singles;
+    }
+
+    private static boolean homogeneous(List<Candidate> group) {
+        int bucket = group.get(0).buckets().get(0);
+        return group.stream().allMatch(candidate -> candidate.buckets().get(0) == bucket);
+    }
+
+    private static Map<UUID, Integer> independentBuckets(List<List<Candidate>> cases, List<Candidate> singles,
+                                                         List<Integer> capacities, WorkBudget budget) {
+        var buckets = new ArrayList<IndependentBucket>(capacities.size());
+        capacities.forEach(count -> buckets.add(new IndependentBucket(count, new ArrayList<>(), new ArrayList<>())));
+        cases.forEach(group -> buckets.get(group.get(0).buckets().get(0)).cases().add(group));
+        singles.forEach(candidate -> buckets.get(candidate.buckets().get(0)).singles().add(candidate));
+
+        var selected = new HashMap<UUID, Integer>();
+        for (int index = 0; index < buckets.size(); index++) {
+            for (var candidate : selectBucket(buckets.get(index), budget)) selected.put(candidate.id(), index);
+        }
+        return selected;
+    }
+
+    private static List<Candidate> selectBucket(IndependentBucket bucket, WorkBudget budget) {
+        int target = bucket.capacity();
+        var groups = bucket.cases();
+        var singles = bucket.singles();
+        require(target <= singles.size() + groups.stream().mapToInt(List::size).sum(), INSUFFICIENT_CANDIDATES);
+        if (groups.isEmpty()) return singles.subList(0, target);
+
+        // Keep work invariant across seeds. The stable sort preserves seed order among equal-sized cases.
+        groups.sort(Comparator.comparingInt(List::size));
+        var reachable = new BitSet();
+        reachable.set(0);
+        var lastGroup = new int[target + 1];
+        for (int index = 0; index < groups.size(); index++) {
+            int size = groups.get(index).size();
+            if (size > target) break;
+            // Descending totals keep the current whole case from being used twice.
+            for (int prior = reachable.previousSetBit(target - size); prior >= 0;
+                 prior = reachable.previousSetBit(prior - 1)) {
+                budget.use(1);
+                int next = prior + size;
+                if (!reachable.get(next)) {
+                    reachable.set(next);
+                    lastGroup[next] = index;
+                }
+            }
+            if (reachable.previousSetBit(target) + singles.size() >= target) break;
+        }
+
+        int caseItems = reachable.previousSetBit(target);
+        int singleCount = target - caseItems;
+        require(singleCount <= singles.size(), INSUFFICIENT_CANDIDATES);
+        var selected = new ArrayList<>(singles.subList(0, singleCount));
+        for (int remaining = caseItems; remaining > 0; ) {
+            var group = groups.get(lastGroup[remaining]);
+            selected.addAll(group);
+            remaining -= group.size();
+        }
+        return selected;
     }
 
     private static Map<UUID, Integer> disjointBuckets(List<List<Candidate>> cases, List<Candidate> singles,
@@ -246,6 +311,7 @@ public final class StratifiedQuestionSelection {
     }
 
     private record Candidate(UUID id, List<Integer> buckets) { }
+    private record IndependentBucket(int capacity, List<List<Candidate>> cases, List<Candidate> singles) { }
     private record CaseChoices(Set<UUID> required, Set<UUID> excluded) { }
     private record CasePath(List<Candidate> members, CasePath previous) { }
 

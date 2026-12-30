@@ -560,16 +560,21 @@ an impossible quota, and a fault after the selection evidence insert. Fresh read
 must show the original committed form or a complete rollback. The sectioned fixture
 starts from a published policy, preserves the whole case, and reopens the saved layout
 after restart. Publication rejects an odd-sized form from a large bank of atomic pairs.
+A published 120-question bank across five grades starts and replays a sixty-question
+form with twelve questions per grade. The selector repeats this case and the
+200-question case across twelve seeds and checks that selected cases stay whole.
 The selector fixtures also cover mixed case sizes and an impossible difficulty split
 at a reachable total. Topic and joint quota fixtures cover a feasible reassignment,
 strict rounding, deterministic allocation and bounded search.
 
-Both materializers reject a quota allocation that disagrees with the published grades.
-MySQL cases swap two saved allocations and verify that replay, delivery, response,
-submission and grading reject the discrepancy. Start, materialization and grading
-reuse the immutable revision they already load. Replay and authorized access use one
-bounded JDBC projection of the selected questions and their recorded grades when they
-do not already load the revision. The ordinary paths add no JPA relationship loading.
+Both materializers reject incorrect grades and an inconsistent candidate count.
+MySQL cases swap two saved allocations or alter just the saved bank size and verify
+that replay, delivery, response, submission and grading reject the discrepancy. The
+section expiry worker preserves the attempt and its section journal until the evidence
+is valid. Start, materialization and grading reuse the immutable revision they already
+load. Replay and authorized access verify the selected grades and one index-scoped
+count of the same revision in a single JDBC query. The ordinary paths add no JPA
+relationship loading.
 
 The authenticated D38 fixture starts and replays its captured `RANDOM_COUNT` form.
 Impossible quotas are covered through practice and published section policies. The

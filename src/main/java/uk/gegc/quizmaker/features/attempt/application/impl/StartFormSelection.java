@@ -28,7 +28,7 @@ final class StartFormSelection {
                     || !evidence.quizRevisionId().equals(input.quizRevisionId())
                     || evidence.revisionSchemaVersion() != input.revisionSchemaVersion()
                     || !evidence.random().context().equals(input.context())
-                    || evidence.random().candidateCount() != input.eligibleItems().size()
+                    || !evidence.matchesCandidateCount(input.eligibleItems().size())
                     || !evidence.matchesAllocation(input.eligibleItems()))
                 throw new QuestionSelectionException(QuestionSelectionException.Reason.INVALID_RESULT);
             outcome = "allocated";
