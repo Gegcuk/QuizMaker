@@ -586,6 +586,7 @@ class AttemptStartMySqlIntegrationTest {
         correctionAuthority.corrections.clear();
         correctionAuthority.clarifications.clear();
         sql.update("DELETE FROM formal_exam_certificate_work");
+        sql.update("DELETE FROM formal_certificate_unchanged_receipts");
         if (count("formal_certificate_transitions") > 0) {
             truncateFixtureTables("formal_certificate_reason_clarifications", "formal_certificate_transitions",
                     "formal_exam_certificates");
@@ -596,7 +597,8 @@ class AttemptStartMySqlIntegrationTest {
         sql.update("DELETE FROM attempt_manual_release_receipt");
         if (count("formal_exam_opportunities") > 0 || count("result_selection_entry") > 0) {
             truncateFixtureTables("formal_exam_risk_offers", "formal_exam_opportunities", "formal_exam_early_scores",
-                    "result_selection_risk", "result_selection_version", "result_selection_entry", "result_selection_scope");
+                    "result_selection_risk", "result_selection_correction_effects", "result_selection_version",
+                    "result_selection_entry", "result_selection_scope");
         }
         if (count("assignment_versions") > 0) {
             truncateFixtureTables("assignment_accommodation_grant_versions", "assignment_capacity_seat", "assignment_capacity_state",
@@ -3448,6 +3450,166 @@ class AttemptStartMySqlIntegrationTest {
         assertThat(certificateLifecycle.apply(correction).outcome()).isEqualTo(CertificateLifecycleService.Outcome.UNCHANGED);
         assertThat(certificateHistory.current(original.binding())).contains(original);
         assertThat(count("formal_certificate_transitions")).isZero();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false,false", "false,true,false", "false,false,true", "false,true,true",
+            "true,false,false", "true,true,false", "true,false,true", "true,true,true"})
+    void delayedNonWinningCorrectionCannotClaimAnotherEventsCertificateTransition(
+            boolean riskEnabled, boolean firstDeliveryBeforeWinnerCorrection, boolean revoke) {
+        var retakes = issuedRetakes(riskEnabled);
+        var original = retakes.certificate();
+        var nonWinning = certificateCorrection(original, retakes.predecessorId(), 2,
+                ResultSelection.Disposition.RELEASED, 6500);
+        var noChange = new CertificateLifecycleService.Transition(CertificateLifecycleService.Outcome.UNCHANGED,
+                original.id(), null, null);
+        if (firstDeliveryBeforeWinnerCorrection) {
+            assertThat(certificateLifecycle.apply(nonWinning)).isEqualTo(noChange);
+            assertThat(certificateHistory.unchanged(nonWinning.resultEventId())).contains(
+                    new CertificateLifecycleRepository.UnchangedReceipt(original.id(), original.id()));
+        }
+
+        var winning = certificateCorrection(original, 2,
+                revoke ? ResultSelection.Disposition.INVALID : ResultSelection.Disposition.RELEASED, revoke ? null : 8500);
+        var restarted = applicationContext.getAutowireCapableBeanFactory().createBean(CertificateLifecycleServiceImpl.class);
+        assertThat(restarted.apply(nonWinning)).isEqualTo(noChange);
+        assertThat(certificateHistory.current(original.binding())).contains(original);
+        assertThat(certificateHistory.transition(nonWinning.resultEventId())).isEmpty();
+        assertThat(count("formal_certificate_transitions")).isZero();
+        assertThat(certificateHistory.unchanged(nonWinning.resultEventId())).contains(
+                new CertificateLifecycleRepository.UnchangedReceipt(original.id(), original.id()));
+
+        var transition = restarted.apply(winning);
+        assertThat(transition.certificateId()).isEqualTo(original.id());
+        assertThat(transition.outcome()).isEqualTo(revoke
+                ? CertificateLifecycleService.Outcome.REVOKED : CertificateLifecycleService.Outcome.SUPERSEDED);
+        var recorded = certificateHistory.transition(winning.resultEventId()).orElseThrow();
+        assertThat(recorded.resultId()).isEqualTo(original.resultId());
+        assertThat(recorded.resultVersion()).isEqualTo(2);
+        assertThat(recorded.transition()).isEqualTo(transition);
+        assertThat(certificateHistory.unchanged(winning.resultEventId())).isEmpty();
+        assertThat(restarted.apply(winning)).isEqualTo(transition);
+        assertThat(restarted.apply(nonWinning)).isEqualTo(noChange);
+        assertThat(count("formal_certificate_unchanged_receipts")).isOne();
+        assertThat(count("formal_certificate_transitions")).isOne();
+
+        if (revoke) {
+            assertThat(certificateHistory.current(original.binding())).isEmpty();
+            assertThat(certificateHistory.latest(original.binding()).orElseThrow().revocationEventId())
+                    .isEqualTo(winning.resultEventId());
+            var wrong = new CertificateLifecycleService.Clarification(1, original.id(), original.binding(),
+                    nonWinning.resultEventId(), UUID.randomUUID());
+            correctionAuthority.clarifications.put(wrong,
+                    CertificateLifecycleService.ReasonCode.NO_LONGER_ELIGIBLE_AFTER_RECALCULATION);
+            assertLifecycleRejection(() -> restarted.clarify(wrong), CertificateLifecycleService.Rejection.DENIED);
+            var clarification = new CertificateLifecycleService.Clarification(1, original.id(), original.binding(),
+                    winning.resultEventId(), UUID.randomUUID());
+            var reason = CertificateLifecycleService.ReasonCode.RESULT_INVALIDATED;
+            correctionAuthority.clarifications.put(clarification, reason);
+            var clarified = restarted.clarify(clarification);
+            assertThat(clarified.reason()).isEqualTo(reason);
+            assertThat(certificateHistory.clarification(winning.resultEventId()).orElseThrow().clarification())
+                    .isEqualTo(clarified);
+        } else {
+            var replacement = assertCurrentCertificate(original.binding(), transition.replacementId(), original.resultId(),
+                    2, retakes.retakeReleaseId());
+            var changedReplay = new CertificateLifecycleService.Correction(1, replacement.id(), original.binding(),
+                    nonWinning.resultEventId());
+            correctionAuthority.corrections.add(changedReplay);
+            assertLifecycleRejection(() -> restarted.apply(changedReplay), CertificateLifecycleService.Rejection.CONFLICT);
+        }
+    }
+
+    @Test void onlyTheLastCorrectionCanClaimASelectionThatReturnedToTheSameVersion() {
+        var retakes = issuedRetakes(false);
+        var original = retakes.certificate();
+        var firstChange = certificateCorrection(original, retakes.predecessorId(), 2, ResultSelection.Disposition.RELEASED, 9500);
+        var intermediate = projectCertificateCorrection(original, 2, 10000);
+        var lastChange = projectCertificateCorrection(original, 3, 8500);
+        var firstEffect = selectionRepository.correctionEffect(firstChange.resultEventId()).orElseThrow();
+        var lastEffect = selectionRepository.correctionEffect(lastChange.resultEventId()).orElseThrow();
+        assertThat(firstEffect.after()).isEqualTo(lastEffect.after()).isEqualTo(new ResultSelection.SelectedVersion(
+                retakes.predecessorId(), 2));
+        assertThat(certificateLifecycle.apply(firstChange).outcome()).isEqualTo(CertificateLifecycleService.Outcome.STALE);
+        assertThat(certificateLifecycle.apply(intermediate).outcome()).isEqualTo(CertificateLifecycleService.Outcome.STALE);
+        assertThat(count("formal_certificate_transitions")).isZero();
+
+        var applied = certificateLifecycle.apply(lastChange);
+        assertThat(applied.outcome()).isEqualTo(CertificateLifecycleService.Outcome.SUPERSEDED);
+        assertCurrentCertificate(original.binding(), applied.replacementId(), retakes.predecessorId(), 2,
+                retakes.predecessorReleaseId());
+        var recorded = certificateHistory.transition(lastChange.resultEventId()).orElseThrow();
+        assertThat(recorded.resultId()).isEqualTo(original.resultId());
+        assertThat(recorded.resultVersion()).isEqualTo(3);
+        assertThat(count("formal_certificate_transitions")).isOne();
+    }
+
+    @Test void aLaterVersionOnTheSameAttemptCannotDisplaceACorrectionThatStillOwnsTheSelectionChange() {
+        var retakes = issuedRetakes(false);
+        var original = retakes.certificate();
+        var change = projectCertificateCorrection(original, 2, 6500);
+        var noChange = projectCertificateCorrection(original, 3, 6000);
+        assertThat(certificateLifecycle.apply(noChange).outcome()).isEqualTo(CertificateLifecycleService.Outcome.UNCHANGED);
+        assertThat(certificateHistory.current(original.binding())).contains(original);
+
+        var transition = certificateLifecycle.apply(change);
+        assertThat(transition.outcome()).isEqualTo(CertificateLifecycleService.Outcome.SUPERSEDED);
+        assertCurrentCertificate(original.binding(), transition.replacementId(), retakes.predecessorId(), 1,
+                retakes.predecessorReleaseId());
+        var recorded = certificateHistory.transition(change.resultEventId()).orElseThrow();
+        assertThat(recorded.resultId()).isEqualTo(original.resultId());
+        assertThat(recorded.resultVersion()).isEqualTo(2);
+        assertThat(certificateHistory.transition(noChange.resultEventId())).isEmpty();
+    }
+
+    @Test void correctionEvidenceAndUnchangedReceiptAreEachAtomicWithTheirOwningTransaction() {
+        var retakes = issuedRetakes(false);
+        var original = retakes.certificate();
+        var rolledBack = tx.execute(status -> {
+            var correction = certificateCorrection(original, retakes.predecessorId(), 2,
+                    ResultSelection.Disposition.RELEASED, 6500);
+            assertThat(selectionRepository.correctionEffect(correction.resultEventId())).isPresent();
+            status.setRollbackOnly();
+            return correction;
+        });
+        assertThat(selectionRepository.event(rolledBack.resultEventId())).isEmpty();
+        assertThat(selectionRepository.correctionEffect(rolledBack.resultEventId())).isEmpty();
+
+        var command = certificateCorrection(original, retakes.predecessorId(), 2, ResultSelection.Disposition.RELEASED, 6500);
+        var reached = new AtomicBoolean();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.contains("INSERT INTO formal_certificate_unchanged_receipts")) {
+                reached.set(true);
+                throw new SQLException("Synthetic failure after writing an unchanged receipt");
+            }
+        };
+        try {
+            assertLifecycleRejection(() -> certificateLifecycle.apply(command), CertificateLifecycleService.Rejection.UNAVAILABLE);
+        } finally {
+            observer().reset();
+        }
+        assertThat(reached).isTrue();
+        assertThat(certificateHistory.unchanged(command.resultEventId())).isEmpty();
+        assertThat(certificateHistory.current(original.binding())).contains(original);
+        var applied = certificateLifecycle.apply(command);
+        assertThat(applied.outcome()).isEqualTo(CertificateLifecycleService.Outcome.UNCHANGED);
+        assertThat(certificateLifecycle.apply(command)).isEqualTo(applied);
+        correctionAuthority.corrections.remove(command);
+        assertLifecycleRejection(() -> certificateLifecycle.apply(command), CertificateLifecycleService.Rejection.DENIED);
+        assertThat(count("formal_certificate_unchanged_receipts")).isOne();
+        assertThat(count("formal_certificate_transitions")).isZero();
+    }
+
+    @Test void anUnprocessedCorrectionWithoutRecordedSelectionEvidenceDoesNotGuessAtCausality() {
+        var original = issuedLifecycleCertificate();
+        var correction = projectCertificateCorrection(original, 2, 6500);
+        assertThat(sql.update("DELETE FROM result_selection_correction_effects WHERE event_id=UUID_TO_BIN(?)",
+                correction.resultEventId().toString())).isOne();
+
+        assertLifecycleRejection(() -> certificateLifecycle.apply(correction), CertificateLifecycleService.Rejection.NOT_READY);
+        assertThat(certificateHistory.current(original.binding())).contains(original);
+        assertThat(count("formal_certificate_transitions")).isZero();
+        assertThat(count("formal_certificate_unchanged_receipts")).isZero();
     }
 
     @Test void correctionFromAnotherPublicationOfTheSameQuizCannotChangeTheCertificate() {

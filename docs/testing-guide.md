@@ -37,9 +37,21 @@ in both directions, a mismatched disposition and a projection that is one versio
 For a technically invalid risk retake, verify the exact captured predecessor. Then correct
 either the retake or the predecessor and compare the final certificate in both delivery orders.
 With ordinary retakes, change the higher score or invalidate its result and check that the
-certificate follows the best eligible released result. A correction that leaves the selected
-result and version intact preserves the existing certificate. A result from another publication
-of the same quiz is outside the comparison scope.
+certificate follows the best eligible released result. A result from another publication of the
+same quiz is outside the comparison scope.
+
+V233 records the exact selected result and version before and after a correction under the same
+scope lock and transaction as the result version. Only the latest correction that changed the
+selection can apply a transition, and its selected version must still match. Verify this even
+when the selection returns to a previously selected version or a later version on the same
+attempt leaves selection intact. Deliver a non-winning correction before and after committing a
+correction that revokes or replaces the certificate. It receives a
+durable `UNCHANGED` receipt and creates no transition. The event and result version responsible
+for the revocation remain available for clarification. Roll back after writing the selection effect
+and inject a failure after writing the unchanged receipt, then verify rollback and retry. A current
+correction recorded before V233 without a prior certificate receipt returns `NOT_READY` because
+its selection effect is unknown.
+The added reads use indexed JDBC scalar lookups and the existing bounded result selection queries.
 
 A correction source must supply one authoritative scoped adapter before using this consumer.
 The test adapter supplies source authority only. The certificate writes, result versions and

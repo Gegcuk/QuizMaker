@@ -28,6 +28,9 @@ public interface ResultSelectionRepository {
     Optional<Version> version(UUID resultId, long number);
     Optional<Version> latestVersion(UUID resultId);
     Optional<Version> event(UUID eventId);
+    void recordCorrectionEffect(UUID eventId, CorrectionEffect effect);
+    Optional<CorrectionEffect> correctionEffect(UUID eventId);
+    Optional<UUID> latestSelectionChange(UUID scopeId);
     /** Compare the projection with immutable facts while holding the exact selection scope lock. */
     boolean matchesCurrentVersions(UUID scopeId);
     boolean earlyScoreEnabled(UUID attemptId);

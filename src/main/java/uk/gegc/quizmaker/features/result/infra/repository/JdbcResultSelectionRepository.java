@@ -240,6 +240,44 @@ public class JdbcResultSelectionRepository implements ResultSelectionRepository 
                 id("event", eventId), JdbcResultSelectionRepository::storedVersion);
     }
 
+    @Override public void recordCorrectionEffect(UUID eventId, CorrectionEffect effect) {
+        var before = effect.before();
+        var after = effect.after();
+        update("""
+                INSERT INTO result_selection_correction_effects
+                    (event_id, scope_id, before_result_id, before_version, after_result_id, after_version)
+                VALUES (UUID_TO_BIN(:event), UUID_TO_BIN(:scope), UUID_TO_BIN(:before), :beforeVersion,
+                        UUID_TO_BIN(:after), :afterVersion)
+                """, id("event", eventId).addValue("scope", effect.scopeId().toString())
+                .addValue("before", before == null ? null : before.resultId().toString())
+                .addValue("beforeVersion", before == null ? null : before.version())
+                .addValue("after", after == null ? null : after.resultId().toString())
+                .addValue("afterVersion", after == null ? null : after.version()));
+    }
+
+    @Override public Optional<CorrectionEffect> correctionEffect(UUID eventId) {
+        return one("""
+                SELECT BIN_TO_UUID(scope_id) scope_id, BIN_TO_UUID(before_result_id) before_id, before_version,
+                       BIN_TO_UUID(after_result_id) after_id, after_version
+                FROM result_selection_correction_effects WHERE event_id=UUID_TO_BIN(:event)
+                """, id("event", eventId), (row, n) -> new CorrectionEffect(uuid(row, "scope_id"),
+                selectedVersion(row, "before_id", "before_version"), selectedVersion(row, "after_id", "after_version")));
+    }
+
+    @Override public Optional<UUID> latestSelectionChange(UUID scopeId) {
+        // Sequence allocation and the selected result snapshots are serialized by the scope lock.
+        return one("""
+                SELECT BIN_TO_UUID(event_id) event_id FROM result_selection_correction_effects
+                WHERE scope_id=UUID_TO_BIN(:scope) AND selection_changed=TRUE
+                ORDER BY sequence_id DESC LIMIT 1
+                """, id("scope", scopeId), (row, n) -> uuid(row, "event_id"));
+    }
+
+    private static SelectedVersion selectedVersion(ResultSet row, String idColumn, String versionColumn) throws SQLException {
+        var result = uuid(row, idColumn);
+        return result == null ? null : new SelectedVersion(result, row.getLong(versionColumn));
+    }
+
     @Override public boolean earlyScoreEnabled(UUID attemptId) {
         return !earlyScoreAttempts(List.of(attemptId)).isEmpty();
     }

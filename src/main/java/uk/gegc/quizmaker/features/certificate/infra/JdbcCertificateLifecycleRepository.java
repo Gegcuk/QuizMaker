@@ -101,6 +101,22 @@ public class JdbcCertificateLifecycleRepository implements CertificateLifecycleR
                 }).stream().findFirst();
     }
 
+    @Override public Optional<UnchangedReceipt> unchanged(UUID eventId) {
+        return sql.query("""
+                SELECT BIN_TO_UUID(requested_certificate_id) requested_id, BIN_TO_UUID(certificate_id) certificate_id
+                FROM formal_certificate_unchanged_receipts WHERE event_id=UUID_TO_BIN(:event)
+                """, Map.of("event", key(eventId)), (row, index) -> new UnchangedReceipt(
+                id(row, "requested_id"), id(row, "certificate_id"))).stream().findFirst();
+    }
+
+    @Override public void recordUnchanged(UUID eventId, UnchangedReceipt receipt) {
+        sql.update("""
+                INSERT INTO formal_certificate_unchanged_receipts (event_id, requested_certificate_id, certificate_id)
+                VALUES (UUID_TO_BIN(:event), UUID_TO_BIN(:request), UUID_TO_BIN(:certificate))
+                """, Map.of("event", key(eventId), "request", key(receipt.requestedCertificateId()),
+                "certificate", key(receipt.certificateId())));
+    }
+
     @Override public boolean close(UUID certificateId) {
         return sql.update("""
                 UPDATE formal_exam_certificates SET current_slot=NULL

@@ -4,6 +4,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Clock;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Supplier;
 import org.springframework.dao.DuplicateKeyException;
@@ -27,6 +28,7 @@ import uk.gegc.quizmaker.features.certificate.domain.repository.CertificateLifec
 import uk.gegc.quizmaker.features.certificate.domain.repository.CertificateLifecycleRepository.Certificate;
 import uk.gegc.quizmaker.features.certificate.domain.repository.CertificateLifecycleRepository.RecordedClarification;
 import uk.gegc.quizmaker.features.certificate.domain.repository.CertificateLifecycleRepository.RecordedTransition;
+import uk.gegc.quizmaker.features.certificate.domain.repository.CertificateLifecycleRepository.UnchangedReceipt;
 import uk.gegc.quizmaker.features.result.domain.model.ResultSelection;
 import uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Location;
 import uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Version;
@@ -89,6 +91,12 @@ public class CertificateLifecycleServiceImpl implements CertificateLifecycleServ
                     && saved.resultVersion() == version.number(), CONFLICT);
             return new Completion<>(saved.transition(), "replayed");
         }
+        var unchanged = lifecycle.unchanged(command.resultEventId());
+        if (unchanged.isPresent()) {
+            var saved = unchanged.get();
+            require(saved.requestedCertificateId().equals(requested.id()), CONFLICT);
+            return new Completion<>(unchangedResult(saved.certificateId()), "replayed");
+        }
         var location = location(version.resultId());
         if (!inScope(location, requested.resultId())) return stale(requested);
         var publication = assignments.retainedFormalPublication(binding.assignmentId(), binding.publicationId())
@@ -102,8 +110,14 @@ public class CertificateLifecycleServiceImpl implements CertificateLifecycleServ
                 && scope.revisionId().equals(publication.quizRevisionId())
                 && publication.scope().equals(binding.scope()), DENIED);
         require(results.matchesCurrentVersions(location.scopeId()), NOT_READY);
-        var authoritative = results.latestVersion(version.resultId()).orElseThrow(() -> new Rejected(NOT_READY));
-        if (!authoritative.equals(version)) return stale(requested);
+        var evidence = results.correctionEffect(version.eventId());
+        if (evidence.isEmpty()) {
+            var authoritative = results.latestVersion(version.resultId()).orElseThrow(() -> new Rejected(NOT_READY));
+            if (!authoritative.equals(version)) return stale(requested);
+            throw new Rejected(NOT_READY);
+        }
+        var effect = evidence.get();
+        require(effect.scopeId().equals(location.scopeId()), DENIED);
 
         var latest = lifecycle.latest(binding).orElseThrow(() -> new Rejected(NOT_READY));
         require(latest.binding().equals(binding) && inScope(location, latest.resultId()), CONFLICT);
@@ -112,10 +126,17 @@ public class CertificateLifecycleServiceImpl implements CertificateLifecycleServ
 
         var activity = lifecycle.resultActivity(version.resultId(), binding).orElseThrow(() -> new Rejected(DENIED));
         if (version.disposition() == ResultSelection.Disposition.RELEASED) require(activity == Classification.GRADED, NOT_READY);
-        // A correction can change the winner of the comparison without changing its scope.
-        var proof = replacement(opportunities.evaluateReplacement(publication, entrant), location, binding, activity);
+        if (!effect.changedSelection()) return recordUnchanged(command, latest);
+        // A later version on the same attempt may leave the selected result intact.
+        // In that case, the last correction that changed selection still owns the transition.
+        if (results.latestSelectionChange(location.scopeId()).filter(version.eventId()::equals).isEmpty()) {
+            return stale(requested);
+        }
+        var evaluation = opportunities.evaluateReplacement(publication, entrant);
+        if (!Objects.equals(effect.after(), evaluation.selected())) return stale(requested);
+        var proof = replacement(evaluation.eligibility(), location, binding, activity);
         if ((revokedBy != null && proof == null) || (latest.current() && stillCurrent(latest, proof))) {
-            return new Completion<>(new Transition(Outcome.UNCHANGED, latest.id(), null, null), "unchanged");
+            return recordUnchanged(command, latest);
         }
         var now = CommandReceipt.time(clock.instant());
         if (latest.current()) require(lifecycle.close(latest.id()), CONFLICT);
@@ -131,6 +152,15 @@ public class CertificateLifecycleServiceImpl implements CertificateLifecycleServ
         lifecycle.record(command.resultEventId(), new RecordedTransition(requested.id(), version.resultId(),
                 version.number(), transition, verifiedReason, revokedBy));
         return new Completion<>(transition, transition.outcome().name().toLowerCase(Locale.ROOT));
+    }
+
+    private Completion<Transition> recordUnchanged(Correction command, Certificate latest) {
+        lifecycle.recordUnchanged(command.resultEventId(), new UnchangedReceipt(command.certificateId(), latest.id()));
+        return new Completion<>(unchangedResult(latest.id()), "unchanged");
+    }
+
+    private static Transition unchangedResult(UUID certificateId) {
+        return new Transition(Outcome.UNCHANGED, certificateId, null, null);
     }
 
     private static Completion<Transition> stale(Certificate requested) {

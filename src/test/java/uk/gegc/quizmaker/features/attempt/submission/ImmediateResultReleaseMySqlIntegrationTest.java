@@ -338,7 +338,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
     static final List<QuestionType> FAMILIES = List.of(QuestionType.MCQ_SINGLE, QuestionType.MCQ_MULTI,
             QuestionType.TRUE_FALSE, QuestionType.FILL_GAP, QuestionType.ORDERING);
     static final List<String> TARGET_TABLES = List.of("result_notice_restore_checkpoint", "result_notice_suppression",
-            "result_notice_erasure", "result_notice_retention_scope", "result_selection_risk", "result_selection_version",
+            "result_notice_erasure", "result_notice_retention_scope", "result_selection_risk", "result_selection_correction_effects", "result_selection_version",
             "result_selection_entry", "result_selection_scope", "result_notice_mail_attempt", "result_notice_mail_handoff",
             "result_notice_manual_mail", "result_notice_mail",
             "result_notice_operator_quiz", "result_notice_receipt", "result_notice", "result_notice_preferences","attempt_practice_language_selection",

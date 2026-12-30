@@ -193,13 +193,14 @@ public class FormalExamOpportunityServiceImpl implements FormalExamOpportunitySe
         return issuanceEligibility(reconcile(context, scope), scope, approval);
     }
 
-    @Override public IssuanceEligibility evaluateReplacement(RetainedFormalPublication publication, Scope scope) {
+    @Override public ReplacementEvaluation evaluateReplacement(RetainedFormalPublication publication, Scope scope) {
         require(TransactionSynchronizationManager.isActualTransactionActive(), ELIGIBILITY_UNAVAILABLE);
         AttemptTransactions.requireCompatible(transaction.getTransactionManager(), true);
         require(scope.kind() == RetakeEligibility.ContextKind.ASSIGNMENT, ELIGIBILITY_UNAVAILABLE);
         var current = inspect(publication.id(), publication.policy(), publication.closesAt(), scope, false);
         require(current.state() != null && current.state().closure() != null, ELIGIBILITY_UNAVAILABLE);
-        return issuanceEligibility(current, scope, null);
+        return new ReplacementEvaluation(ResultSelection.SelectedVersion.from(current.selected()),
+                issuanceEligibility(current, scope, null));
     }
 
     private IssuanceEligibility issuanceEligibility(Snapshot current, Scope scope, Approval approval) {

@@ -27,6 +27,10 @@ public interface CertificateLifecycleRepository {
         @Override public String toString() { return "RecordedCertificateTransition[redacted]"; }
     }
 
+    record UnchangedReceipt(UUID requestedCertificateId, UUID certificateId) {
+        @Override public String toString() { return "CertificateUnchangedReceipt[redacted]"; }
+    }
+
     record RecordedClarification(UUID evidenceId, UUID revocationEventId, Clarified clarification) {
         @Override public String toString() { return "RecordedCertificateClarification[redacted]"; }
     }
@@ -36,9 +40,11 @@ public interface CertificateLifecycleRepository {
     Optional<Certificate> latest(Binding binding);
     Optional<Classification> resultActivity(UUID resultId, Binding binding);
     Optional<RecordedTransition> transition(UUID eventId);
+    Optional<UnchangedReceipt> unchanged(UUID eventId);
     boolean close(UUID certificateId);
     boolean retireLatest(UUID certificateId);
     void record(UUID eventId, RecordedTransition transition);
+    void recordUnchanged(UUID eventId, UnchangedReceipt receipt);
     Optional<RecordedClarification> clarification(UUID revocationEventId);
     void record(RecordedClarification clarification);
 }

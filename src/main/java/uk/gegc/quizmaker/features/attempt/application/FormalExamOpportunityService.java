@@ -13,6 +13,7 @@ import uk.gegc.quizmaker.features.attempt.domain.repository.FormalExamOpportunit
 import uk.gegc.quizmaker.features.attempt.domain.model.retake.RetakeEligibility.Scope;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelection;
 import uk.gegc.quizmaker.features.attempt.domain.model.subject.AttemptSubject;
+import uk.gegc.quizmaker.features.result.domain.model.ResultSelection.SelectedVersion;
 
 public interface FormalExamOpportunityService {
     record RiskOffer(UUID id, Instant deadline) { }
@@ -29,6 +30,7 @@ public interface FormalExamOpportunityService {
         record Deferred(Instant dueAt) implements IssuanceEligibility { }
         enum Waiting implements IssuanceEligibility { PENDING, INELIGIBLE, APPROVAL_REQUIRED }
     }
+    record ReplacementEvaluation(SelectedVersion selected, IssuanceEligibility eligibility) { }
     record StartPlan(QuestionSelection.Result retainedSelection, Instant deadline, boolean first, Offer risk, Instant acceptedAt) { }
 
     Progress read(Reference publication);
@@ -51,5 +53,5 @@ public interface FormalExamOpportunityService {
      * The correction consumer has verified scope and holds the entrant and result selection guards.
      * The holder's current login and participant permissions are not correction authority.
      */
-    IssuanceEligibility evaluateReplacement(RetainedFormalPublication publication, Scope scope);
+    ReplacementEvaluation evaluateReplacement(RetainedFormalPublication publication, Scope scope);
 }
