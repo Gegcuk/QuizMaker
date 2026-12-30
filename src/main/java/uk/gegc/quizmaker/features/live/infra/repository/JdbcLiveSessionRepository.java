@@ -1,8 +1,10 @@
 package uk.gegc.quizmaker.features.live.infra.repository;
 
 import org.springframework.dao.DataAccessException;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
+import uk.gegc.quizmaker.features.live.application.LiveRecoveryAccess;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession.StandingsPolicy;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSessionException;
@@ -30,15 +32,19 @@ public class JdbcLiveSessionRepository implements LiveSessionRepository {
                    BIN_TO_UUID(revision_id) revision_id, mode, config_version, capacity, round_seconds, standings_policy, team_count,
                    state_version, created_at, started_at, BIN_TO_UUID(start_command_id) start_command_id
             FROM live_sessions
+            WHERE NOT EXISTS (SELECT 1 FROM live_retention_receipts r
+                              WHERE r.session_id=live_sessions.id AND r.kind='ROUNDS')
             """;
     private static final String BY_CREATE = COLUMNS
-            + "WHERE host_id=UUID_TO_BIN(:host) AND create_command_id=UUID_TO_BIN(:command)";
+            + "AND host_id=UUID_TO_BIN(:host) AND create_command_id=UUID_TO_BIN(:command)";
     private static final String BY_SESSION = COLUMNS
-            + "WHERE id=UUID_TO_BIN(:id) AND quiz_id=UUID_TO_BIN(:quiz) AND host_id=UUID_TO_BIN(:host)";
+            + "AND id=UUID_TO_BIN(:id) AND quiz_id=UUID_TO_BIN(:quiz) AND host_id=UUID_TO_BIN(:host)";
 
     private final NamedParameterJdbcTemplate sql;
+    private final LiveRecoveryAccess recovery;
 
-    public JdbcLiveSessionRepository(NamedParameterJdbcTemplate sql) {
+    public JdbcLiveSessionRepository(NamedParameterJdbcTemplate sql, LiveRecoveryAccess recovery) {
+        this.recovery = recovery;
         this.sql = sql;
     }
 
@@ -91,13 +97,13 @@ public class JdbcLiveSessionRepository implements LiveSessionRepository {
 
     @Override
     public Optional<LiveSession> lockForRoundExpiry(UUID sessionId) {
-        return find(COLUMNS + "WHERE id=UUID_TO_BIN(:id) FOR UPDATE", Map.of("id", sessionId.toString()))
+        return find(COLUMNS + "AND id=UUID_TO_BIN(:id) FOR UPDATE", Map.of("id", sessionId.toString()))
                 .map(StartState::session);
     }
 
     @Override
     public Optional<LiveSession> tryLockForRoundRecovery(UUID sessionId) {
-        return find(COLUMNS + "WHERE id=UUID_TO_BIN(:id) FOR UPDATE SKIP LOCKED",
+        return find(COLUMNS + "AND id=UUID_TO_BIN(:id) FOR UPDATE SKIP LOCKED",
                 Map.of("id", sessionId.toString())).map(StartState::session);
     }
 
@@ -120,7 +126,11 @@ public class JdbcLiveSessionRepository implements LiveSessionRepository {
     }
 
     private Optional<StartState> find(String query, Map<String, ?> key) {
-        return safe(() -> sql.query(query, key, (row, index) -> mapped(row))).stream().findFirst();
+        var result = safe(() -> sql.query(query, key, (row, index) -> mapped(row))).stream().findFirst();
+        if (result.isPresent() && !recovery.available(result.get().session().id())) {
+            throw new DataAccessResourceFailureException("Live recovery pending");
+        }
+        return result;
     }
 
     private static StartState mapped(ResultSet row) throws SQLException {

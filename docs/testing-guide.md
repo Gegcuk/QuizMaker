@@ -2388,6 +2388,44 @@ state. The V175 upgrade fixture retains the old writer's events and SSE evidence
 These paths use scalar JDBC queries. Finish with the four-worker clean
 verification gate.
 
+## Live outcome retention and recovery (#1052)
+
+Use the isolated MySQL setup above with JDK 17 and run the focused cases first.
+
+```bash
+./mvnw -o test '-Dtest=LiveEventDeliveryActivationTest,QuizPublicationMySqlIntegrationTest#liveRetention*+liveRestore*+liveResume*+liveOutboxUpgrade*'
+```
+
+The publication fixture applies V177 audit and V235 retention alongside its
+historical Live upgrade track. It uses real Live writers, a controlled clock
+and a local installation double. Compare committed worker receipts with
+preview, exercise a concurrent hold and check an unrelated session. Disconnect
+after observing deletion, receipt, audit and delivery together on the committing
+connection. Check both rollback and lost acknowledgement from fresh transactions.
+Compare one and two parents at the JDBC statement boundary, including the
+response and score graph. No JPA relationship traversal is involved.
+
+Keep the V235 event index installed even after the V164 upgrade fixture rebuilds
+the outbox. Check the captured 64-event replay with `EXPLAIN`. It must use
+`PRIMARY` in round order without a filesort. A 65-event gap still uses a snapshot.
+Pause the host between session and transition reads and race it against history
+removal in both orders. Observe the shared and exclusive InnoDB locks, an
+independent room advancing, and only the original finished state or a missing
+session.
+
+Save committed pre-cleanup rows and an independent copy of the worker receipt.
+Disable the original adapter and restore the earlier rows. Rebuild the readers,
+control, guard and database connections in a parentless Spring context. Close
+it after replay and resume from the durable checkpoint in another fresh context
+with the same journal. Verify blocked resume, standings, scoring and dispatch
+and repeat the original step after verification. Check the original
+removal time and backup deadline, authorized snapshots, surviving scores and
+absence of retired events. Incomplete coverage and a different history of the
+same length must keep access closed. Exercise the local Live Postman folders
+31, 32 and 40–42 and the full four-worker verification gate. These checks
+establish local behavior only. See the [activation requirements](architecture/policy-driven-quiz-execution.md#live-outcome-retention-and-recovery-1052)
+for independent installation evidence and backup verification.
+
 ## Individual Live provisional scoring (#656)
 
 Use JDK 17 and the existing offline launcher with disposable MySQL. Start with

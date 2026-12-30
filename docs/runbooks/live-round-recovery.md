@@ -198,7 +198,9 @@ the raw event lifecycle.
 ## Raw Live event retention (#1007)
 
 V176 adds the age index, a persisted scan position and an audited registry of
-holds scoped to one Live session. Apply V176 before enabling
+holds scoped to one Live session. With #1052, also apply V235 and satisfy
+the [managed recovery prerequisites](../architecture/policy-driven-quiz-execution.md#live-outcome-retention-and-recovery-1052)
+before enabling
 `quizmaker.live.event-retention.enabled`, which defaults to off. Older round
 writers and the SSE adapter can continue to use the outbox after the additive
 migration. #671 owns the combined rollout proof. Enable cleanup only once

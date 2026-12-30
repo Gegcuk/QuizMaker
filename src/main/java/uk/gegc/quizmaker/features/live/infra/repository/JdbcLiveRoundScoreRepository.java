@@ -1,9 +1,11 @@
 package uk.gegc.quizmaker.features.live.infra.repository;
 
 import org.springframework.dao.DataAccessException;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.PreparedStatementSetter;
 import org.springframework.stereotype.Repository;
+import uk.gegc.quizmaker.features.live.application.LiveRecoveryAccess;
 import uk.gegc.quizmaker.features.live.domain.model.LiveRoundScore;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveRoundScoreRepository;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ContractVersion;
@@ -21,16 +23,22 @@ import java.util.function.Supplier;
 @Repository
 public class JdbcLiveRoundScoreRepository implements LiveRoundScoreRepository {
     private final JdbcTemplate jdbc;
+    private final LiveRecoveryAccess recovery;
 
-    public JdbcLiveRoundScoreRepository(JdbcTemplate jdbc) {
+    public JdbcLiveRoundScoreRepository(JdbcTemplate jdbc, LiveRecoveryAccess recovery) {
+        this.recovery = recovery;
         this.jdbc = jdbc;
     }
 
     @Override
     public boolean lockAcceptedResponse(UUID responseId) {
-        return safe(() -> !jdbc.query("""
-                SELECT 1 FROM live_round_responses WHERE id=UUID_TO_BIN(?) FOR UPDATE
-                """, responseKey(responseId), (row, index) -> 1).isEmpty());
+        var session = safe(() -> jdbc.query("""
+                SELECT BIN_TO_UUID(session_id) FROM live_round_responses WHERE id=UUID_TO_BIN(?) FOR UPDATE
+                """, responseKey(responseId), (row, index) -> UUID.fromString(row.getString(1))));
+        if (!session.isEmpty() && !recovery.available(session.get(0))) {
+            throw new DataAccessResourceFailureException("Live recovery pending");
+        }
+        return !session.isEmpty();
     }
 
     @Override

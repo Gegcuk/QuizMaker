@@ -18,6 +18,12 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
+import org.springframework.boot.autoconfigure.ImportAutoConfiguration;
+import org.springframework.boot.autoconfigure.domain.EntityScan;
+import org.springframework.boot.autoconfigure.jdbc.JdbcTemplateAutoConfiguration;
+import org.springframework.boot.autoconfigure.orm.jpa.HibernateJpaAutoConfiguration;
+import org.springframework.boot.test.context.ConfigDataApplicationContextInitializer;
+import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
 import org.springframework.boot.autoconfigure.task.TaskSchedulingAutoConfiguration;
 import org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabase;
 import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
@@ -230,6 +236,16 @@ import uk.gegc.quizmaker.features.learning.api.LearningSessionErrorHandler;
 import uk.gegc.quizmaker.features.live.application.LiveResponseService;
 import uk.gegc.quizmaker.features.live.application.LiveRoundScoringService;
 import uk.gegc.quizmaker.features.live.application.LiveStandingsService;
+import uk.gegc.quizmaker.features.live.application.LiveRetentionService;
+import uk.gegc.quizmaker.features.live.application.LiveRetentionService.Kind;
+import uk.gegc.quizmaker.features.live.application.LiveRetentionControl;
+import uk.gegc.quizmaker.features.live.application.impl.LiveRecoveryGuard;
+import uk.gegc.quizmaker.features.live.application.impl.LiveRetentionServiceImpl;
+import uk.gegc.quizmaker.features.live.domain.repository.LiveRetentionRepository;
+import uk.gegc.quizmaker.features.live.infra.repository.JdbcLiveRetentionRepository;
+import uk.gegc.quizmaker.features.attempt.audit.application.ExecutionAuditService;
+import uk.gegc.quizmaker.features.attempt.audit.application.impl.ExecutionAuditServiceImpl;
+import uk.gegc.quizmaker.features.attempt.audit.infra.JdbcExecutionAuditRepository;
 import uk.gegc.quizmaker.features.live.application.LiveStandingsEvidence;
 import uk.gegc.quizmaker.features.live.application.impl.LiveStandingsServiceImpl;
 import uk.gegc.quizmaker.features.live.domain.model.LiveSession.StandingsPolicy;
@@ -301,44 +317,64 @@ import static uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationE
         LiveStandingsServiceImpl.class, JdbcLiveStandingsRepository.class,
         QuizLiveSourceServiceImpl.class, JdbcQuizPracticeSourceRepository.class,
         LiveEventHoldServiceImpl.class, JdbcLiveEventRetentionRepository.class,
+        LiveRetentionServiceImpl.class, LiveRecoveryGuard.class, JdbcLiveRetentionRepository.class,
+        ExecutionAuditServiceImpl.class, JdbcExecutionAuditRepository.class,
         PermissionServiceImpl.class,
         QuizPublicationMySqlIntegrationTest.Config.class})
 class QuizPublicationMySqlIntegrationTest {
     static final String SCHEMA = "publication_" + UUID.randomUUID().toString().replace("-", "");
     static JdbcTemplate admin;
     static boolean schemaCreated;
-    @DynamicPropertySource static void database(DynamicPropertyRegistry properties) {
+    private static DriverManagerDataSource databaseSource(String catalog) {
         String port = System.getenv().getOrDefault("TEST_MYSQL_PORT", "3306");
         if (!port.matches("[0-9]{1,5}")) throw new IllegalArgumentException("Invalid test MySQL port");
         String base = "jdbc:mysql://127.0.0.1:" + port + "/";
         String options = "?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC&connectTimeout=5000&socketTimeout=30000";
         String user = System.getenv().getOrDefault("TEST_MYSQL_ADMIN_USERNAME", "root");
         String password = System.getenv().getOrDefault("TEST_MYSQL_ADMIN_PASSWORD", "root");
-        admin = new JdbcTemplate(new DriverManagerDataSource(base + options, user, password));
+        return new DriverManagerDataSource(base + catalog + options, user, password);
+    }
+
+    @DynamicPropertySource static void database(DynamicPropertyRegistry properties) {
+        admin = new JdbcTemplate(databaseSource(""));
         admin.execute("CREATE DATABASE " + SCHEMA + " CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci");
         schemaCreated = true;
-        properties.add("spring.datasource.url", () -> base + SCHEMA + options);
-        properties.add("spring.datasource.username", () -> user);
-        properties.add("spring.datasource.password", () -> password);
+        var source = databaseSource(SCHEMA);
+        properties.add("spring.datasource.url", source::getUrl);
+        properties.add("spring.datasource.username", source::getUsername);
+        properties.add("spring.datasource.password", source::getPassword);
         // The Live migration fixtures explicitly rewind this schema version and replay its migrations.
         properties.add("spring.flyway.target", () -> "176");
+        properties.add("quizmaker.live.retention-managed", () -> "true");
     }
 
     @BeforeAll
     static void installCurrentQuestionAndLearningStorage(@Autowired DataSource source) {
+        org.flywaydb.core.Flyway.configure().dataSource(source).table("flyway_live_audit_fixture")
+                .baselineOnMigrate(true).baselineVersion("176").target("177").load().migrate();
+        installLiveRecoveryStorage(source);
         // Apply the current question and form migrations without altering the historical Live migration track.
         org.flywaydb.core.Flyway.configure().dataSource(source).table("flyway_question_difficulty_fixture")
                 .baselineOnMigrate(true).baselineVersion("204").target("209").load().migrate();
     }
 
+    private static void installLiveRecoveryStorage(DataSource source) {
+        org.flywaydb.core.Flyway.configure().dataSource(source).table("flyway_live_recovery_fixture")
+                .baselineOnMigrate(true).baselineVersion("234").target("235").load().migrate();
+    }
+
     @AfterAll static void dropDatabase() { if (schemaCreated) admin.execute("DROP DATABASE " + SCHEMA); }
+
+    private static Clock publicationClock() {
+        return Clock.fixed(Instant.parse("2026-11-05T12:00:00Z"), ZoneOffset.UTC);
+    }
 
     @TestConfiguration(proxyBeanMethods = false)
     @EnableAspectJAutoProxy
     @EnableConfigurationProperties(AuthRateLimitProperties.class)
     static class Config {
         @Bean @org.springframework.context.annotation.Primary
-        Clock clock() { return Clock.fixed(Instant.parse("2026-11-05T12:00:00Z"), ZoneOffset.UTC); }
+        Clock clock() { return publicationClock(); }
         @Bean Clock authAdmissionClock() {
             return Clock.fixed(Instant.parse("2026-11-05T12:00:00Z"), ZoneOffset.UTC);
         }
@@ -349,6 +385,7 @@ class QuizPublicationMySqlIntegrationTest {
         }
         @Bean SimpleMeterRegistry metrics() { return new SimpleMeterRegistry(); }
         @Bean MediaStorageProperties properties() { return new MediaStorageProperties(); }
+        @Bean LiveRetentionFixture retentionControl() { return new LiveRetentionFixture(); }
         @Bean Storage storage() { return new Storage(); }
         @Bean Faults faults(JdbcTemplate sql) { return new Faults(sql); }
         @Bean static BeanPostProcessor countSql() {
@@ -391,6 +428,10 @@ class QuizPublicationMySqlIntegrationTest {
     @Autowired LiveRoundSnapshotSource roundSnapshots;
     @Autowired LiveResumeService liveResume;
     @Autowired LiveEventHoldService liveHolds;
+    @Autowired LiveRetentionService retention;
+    @Autowired LiveRetentionFixture control;
+    @Autowired LiveRecoveryGuard recoveryGuard;
+    @Autowired LiveRetentionRepository retirementFacts;
     @Autowired PermissionService permissions;
     @Autowired LiveRoundRepository roundFacts;
     @Autowired LiveRoundOutboxRepository liveOutbox;
@@ -422,7 +463,7 @@ class QuizPublicationMySqlIntegrationTest {
     final ObjectMapper json = new ObjectMapper();
 
     @BeforeEach void fixture() {
-        tx = new TransactionTemplate(transactions); storage.reset(); faults.reset();
+        tx = new TransactionTemplate(transactions); storage.reset(); faults.reset(); control.reset();
         sql.update("UPDATE live_scoring_backfill SET after_response_id=NULL, rescan_required=FALSE, complete=FALSE WHERE id=1");
         username = "pub-" + UUID.randomUUID().toString().substring(0, 12);
         ownerId = user(username, true);
@@ -446,7 +487,8 @@ class QuizPublicationMySqlIntegrationTest {
                     UPDATE live_event_retention_cursor
                     SET after_queued_at=NULL,after_event_id=NULL,through_queued_at=NULL WHERE id=1
                     """);
-            for (String table : List.of("live_event_retention_hold_audit", "live_event_retention_holds",
+            for (String table : List.of("live_retention_receipts", "live_restore_progress", "execution_audit_fact",
+                    "live_event_retention_hold_audit", "live_event_retention_holds",
                     "live_round_outbox_streams", "live_round_outbox_events",
                     "live_standings_score_revisions", "live_standings_publications",
                     "live_team_receipts", "live_team_assignments", "live_team_rosters",
@@ -1208,7 +1250,7 @@ class QuizPublicationMySqlIntegrationTest {
             var source = new QuizLiveSourceServiceImpl(lookup, new JdbcQuizPracticeSourceRepository(named),
                     new JdbcQuizRevisionRepository(named), publishedContracts, false);
             var manager = new DataSourceTransactionManager(jdbcSource);
-            var sameConnection = new LiveSessionServiceImpl(source, new JdbcLiveSessionRepository(named),
+            var sameConnection = new LiveSessionServiceImpl(source, new JdbcLiveSessionRepository(named, recoveryGuard),
                     manager, clock, metrics, new JdbcLiveTeamRepository(jdbc), false);
             new TransactionTemplate(manager).executeWithoutResult(status -> {
                 assertThat(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel()).isNull();
@@ -1226,7 +1268,7 @@ class QuizPublicationMySqlIntegrationTest {
     void liveTimelineKeepsAdmissionBetweenCreationAndStartAcrossServerClocks(long offsetSeconds) {
         var create = prepareLiveCreate();
         Instant beforeCreate = databaseTime();
-        var repository = new JdbcLiveSessionRepository(new NamedParameterJdbcTemplate(dataSource));
+        var repository = new JdbcLiveSessionRepository(new NamedParameterJdbcTemplate(dataSource), recoveryGuard);
         var creator = new LiveSessionServiceImpl(liveContent, repository, transactions,
                 Clock.fixed(beforeCreate.plusSeconds(offsetSeconds), ZoneOffset.UTC), metrics, teamFacts, false);
         var starter = new LiveSessionServiceImpl(liveContent, repository, transactions,
@@ -2686,7 +2728,7 @@ class QuizPublicationMySqlIntegrationTest {
             }
         };
         var responses = new LiveResponseServiceImpl(delayedAuthority,
-                new JdbcLiveSessionRepository(new NamedParameterJdbcTemplate(dataSource)),
+                new JdbcLiveSessionRepository(new NamedParameterJdbcTemplate(dataSource), recoveryGuard),
                 new JdbcLiveRoundRepository(sql), beans.getBean(LiveResponseRepository.class), scoringQueue, liveContent,
                 beans.getBean(QuestionContractRegistry.class), metrics, transactions);
         authenticateLive("pub-response-first");
@@ -4149,7 +4191,7 @@ class QuizPublicationMySqlIntegrationTest {
         privateCause.addSuppressed(new IllegalArgumentException(privateDetail));
         LiveRoundScoringService calculator = liveScoring;
         if (point == ScoringFailurePoint.NESTED_SCORER) {
-            var scoreRepository = org.mockito.Mockito.spy(new JdbcLiveRoundScoreRepository(sql));
+            var scoreRepository = org.mockito.Mockito.spy(new JdbcLiveRoundScoreRepository(sql, recoveryGuard));
             org.mockito.Mockito.doAnswer(call -> {
                 LiveRoundScore candidate = call.getArgument(0);
                 call.callRealMethod();
@@ -4761,7 +4803,7 @@ class QuizPublicationMySqlIntegrationTest {
         var source = new QuizLiveSourceServiceImpl(beans.getBean(AuthenticatedUserLookup.class),
                 beans.getBean(JdbcQuizPracticeSourceRepository.class), beans.getBean(JdbcQuizRevisionRepository.class),
                 publishedContracts, true);
-        return new LiveSessionServiceImpl(source, new JdbcLiveSessionRepository(new NamedParameterJdbcTemplate(dataSource)),
+        return new LiveSessionServiceImpl(source, new JdbcLiveSessionRepository(new NamedParameterJdbcTemplate(dataSource), recoveryGuard),
                 transactions, clock, metrics, teamFacts, false);
     }
 
@@ -5742,7 +5784,7 @@ class QuizPublicationMySqlIntegrationTest {
             }
         };
         var olderWriter = new LiveRoundServiceImpl(liveContent,
-                new JdbcLiveSessionRepository(new NamedParameterJdbcTemplate(dataSource)),
+                new JdbcLiveSessionRepository(new NamedParameterJdbcTemplate(dataSource), recoveryGuard),
                 olderWriterRepository, liveOutbox, transactions, clock, metrics);
         var next = atLiveTime(start.plusSeconds(40), () -> olderWriter.openNext(roundCommand(session, closed.version())));
         assertThat(next.phase()).isEqualTo(Phase.OPEN);
@@ -6429,8 +6471,11 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(fullWindow.events()).hasSize(64);
         assertThat(fullWindow.events().get(63).sequence()).isEqualTo(version);
         assertThat(probe.statements).hasSize(1);
-        assertThat(sql.queryForMap("EXPLAIN " + probe.statements.get(0), session.id().toString(), 1, version, 64))
-                .containsEntry("key", "PRIMARY");
+        assertThat(sql.queryForList("SHOW INDEX FROM live_round_outbox_events WHERE Key_name='ix_live_event_scope'"))
+                .extracting(row -> row.get("Column_name")).containsExactly("session_id", "event_id");
+        var plan = sql.queryForMap("EXPLAIN " + probe.statements.get(0), session.id().toString(), 1, version, 64);
+        assertThat(plan).containsEntry("key", "PRIMARY");
+        assertThat(plan.get("Extra").toString()).doesNotContain("filesort");
         var open = rounds.openNext(roundCommand(session, version));
         probe.statements.clear();
         CountingSource.resumeReads.set(probe);
@@ -6445,6 +6490,434 @@ class QuizPublicationMySqlIntegrationTest {
         assertThat(overflow.events()).isEmpty();
         assertThat(probe.statements).isEmpty();
         assertThat(count("live_round_outbox_events")).isEqualTo(65);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void liveRestoreResolvesAnUncertainCommitWithTheExactReceiptAndAudit(boolean committed) {
+        var session = startedLiveRoundSession();
+        var scope = control.scope(session.id());
+        rounds.openNext(roundCommand(session, 1));
+        assertThat(outboxDelivery(newLiveSse()).deliverBatch(1)).isOne();
+        var event = outboxEventIds(session.id()).get(0);
+        setRetainedEventTime(event, databaseTime().minus(91, ChronoUnit.DAYS));
+        var target = retention.preview(scope, Kind.EVENT, null, 1).eligible().get(0);
+        var command = new LiveRetentionService.Command(UUID.randomUUID(), scope, target);
+        var fault = new LiveCommitFault("""
+                SELECT COUNT(*) FROM live_retention_receipts r
+                JOIN execution_audit_fact a ON a.correlation_id=r.command_id AND a.resource_id=r.session_id
+                JOIN execution_audit_delivery d ON d.fact_id=a.fact_id
+                WHERE r.command_id=UUID_TO_BIN(?) AND a.resource_type='LIVE_SESSION'
+                  AND NOT EXISTS (SELECT 1 FROM live_round_outbox_events WHERE event_id=r.target_id)
+                """, command.id(), committed, new AtomicBoolean());
+        var worker = new LiveRetentionServiceImpl(retirementFacts, new JdbcLiveEventRetentionRepository(sql),
+                recoveryGuard, beans.getBean(ExecutionAuditService.class), clock, metrics, retentionTransactions());
+        CountingSource.liveCommitFault.set(fault);
+        try {
+            assertThatThrownBy(() -> worker.remove(command)).hasMessage("UNAVAILABLE").hasNoCause();
+        } finally {
+            CountingSource.liveCommitFault.remove();
+        }
+        assertThat(fault.reached()).isTrue();
+        var prior = tx.execute(status -> {
+            assertThat(count("live_round_outbox_events")).isEqualTo(committed ? 0 : 1);
+            assertThat(count("execution_audit_fact")).isEqualTo(committed ? 1 : 0);
+            return retirementFacts.receipt(command.id());
+        });
+        assertThat(prior.isPresent()).isEqualTo(committed);
+        var retried = beans.createBean(LiveRetentionServiceImpl.class).remove(command);
+        assertThat(retried.outcome()).isEqualTo(LiveRetentionService.Outcome.APPLIED);
+        prior.ifPresent(change -> assertThat(retried.removedAt()).isEqualTo(change.removedAt()));
+        assertThat(count("live_retention_receipts")).isOne();
+        assertThat(count("execution_audit_fact")).isOne();
+        assertThat(outboxEventIds(session.id())).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void liveRestoreSerializesFinishedRoundReadAndHistoryRemovalInBothOrders(boolean readFirst) throws Exception {
+        var session = startedLiveRoundSession();
+        var scope = control.scope(session.id());
+        var open = rounds.openNext(roundCommand(session, 1));
+        var finished = rounds.forceClose(roundCommand(session, open.version()), "Close before history retirement");
+        assertThat(finished.phase()).isEqualTo(Phase.FINISHED);
+        assertThat(outboxDelivery(newLiveSse()).deliverBatch(2)).isEqualTo(2);
+        for (var id : outboxEventIds(session.id())) setRetainedEventTime(id, databaseTime().minus(91, ChronoUnit.DAYS));
+        assertThat(retentionWorker(metrics).poll(2)).isEqualTo(2);
+        control.decisions.put(session.id(), new LiveRetentionControl.Decision(1, LiveRetentionService.Purpose.FORMAL,
+                LiveRetentionControl.Protection.CLEAR, databaseTime().minusSeconds(1)));
+        var target = retention.preview(scope, Kind.ROUNDS, null, 1).eligible().get(0);
+        var command = new LiveRetentionService.Command(UUID.randomUUID(), scope, target);
+        var peer = startLiveRoundSession(session.revisionId());
+        var gate = new Gate();
+        var history = org.mockito.Mockito.spy(new JdbcLiveRoundRepository(sql));
+        org.mockito.Mockito.doAnswer(call -> {
+            // Pause precisely between reading the session and fetching its latest transition.
+            holdLiveCommit(null, readFirst, gate);
+            return call.callRealMethod();
+        }).when(history).latest(session.id());
+        var reader = new LiveRoundServiceImpl(liveContent,
+                new JdbcLiveSessionRepository(new NamedParameterJdbcTemplate(dataSource), recoveryGuard),
+                history, liveOutbox, transactions, clock, metrics);
+        Runnable read = () -> {
+            authenticateLive(username);
+            try {
+                if (readFirst) assertThat(reader.read(quizId, session.id())).isEqualTo(finished);
+                else rejectRound(() -> reader.read(quizId, session.id()), LiveRoundException.Reason.NOT_FOUND);
+            } finally {
+                SecurityContextHolder.clearContext();
+            }
+        };
+        Runnable remove = () -> {
+            if (!readFirst) CountingSource.questionBeforeCommit.set(gate);
+            try {
+                assertThat(retention.remove(command).outcome()).isEqualTo(LiveRetentionService.Outcome.APPLIED);
+            } finally {
+                CountingSource.questionBeforeCommit.remove();
+            }
+        };
+        try (var workers = new TestWorkers()) {
+            try {
+                var first = workers.executor.submit(readFirst ? read : remove);
+                awaitLiveMembershipTestGate(gate.entered, 12);
+                var second = workers.executor.submit(readFirst ? remove : read);
+                awaitLiveSessionRowWait(readFirst ? "X" : "S", readFirst ? "S" : "X");
+                assertThat(rounds.openNext(roundCommand(peer, 1)).phase()).isEqualTo(Phase.OPEN);
+                gate.release.countDown();
+                first.get(15, TimeUnit.SECONDS);
+                second.get(15, TimeUnit.SECONDS);
+            } finally {
+                gate.release.countDown();
+            }
+        }
+        rejectRound(() -> rounds.read(quizId, session.id()), LiveRoundException.Reason.NOT_FOUND);
+    }
+
+    @Test void liveRestoreRequiresSeparateAuthorityForFinishedHistoryAndKeepsTheSessionClosed() {
+        var session = startedLiveRoundSession();
+        var scope = control.scope(session.id());
+        var opened = rounds.openNext(roundCommand(session, 1));
+        rounds.forceClose(roundCommand(session, opened.version()), "Close recovery fixture");
+        control.decisions.put(session.id(), new LiveRetentionControl.Decision(1, LiveRetentionService.Purpose.FORMAL,
+                LiveRetentionControl.Protection.CLEAR, databaseTime().minusSeconds(1)));
+        assertThat(retention.preview(scope, Kind.ROUNDS, null, 1).pending()).isOne();
+        assertThat(outboxDelivery(newLiveSse()).deliverBatch(2)).isEqualTo(2);
+        for (var id : outboxEventIds(session.id())) setRetainedEventTime(id, databaseTime().minus(91, ChronoUnit.DAYS));
+        var old = snapshotLive("live_round_transitions", "live_round_outbox_streams", "live_round_outbox_events");
+        assertThat(retentionWorker(metrics).poll(2)).isEqualTo(2);
+        control.decisions.clear();
+        assertThat(retention.preview(scope, Kind.ROUNDS, null, 1).pending()).isOne();
+        control.decisions.put(session.id(), new LiveRetentionControl.Decision(2, LiveRetentionService.Purpose.FORMAL,
+                LiveRetentionControl.Protection.CLEAR, databaseTime().minusSeconds(1)));
+        var target = retention.preview(scope, Kind.ROUNDS, null, 1).eligible().get(0);
+        var command = new LiveRetentionService.Command(UUID.randomUUID(), scope, target);
+        var original = retention.remove(command);
+        assertThat(original.outcome()).isEqualTo(LiveRetentionService.Outcome.APPLIED);
+        assertThat(retention.remove(command)).isEqualTo(original);
+        assertThat(count("live_round_transitions")).isZero();
+        assertThat(count("live_sessions")).isOne();
+        assertThatThrownBy(() -> liveResume.host(quizId, session.id(), null)).isInstanceOf(LiveAdmissionException.class);
+        assertThatThrownBy(() -> rounds.openNext(roundCommand(session, 1))).isInstanceOf(LiveRoundException.class);
+
+        var journal = sql.queryForList("""
+                SELECT BIN_TO_UUID(command_id) FROM live_retention_receipts
+                ORDER BY kind,source_version
+                """, String.class).stream().map(id -> retirementFacts.receipt(UUID.fromString(id)).orElseThrow()).toList();
+        assertThat(journal).hasSize(3);
+        restoreLive(old);
+        control.restore(session.id(), journal);
+        var restore = control.window.restoreId();
+        control.covered = true;
+        // Even independently verified coverage cannot authorize a different stored event.
+        var first = journal.get(0).command().target().source();
+        setRetainedEventTime(first.id().toString(), first.at().plusSeconds(1));
+        assertThat(retention.replay(scope, restore, 0).outcome()).isEqualTo(LiveRetentionService.Outcome.PENDING);
+        assertThat(count("live_restore_progress")).isZero();
+        setRetainedEventTime(first.id().toString(), first.at());
+        for (int position = 0; position < journal.size(); position++) {
+            var restarted = beans.createBean(LiveRetentionServiceImpl.class);
+            var replay = restarted.replay(scope, restore, position);
+            assertThat(replay.position()).isEqualTo(position + 1);
+            assertThat(replay.complete()).isEqualTo(position == 2);
+            assertThat(restarted.replay(scope, restore, position)).isEqualTo(replay);
+            assertThatThrownBy(() -> liveResume.host(quizId, session.id(), null)).isInstanceOf(LiveAdmissionException.class);
+        }
+        assertThat(count("live_round_transitions")).isZero();
+        assertThat(count("live_round_outbox_events")).isZero();
+        assertThat(count("execution_audit_fact")).isEqualTo(3);
+    }
+
+    @Test void liveRestoreReplaysTheWorkersOwnCommittedReceiptBeforeReadingOrDispatching() {
+        var fixture = standingsFixture(StandingsPolicy.HOST_RELEASE, 1);
+        var session = fixture.session().id();
+        var scope = control.scope(session);
+        var response = acceptLiveAnswer(fixture, true, true, fixture.open().round().openedAt().plusSeconds(3));
+        atLiveConnectionTime(databaseTime().plusSeconds(60), () -> {
+            new LiveScoringWorkImpl(scoringQueue, liveScoring, transactions).poll();
+            return null;
+        });
+        var score = liveScoring.score(response).orElseThrow();
+        authenticateLive(username);
+        var cursor = liveResume.host(quizId, session, null).cursor().token();
+        closeStandingsRound(fixture);
+        var member = UUID.fromString(sql.queryForObject(
+                "SELECT BIN_TO_UUID(membership_id) FROM live_round_responses WHERE id=UUID_TO_BIN(?)", String.class, response.toString()));
+        control.decisions.put(member, new LiveRetentionControl.Decision(1, LiveRetentionService.Purpose.PERSONAL,
+                LiveRetentionControl.Protection.CLEAR, fixture.open().round().openedAt()));
+        var stale = retention.preview(scope, Kind.MEMBER, null, 10).eligible().get(0);
+        var preview = standings.host(quizId, session, FIRST_STANDINGS_PAGE);
+        standings.publish(quizId, session, UUID.randomUUID(), preview.page().version());
+        assertThat(retention.remove(new LiveRetentionService.Command(UUID.randomUUID(), scope, stale)).outcome())
+                .isEqualTo(LiveRetentionService.Outcome.PENDING);
+        var released = participantStandings(fixture);
+        assertThat(released.entries()).hasSize(2);
+        assertThat(atLiveConnectionTime(databaseTime().plusSeconds(60), () -> outboxDelivery(newLiveSse()).deliverBatch(2)))
+                .isEqualTo(2);
+        var event = outboxEventIds(session).get(1);
+        setRetainedEventTime(event, databaseTime().minus(91, ChronoUnit.DAYS));
+        var eligible = retention.preview(scope, Kind.EVENT, null, 10);
+        assertThat(eligible.eligible()).hasSize(1);
+        assertThat(eligible.pending()).isZero();
+        var old = snapshotLive("live_round_outbox_events");
+        assertThat(retentionWorker(metrics).poll(10)).isOne();
+        UUID id = UUID.fromString(sql.queryForObject(
+                "SELECT BIN_TO_UUID(command_id) FROM live_retention_receipts WHERE target_id=UUID_TO_BIN(?)", String.class, event));
+        var evidence = retirementFacts.receipt(id).orElseThrow();
+        assertThat(evidence.command().target()).isEqualTo(eligible.eligible().get(0));
+        assertThat(count("execution_audit_fact")).isOne();
+        var original = retention.remove(evidence.command());
+        assertThat(original.backupDeadline()).isEqualTo(evidence.removedAt().plus(30, ChronoUnit.DAYS));
+        assertThat(original.backup()).isEqualTo(LiveRetentionService.Backup.PENDING);
+
+        var window = new LiveRetentionControl.Window(scope, UUID.randomUUID(), UUID.randomUUID(),
+                UUID.randomUUID(), UUID.randomUUID(), 1);
+        UUID restore = window.restoreId();
+        control.reset();
+        control.offline = true;
+        SecurityContextHolder.clearContext();
+        restoreLive(old);
+        assertThat(outboxEventIds(session)).contains(event);
+        try (var first = restoredLive(window, evidence)) {
+            var resume = first.getBean(LiveResumeService.class);
+            var ranking = first.getBean(LiveStandingsService.class);
+            var replay = first.getBean(LiveRetentionService.class);
+            var directory = first.getBean(UserRepository.class);
+            authenticateLive(directory, "pub-response-first");
+            assertThatThrownBy(() -> ranking.participant(session, fixture.firstGrant().credential(), FIRST_STANDINGS_PAGE))
+                    .isInstanceOf(LiveAdmissionException.class);
+            assertThatThrownBy(() -> resume.participant(session, fixture.firstGrant().credential(), null))
+                    .isInstanceOf(LiveAdmissionException.class);
+            assertThatThrownBy(() -> first.getBean(LiveRoundScoringService.class).score(response))
+                    .isInstanceOf(LiveRoundScoringException.class);
+            authenticateLive(directory, username);
+            assertThatThrownBy(() -> resume.host(quizId, session, cursor)).isInstanceOf(LiveAdmissionException.class);
+            assertThatThrownBy(() -> ranking.host(quizId, session, FIRST_STANDINGS_PAGE))
+                    .isInstanceOf(LiveStandingsException.class);
+            assertThat(replay.replay(scope, restore, 1).outcome()).isEqualTo(LiveRetentionService.Outcome.CONFLICT);
+            var applied = replay.replay(scope, restore, 0);
+            assertThat(applied.original()).isEqualTo(original);
+            assertThat(applied.complete()).isFalse();
+            assertThat(outboxEventIds(session)).doesNotContain(event);
+            assertThatThrownBy(() -> resume.host(quizId, session, cursor)).isInstanceOf(LiveAdmissionException.class);
+        }
+        try (var second = restoredLive(window, evidence)) {
+            var replay = second.getBean(LiveRetentionService.class);
+            var resume = second.getBean(LiveResumeService.class);
+            var directory = second.getBean(UserRepository.class);
+            authenticateLive(directory, username);
+            assertThatThrownBy(() -> resume.host(quizId, session, cursor)).isInstanceOf(LiveAdmissionException.class);
+            assertThat(replay.replay(scope, restore, 1).outcome()).isEqualTo(LiveRetentionService.Outcome.PENDING);
+            var journal = second.getBean(LiveRetentionFixture.class);
+            journal.covered = true;
+            assertThat(replay.replay(scope, restore, 1).complete()).isTrue();
+            assertThat(replay.replay(scope, restore, 0).original()).isEqualTo(original);
+            assertThat(count("live_restore_progress")).isOne();
+            assertThat(count("live_retention_receipts")).isOne();
+            var resumed = resume.host(quizId, session, cursor);
+            assertThat(resumed.mode()).isEqualTo(LiveResumeService.Mode.SNAPSHOT);
+            assertThat(resumed.events()).isEmpty();
+            assertThat(second.getBean(SimpleMeterRegistry.class).get("quizmaker.live.resume.read")
+                    .tag("outcome", "gap").counter().count()).isOne();
+            assertThat(second.getBean(LiveEventDelivery.class).deliverBatch(2)).isZero();
+            assertThat(second.getBean(LiveRoundScoringService.class).score(response)).contains(score);
+            assertThat(count("live_round_scores")).isOne();
+            authenticateLive(directory, "pub-response-first");
+            var ranking = second.getBean(LiveStandingsService.class);
+            assertThat(ranking.participant(session, fixture.firstGrant().credential(), FIRST_STANDINGS_PAGE))
+                    .isEqualTo(released);
+            // An equally long but different history cannot reuse this completion.
+            journal.window = new LiveRetentionControl.Window(scope, restore, window.snapshotId(), window.lineageId(),
+                    UUID.randomUUID(), 1);
+            assertThatThrownBy(() -> ranking.participant(session, fixture.firstGrant().credential(), FIRST_STANDINGS_PAGE))
+                    .isInstanceOf(LiveAdmissionException.class);
+            assertThatThrownBy(() -> replay.replay(scope, restore, 0)).isInstanceOf(LiveRetentionService.Failure.class);
+        }
+    }
+
+    // No parent context. Only the test database, installation configuration and independent
+    // recovery journal survive. Rebuild authentication, readers, audit and transactions here.
+    @EnableTransactionManagement
+    @EnableConfigurationProperties(AuthRateLimitProperties.class)
+    @EnableJpaRepositories(basePackageClasses = UserRepository.class)
+    @EntityScan(basePackageClasses = User.class)
+    @ImportAutoConfiguration({JdbcTemplateAutoConfiguration.class, HibernateJpaAutoConfiguration.class})
+    @Import({LiveRecoveryGuard.class, LiveRetentionServiceImpl.class, JdbcLiveRetentionRepository.class,
+            JdbcLiveEventRetentionRepository.class, JdbcExecutionAuditRepository.class, ExecutionAuditServiceImpl.class,
+            AuthenticatedUserLookupImpl.class, QuizLiveSourceServiceImpl.class, JdbcQuizPracticeSourceRepository.class,
+            JdbcQuizRevisionRepository.class, JdbcLiveSessionRepository.class, JdbcLiveRoundRepository.class,
+            LiveAdmissionServiceImpl.class, JdbcLiveAdmissionRepository.class, JdbcLiveTeamRepository.class,
+            LiveSnapshotProjection.class, LiveResumeCursor.class, LiveResumeServiceImpl.class,
+            JdbcLiveResponseRepository.class, JdbcLiveRoundOutboxRepository.class,
+            LiveStandingsServiceImpl.class, JdbcLiveStandingsRepository.class,
+            LiveRoundScoringServiceImpl.class, JdbcLiveRoundScoreRepository.class, LiveEventDeliveryImpl.class})
+    static class RestoredLive {
+        @Bean DataSource source() { return databaseSource(SCHEMA); }
+        @Bean Clock clock() { return publicationClock(); }
+        @Bean SimpleMeterRegistry metrics() { return new SimpleMeterRegistry(); }
+        @Bean PublishedQuestionContractService publications() { return mock(PublishedQuestionContractService.class); }
+        @Bean QuestionContractRegistry contracts() {
+            return binding -> { throw new AssertionError("A committed score must not be recomputed"); };
+        }
+        @Bean LiveEventTransport transport() {
+            return (session, event) -> { throw new AssertionError("Unexpected delivery after restore"); };
+        }
+    }
+
+    private static AnnotationConfigApplicationContext restoredLive(LiveRetentionControl.Window window,
+                                                                  LiveRetentionService.Change receipt) {
+        SecurityContextHolder.clearContext();
+        var context = new AnnotationConfigApplicationContext();
+        context.getEnvironment().setActiveProfiles("test-mysql");
+        new ConfigDataApplicationContextInitializer().initialize(context);
+        TestPropertyValues.of("spring.jpa.hibernate.ddl-auto=none", "quizmaker.live.retention-managed=true",
+                "quizmaker.live.resume.enabled=true", "quizmaker.live.outbox.enabled=true").applyTo(context);
+        context.registerBean(LiveRetentionFixture.class,
+                () -> new LiveRetentionFixture(window, receipt, context.getBean(JdbcTemplate.class)));
+        context.register(RestoredLive.class);
+        context.refresh();
+        return context;
+    }
+
+    @Test void liveRestorePersonalScopeKeepsTheOtherMemberAndRechecksPurposeAndReferences() {
+        var fixture = standingsFixture(StandingsPolicy.CONTINUOUS, 1);
+        var session = fixture.session().id();
+        var scope = control.scope(session);
+        var at = fixture.open().round().openedAt();
+        var first = acceptLiveAnswer(fixture, true, true, at.plusSeconds(2));
+        var second = acceptLiveAnswer(fixture, false, false, at.plusSeconds(4));
+        closeStandingsRound(fixture);
+        var member = UUID.fromString(sql.queryForObject(
+                "SELECT BIN_TO_UUID(membership_id) FROM live_round_responses WHERE id=UUID_TO_BIN(?)", String.class, first.toString()));
+        var before = retention.preview(scope, Kind.MEMBER, null, 10);
+        assertThat(before.eligible()).isEmpty();
+        assertThat(before.pending()).isEqualTo(2);
+        var approved = new LiveRetentionControl.Decision(1, LiveRetentionService.Purpose.PERSONAL,
+                LiveRetentionControl.Protection.CLEAR, at.minusSeconds(1));
+        control.decisions.put(member, approved);
+        assertThat(retention.preview(scope, Kind.MEMBER, null, 10).eligible()).isEmpty();
+        atLiveConnectionTime(databaseTime().plusSeconds(60), () -> {
+            new LiveScoringWorkImpl(scoringQueue, liveScoring, transactions).poll();
+            return null;
+        });
+        var peer = liveScoring.score(second).orElseThrow();
+        int one = measure(() -> assertThat(retention.preview(scope, Kind.MEMBER, null, 1).next()).isNotNull());
+        int two = measure(() -> assertThat(retention.preview(scope, Kind.MEMBER, null, 10).pending()).isOne());
+        assertThat(two).isEqualTo(one).isLessThan(12);
+        var target = retention.preview(scope, Kind.MEMBER, null, 10).eligible().get(0);
+        var command = new LiveRetentionService.Command(UUID.randomUUID(), scope, target);
+        control.version = 2;
+        assertThat(retention.remove(command).outcome()).isEqualTo(LiveRetentionService.Outcome.PENDING);
+        control.version = 1;
+        control.decisions.put(member, new LiveRetentionControl.Decision(2, approved.purpose(),
+                LiveRetentionControl.Protection.CLEAR, at.minusSeconds(1)));
+        assertThat(retention.remove(command).outcome()).isEqualTo(LiveRetentionService.Outcome.PENDING);
+        control.decisions.put(member, approved);
+        control.authorized = false;
+        assertThatThrownBy(() -> retention.remove(command)).hasMessage("DENIED");
+        control.authorized = true;
+        var foreign = new LiveRetentionService.Scope(UUID.randomUUID(), null, session);
+        assertThatThrownBy(() -> retention.preview(foreign, Kind.MEMBER, null, 1)).hasMessage("DENIED");
+        assertThat(count("live_retention_receipts")).isZero();
+        var old = snapshotLive("live_join_grants", "live_memberships", "live_round_responses", "live_round_scores");
+        var original = retention.remove(command);
+        assertThat(original.outcome()).isEqualTo(LiveRetentionService.Outcome.APPLIED);
+        assertThat(retention.remove(command)).isEqualTo(original);
+        assertThat(retention.remove(new LiveRetentionService.Command(command.id(), scope,
+                new LiveRetentionService.Target(target.source(), target.purpose(), 2))).outcome())
+                .isEqualTo(LiveRetentionService.Outcome.CONFLICT);
+        assertThat(count("live_round_responses")).isOne();
+        assertThat(count("live_memberships")).isOne();
+        assertThat(count("live_join_grants")).isOne();
+        assertThat(count("live_round_transitions")).isEqualTo(2);
+        assertThat(liveScoring.score(first)).isEmpty();
+        assertThat(liveScoring.score(second)).contains(peer);
+        var evidence = retirementFacts.receipt(command.id()).orElseThrow();
+        restoreLive(old);
+        control.restore(session, List.of(evidence));
+        control.covered = true;
+        control.decisions.put(member, new LiveRetentionControl.Decision(2, approved.purpose(),
+                LiveRetentionControl.Protection.PRESERVATION_CONFLICT, at.minusSeconds(1)));
+        assertThat(retention.replay(scope, control.window.restoreId(), 0).position()).isZero();
+        assertThat(count("live_round_scores")).isEqualTo(2);
+        control.decisions.put(member, approved);
+        var restarted = beans.createBean(LiveRetentionServiceImpl.class);
+        assertThat(restarted.replay(scope, control.window.restoreId(), 0).complete()).isTrue();
+        assertThat(restarted.replay(scope, control.window.restoreId(), 0).original()).isEqualTo(original);
+        assertThatThrownBy(() -> participantStandings(fixture)).isInstanceOf(LiveAdmissionException.class);
+        authenticateLive("pub-response-second");
+        assertThat(standings.participant(session, fixture.secondGrant().credential(), FIRST_STANDINGS_PAGE).entries())
+                .singleElement().satisfies(entry -> assertThat(entry.points()).isEqualTo(peer.earnedPoints()));
+        assertThat(count("live_round_scores")).isOne();
+        assertThat(liveScoring.score(second)).contains(peer);
+    }
+
+    @Test void liveRestoreMissingCoverageCannotSendAnEventOrStarveANeighbouringSession() {
+        var session = startedLiveRoundSession();
+        rounds.openNext(roundCommand(session, 1));
+        var peer = startLiveRoundSession(session.revisionId());
+        rounds.openNext(roundCommand(peer, 1));
+        var scope = control.scope(session.id());
+        control.restore(session.id(), List.of());
+        UUID restore = control.window.restoreId();
+        assertThat(retention.replay(scope, restore, 0).complete()).isFalse();
+        var delivered = new ArrayList<UUID>();
+        var worker = outboxDelivery((route,event) -> {
+            delivered.add(route);
+            return LiveEventTransport.Result.ACCEPTED;
+        });
+        assertThat(worker.deliverBatch(2)).isOne();
+        assertThat(delivered).containsExactly(peer.id());
+        assertThat(deliveredOutboxVersion(session.id())).isNull();
+        assertThatThrownBy(() -> liveResume.host(quizId, session.id(), null)).isInstanceOf(LiveAdmissionException.class);
+        control.covered = true;
+        assertThat(retention.replay(scope, restore, 0).complete()).isTrue();
+        assertThat(worker.deliverBatch(2)).isOne();
+        assertThat(delivered).containsExactly(peer.id(), session.id());
+        control.offline = true;
+        assertThatThrownBy(() -> liveResume.host(quizId, session.id(), null))
+                .isInstanceOf(LiveAdmissionException.class).hasMessageNotContaining("private adapter failure");
+    }
+
+    private List<String> snapshotLive(String... tables) {
+        var names = List.of(tables);
+        for (String table : names) {
+            sql.execute("DROP TABLE IF EXISTS saved_" + table);
+            sql.execute("CREATE TABLE saved_" + table + " LIKE " + table);
+        }
+        tx.executeWithoutResult(status -> names.forEach(table ->
+                sql.update("INSERT INTO saved_" + table + " SELECT * FROM " + table)));
+        return names;
+    }
+
+    private void restoreLive(List<String> names) {
+        tx.executeWithoutResult(status -> {
+            sql.update("DELETE FROM execution_audit_fact");
+            sql.update("DELETE FROM live_retention_receipts");
+            sql.update("DELETE FROM live_restore_progress");
+            for (int i = names.size() - 1; i >= 0; i--) sql.update("DELETE FROM " + names.get(i));
+            names.forEach(table -> sql.update("INSERT INTO " + table + " SELECT * FROM saved_" + table));
+        });
+        names.forEach(table -> sql.execute("DROP TABLE saved_" + table));
     }
 
     @Test void liveRetentionUsesTheDatabaseCutoffAndHttpRecoversFromTheDeletedEvent() throws Exception {
@@ -6688,7 +7161,7 @@ class QuizPublicationMySqlIntegrationTest {
                     AND NOT EXISTS (SELECT 1 FROM live_round_outbox_events e WHERE e.event_id=c.after_event_id)
                 """, UUID.fromString(event), committed, new AtomicBoolean());
         var registry = new SimpleMeterRegistry();
-        var worker = new LiveEventRetentionImpl(new JdbcLiveEventRetentionRepository(sql), retentionTransactions(), registry);
+        var worker = new LiveEventRetentionImpl(new JdbcLiveEventRetentionRepository(sql), retentionTransactions(), registry, retention);
         CountingSource.liveCommitFault.set(fault);
         try {
             assertThatThrownBy(() -> atLiveConnectionTime(now, () -> worker.poll(1)))
@@ -6757,6 +7230,8 @@ class QuizPublicationMySqlIntegrationTest {
         setRetainedEventTime(firstEvent, sameTime.minusSeconds(1));
         for (var event : peerEvents) setRetainedEventTime(event, sameTime);
 
+        var scope = control.scope(first.id());
+        var stale = retention.preview(scope, Kind.EVENT, null, 1).eligible().get(0);
         var holdGate = new Gate();
         var registry = new SimpleMeterRegistry();
         var pages = new ArrayList<String>();
@@ -6787,6 +7262,10 @@ class QuizPublicationMySqlIntegrationTest {
         } finally {
             CountingSource.retentionReads.remove();
         }
+        assertThat(retention.remove(new LiveRetentionService.Command(UUID.randomUUID(), scope, stale)).outcome())
+                .isEqualTo(LiveRetentionService.Outcome.PENDING);
+        assertThat(outboxEventIds(first.id())).containsExactly(firstEvent);
+        assertThat(count("live_retention_receipts")).isOne();
         assertThat(pages).hasSize(3);
         var old = LocalDateTime.ofInstant(sameTime.minusSeconds(1), ZoneOffset.UTC);
         assertThat(retentionPlan(pages.get(0), 1).get("type")).isEqualTo("index");
@@ -6877,7 +7356,7 @@ class QuizPublicationMySqlIntegrationTest {
     }
 
     private LiveEventRetentionImpl retentionWorker(SimpleMeterRegistry registry) {
-        return new LiveEventRetentionImpl(new JdbcLiveEventRetentionRepository(sql), transactions, registry);
+        return new LiveEventRetentionImpl(new JdbcLiveEventRetentionRepository(sql), transactions, registry, retention);
     }
 
     private SafeJpaTransactionManager retentionTransactions() {
@@ -8014,6 +8493,9 @@ class QuizPublicationMySqlIntegrationTest {
         sql.execute("DROP TABLE live_round_outbox_events");
         assertThat(sql.update("DELETE FROM flyway_schema_history WHERE version IN ('165','166')")).isEqualTo(2);
         assertThat(flyway.migrate().migrationsExecuted).isEqualTo(12);
+        // Rebuilding the outbox also removed the competing event index owned by the V235 fixture.
+        sql.execute("DROP TABLE live_restore_progress, live_retention_receipts, flyway_live_recovery_fixture");
+        installLiveRecoveryStorage(dataSource);
         assertThat(restartedLive().read(quizId, session.id()).settings().standingsPolicy())
                 .isEqualTo(StandingsPolicy.CONTINUOUS);
         assertThat(count("live_standings_publications")).isZero();
@@ -8162,7 +8644,7 @@ class QuizPublicationMySqlIntegrationTest {
     }
 
     private LiveEventDelivery outboxDelivery(LiveEventTransport transport) {
-        return new LiveEventDeliveryImpl(new JdbcLiveRoundOutboxRepository(sql), transport,
+        return new LiveEventDeliveryImpl(new JdbcLiveRoundOutboxRepository(sql, recoveryGuard), transport,
                 transactions, new SimpleMeterRegistry());
     }
 
@@ -8363,9 +8845,9 @@ class QuizPublicationMySqlIntegrationTest {
 
     private LiveRoundServiceImpl restartedRounds(PlatformTransactionManager manager, Clock phaseClock,
                                                  SimpleMeterRegistry roundMetrics) {
-        return new LiveRoundServiceImpl(liveContent, new JdbcLiveSessionRepository(new NamedParameterJdbcTemplate(dataSource)),
+        return new LiveRoundServiceImpl(liveContent, new JdbcLiveSessionRepository(new NamedParameterJdbcTemplate(dataSource), recoveryGuard),
                 new JdbcLiveRoundRepository(new JdbcTemplate(dataSource)),
-                new JdbcLiveRoundOutboxRepository(new JdbcTemplate(dataSource)), manager, phaseClock, roundMetrics);
+                new JdbcLiveRoundOutboxRepository(new JdbcTemplate(dataSource), recoveryGuard), manager, phaseClock, roundMetrics);
     }
 
     private void setRoundEventVersion(LiveRoundService.Command command, int version) {
@@ -8480,13 +8962,17 @@ class QuizPublicationMySqlIntegrationTest {
     }
 
     private void authenticateLive(String account) {
+        authenticateLive(users, account);
+    }
+
+    private static void authenticateLive(UserRepository users, String account) {
         var principal = new UserDetailsServiceImpl(users).loadUserByUsername(account);
         SecurityContextHolder.getContext().setAuthentication(UsernamePasswordAuthenticationToken
                 .authenticated(principal, null, principal.getAuthorities()));
     }
 
     private LiveSessionService restartedLive() {
-        return new LiveSessionServiceImpl(liveContent, new JdbcLiveSessionRepository(new NamedParameterJdbcTemplate(dataSource)),
+        return new LiveSessionServiceImpl(liveContent, new JdbcLiveSessionRepository(new NamedParameterJdbcTemplate(dataSource), recoveryGuard),
                 transactions, clock, metrics, teamFacts, false);
     }
 
