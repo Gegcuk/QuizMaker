@@ -1774,7 +1774,8 @@ Failures return stable RFC 7807 responses and create no partial attempt.
 `AttemptPresetService` exposes one code-defined `FREE_PRACTICE/v1` through
 `AttemptPresetServiceImpl`. `BuiltInPracticePreset` supplies the complete typed #515 tuple
 for explicit immutable `ContentPolicy` revision metadata. It reads no mutable quiz configuration.
-This is an internal foundation: no controller or existing attempt writer consumes it.
+The [ordinary start](#dark-atomic-authenticated-all-start-600) consumes this internal
+catalogue. [Managed publication](managed-presets.md) has its own version lifecycle.
 
 The frozen defaults follow #612 A01/A02, D01–D03, D06 and R01: `ALL` selection, authored
 question/option order, `ALL_AT_ONCE` delivery, `FREE` navigation, untimed/no pause, authored
@@ -1834,7 +1835,7 @@ legacy success/error responses, database schema, retry policy and frontend behav
 
 ### Canonical practice-policy resolution (#517)
 
-`AttemptPolicyResolver` is a dark internal application interface. It consumes trusted server facts
+`AttemptPolicyResolver` is an internal application interface. It consumes trusted server facts
 for an already selected ordinary `FREE_PRACTICE/v1` policy and returns an immutable
 `PolicyResolution`. The implementation does not load identity, grants, revisions, assignments,
 documents or accommodations, create attempts, persist snapshots, or activate an execution route.
@@ -1900,7 +1901,7 @@ No JPA read/write path changes, so N+1 is inapplicable.
 Metrics `attempt.policy.resolutions` and `attempt.policy.resolution.sources` use only bounded
 outcome/reason/source/version labels; they carry no policy values, IDs or sensitive rationale.
 Telemetry failure cannot change a result or replace its original rejection. No new alert threshold
-is selected for this dark component. #518 owns persisted snapshot verification, #600 actual start,
+is selected for this resolver. #518 owns persisted snapshot verification, #600 actual start,
 #666 any authorized preview and #609 activation. Existing HTTP/OpenAPI/security contracts and
 legacy routes remain unchanged.
 
@@ -2136,8 +2137,10 @@ Concurrent start requests with the same semantic operation must not create dupli
 ### Dark atomic authenticated ALL start (#600)
 
 `AttemptStartService` composes the existing publication, contract, policy, form, subject,
-lifecycle, receipt and trace boundaries in one database transaction. It has no HTTP
-controller or route activation. Existing `AttemptService` routes remain authoritative.
+lifecycle, receipt and trace boundaries in one database transaction. #600 introduced the
+internal command. [Public practice](../testing-guide.md#public-practice-start-and-result-processing-609)
+now uses this service through a separately gated v2 route. Existing v1 `AttemptService`
+routes remain authoritative for legacy attempts.
 
 The command names a quiz, exact published revision/publication version, preset, launch
 context, legacy mode mapping, answer ordering and canonical command key. It accepts no
@@ -11368,6 +11371,12 @@ Do not create:
 
 ## Expected Preset Catalogue
 
+The [managed preset contract](managed-presets.md) defines who can publish
+and select a version. A new publication can change the default for an unbound
+use. An assignment keeps its exact version and an attempt keeps its snapshot.
+The [launch examples](managed-presets.md#launch-and-compatibility) cover
+ambiguous choices, revocation, legacy timing and existing attempts.
+
 The architecture should eventually be able to express the following without separate execution engines.
 
 ### Learning
@@ -11443,6 +11452,9 @@ The current foundation owner is [#591](https://github.com/Gegcuk/QuizMaker/issue
 2. [#700](https://github.com/Gegcuk/QuizMaker/issues/700): idempotent publication and the current pointer after #597.
 3. [#598](https://github.com/Gegcuk/QuizMaker/issues/598): versioned response/scoring registry after #597; [#701](https://github.com/Gegcuk/QuizMaker/issues/701): approved family bindings after #598/#700.
 4. [#474](https://github.com/Gegcuk/QuizMaker/issues/474), [#477](https://github.com/Gegcuk/QuizMaker/issues/477), [#475](https://github.com/Gegcuk/QuizMaker/issues/475), and [#480](https://github.com/Gegcuk/QuizMaker/issues/480): policy, form, command, and separate lifecycle tracks through their implementation children.
+   Under #474, the [#680 contract](managed-presets.md#delivery-and-verification)
+   precedes managed publication (#665). Preview (#666) and lifecycle changes
+   (#708) each consume #665 independently. Built-in practice can proceed separately.
 5. [#599](https://github.com/Gegcuk/QuizMaker/issues/599): canonical command receipts after form-item identity #519; downstream start, submission, results and release use these foundations.
 
 [#612](https://github.com/Gegcuk/QuizMaker/issues/612) owns the core product decisions; [#609](https://github.com/Gegcuk/QuizMaker/issues/609) is the separate technical conformance/activation gate. The exact native dependency graph and delivery order remain in [#472](https://github.com/Gegcuk/QuizMaker/issues/472); a tracker or closed planning issue is not proof of implemented behaviour.

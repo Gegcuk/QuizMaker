@@ -530,7 +530,22 @@ The prior D26/R15 disagreement over successful completion or failure after runni
 
 **Permission mapping — engineering preparation:** map the approved owner/full-content-editor criterion to actual permission and resource checks, including negative fixtures for partial rights and wrong resource/organization where applicable. Role labels and a global operation permission without its required resource scope are insufficient. This mapping does not reopen the criterion or authorize new role grants or a new delegation mechanism.
 
-**Current launch request evidence:** `StartAttemptRequest` carries only `mode`, with no policy identifier. `AttemptController.startAttempt` accepts an absent body and uses `ALL_AT_ONCE`; explicit request validation and mode behavior remain separate contracts. Preserve unambiguous legacy mappings and specify compatibility/client impact for ambiguous starts before activation. No new HTTP status or implicit selection default is chosen here.
+**Current launch request evidence.** Legacy `StartAttemptRequest` carries only
+`mode`. `AttemptController.startAttempt` defaults an absent body to `ALL_AT_ONCE`.
+The [v2 practice request](../../src/main/java/uk/gegc/quizmaker/features/attempt/api/PublicPracticeStartController.java)
+identifies the quiz revision and publication version. Neither request selects
+a managed policy. [#833](https://github.com/Gegcuk/QuizMaker/issues/833) needs
+the authoritative creator grants, safe choices and a revalidated selected
+start. Keep unambiguous legacy mappings and verify client handling before
+enabling ambiguous launches.
+
+**Managed presets.** [#680](managed-presets.md#launch-and-compatibility) records
+the approved LAUNCH-01–06 outcomes. [Publication, preview and retirement](managed-presets.md#delivery-and-verification)
+still need concrete permission mappings, bounded API contracts, storage and
+audit integration. Before supporting managed assignment references, extend
+both `AssignmentContract.PolicyReference` and the draft and published checks
+last updated in V201. Before retirement, verify every active reference writer
+and hold source. A missing check cannot count as zero protected uses.
 
 **Current TIMED evidence:** `AttemptServiceImpl.startAttempt` accepts the mode and creates the attempt without requiring the quiz timer to be enabled; it returns no time limit when `isTimerEnabled` is false. `submitAnswer` checks elapsed time only when the attempt mode is `TIMED` and the quiz timer is enabled. Thus a legacy `TIMED` request with a disabled quiz timer currently takes the untimed path. The approved compatibility refinement preserves this case only with an unambiguously authorized untimed policy; the read evidence does not validate malformed timer configurations or authorize fallback in a timed assessment.
 
