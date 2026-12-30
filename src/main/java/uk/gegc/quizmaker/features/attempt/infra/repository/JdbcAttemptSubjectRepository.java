@@ -134,6 +134,9 @@ public class JdbcAttemptSubjectRepository implements AttemptSubjectRepository {
 
     private static AttemptSubjectLookup lookup(ResultSet row) throws SQLException {
         int version = version(row);
+        if ("RETIRED_GUEST".equals(row.getString("subject_type"))) {
+            throw new AttemptSubjectException(SUBJECT_UNAVAILABLE);
+        }
         if ("CAPABILITY_GUEST".equals(row.getString("subject_type"))) {
             return new AttemptSubjectLookup.GuestBound(guest(row, version));
         }

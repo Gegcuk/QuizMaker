@@ -17,6 +17,7 @@ import org.springframework.jdbc.core.SqlTypeValue;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import uk.gegc.quizmaker.features.attempt.application.GuestRetentionService.Event;
 import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess;
 import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccessException;
@@ -58,6 +59,7 @@ public class JdbcGuestCapabilityRepository implements GuestCapabilityRepository 
                 """, entry.id(), bind(fingerprint), GuestAccess.VERSION, entry.resource().family().name(),
                 entry.resource().id(), entry.resource().publication(), entry.mode().name(), dbTime(now), dbTime(entry.expiresAt()),
                 entry.legacyLinkId());
+        journal(entry.id(), Event.INVITED, now);
     }
 
     @Override public void insertLegacyEntryIfMissing(Entry entry, Instant now) {
@@ -69,6 +71,8 @@ public class JdbcGuestCapabilityRepository implements GuestCapabilityRepository 
                 """, sqlParams(new Object[]{entry.id(), GuestAccess.VERSION, entry.resource().family().name(),
                 entry.resource().id(), entry.resource().publication(), entry.mode().name(), dbTime(now),
                 dbTime(entry.expiresAt()), entry.legacyLinkId()})));
+        // A competing insert may already have established the mapping. Only the winner has this ID.
+        if (shareEntry(entry.id()).isPresent()) journal(entry.id(), Event.INVITED, now);
     }
 
     @Override public Optional<EntryRow> shareEntry(UUID id) {
@@ -89,10 +93,12 @@ public class JdbcGuestCapabilityRepository implements GuestCapabilityRepository 
 
     @Override public void closeEntry(UUID id, Instant now) {
         update("UPDATE guest_entry_capabilities SET revoked_at=? WHERE id=UUID_TO_BIN(?)", dbTime(now), id);
+        journal(id, Event.CLOSED, now);
     }
 
     @Override public void markExchanged(UUID id, Instant now) {
         update("UPDATE guest_entry_capabilities SET exchanged_at=? WHERE id=UUID_TO_BIN(?)", dbTime(now), id);
+        journal(id, Event.CONSUMED, now);
     }
 
     @Override public Optional<AccessRow> findAccess(Fingerprint fingerprint) {
@@ -128,14 +134,17 @@ public class JdbcGuestCapabilityRepository implements GuestCapabilityRepository 
                 """, grant.id(), bind(fingerprint), GuestAccess.VERSION, grant.entryId(), root, grant.subject().id(),
                 target.resource().family().name(), target.resource().id(), target.resource().publication(),
                 target.scope().name(), target.id(), dbTime(now), dbTime(grant.expiresAt()), exchangeId, predecessor);
+        journal(grant.id(), exchangeId == null ? Event.ISSUED : Event.EXCHANGED, now);
     }
 
     @Override public void closeAccess(UUID id, Instant now) {
         update("UPDATE guest_access_capabilities SET revoked_at=? WHERE id=UUID_TO_BIN(?)", dbTime(now), id);
+        journal(id, Event.ROTATED, now);
     }
 
     @Override public void withdrawAccess(UUID root, Instant now) {
         update("UPDATE guest_access_capabilities SET withdrawn_at=? WHERE id=UUID_TO_BIN(?)", dbTime(now), root);
+        journal(root, Event.WITHDRAWN, now);
     }
 
     @Override public void markRootUsed(UUID root, Instant now) {
@@ -143,6 +152,21 @@ public class JdbcGuestCapabilityRepository implements GuestCapabilityRepository 
                 UPDATE guest_access_capabilities SET first_used_at=?
                 WHERE id=UUID_TO_BIN(?) AND id=root_id AND first_used_at IS NULL
                 """, dbTime(now), root);
+        journal(root, Event.FIRST_USE, now);
+    }
+
+    private void journal(UUID id, Event kind, Instant at) {
+        boolean entry = kind == Event.INVITED || kind == Event.CONSUMED || kind == Event.CLOSED;
+        String table = entry ? "guest_entry_capabilities" : "guest_access_capabilities";
+        String key = entry ? "COALESCE(fingerprint,UNHEX(SHA2(CONCAT('legacy:',HEX(legacy_link_id)),256)))" : "fingerprint";
+        // Check after acquiring the unique slot so a concurrent retirement cannot reopen a spent key.
+        update("""
+                INSERT INTO guest_security_event
+                    (id, schema_version, family, resource_id, publication_id, source_id, kind, recorded_at)
+                SELECT UUID_TO_BIN(?), schema_version, family, resource_id, publication_id, id, ?, ?
+                FROM %s WHERE id=UUID_TO_BIN(?) AND NOT EXISTS (
+                    SELECT 1 FROM guest_retired_key WHERE deny_key=%s)
+                """.formatted(table, key), UUID.randomUUID(), kind.name(), dbTime(at), id);
     }
 
     private static EntryRow entry(ResultSet row, int index) throws SQLException {

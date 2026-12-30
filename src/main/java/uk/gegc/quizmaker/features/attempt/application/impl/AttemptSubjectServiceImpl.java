@@ -2,7 +2,9 @@ package uk.gegc.quizmaker.features.attempt.application.impl;
 
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionException;
@@ -23,12 +25,20 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.subject.AttemptSub
 @Service
 public class AttemptSubjectServiceImpl implements AttemptSubjectService {
     private final AttemptSubjectRepository repository;
+    private final GuestRecoveryGuard recovery;
     private final MeterRegistry metrics;
     private final TransactionTemplate write;
     private final TransactionTemplate read;
 
     public AttemptSubjectServiceImpl(AttemptSubjectRepository repository,
                                      PlatformTransactionManager transactions, MeterRegistry metrics) {
+        this(repository, transactions, metrics, null);
+    }
+
+    @Autowired
+    public AttemptSubjectServiceImpl(AttemptSubjectRepository repository, PlatformTransactionManager transactions,
+                                     MeterRegistry metrics, @Nullable GuestRecoveryGuard recovery) {
+        this.recovery = recovery;
         this.repository = repository;
         this.metrics = metrics;
         this.write = new TransactionTemplate(transactions);
@@ -50,7 +60,15 @@ public class AttemptSubjectServiceImpl implements AttemptSubjectService {
     public AttemptSubjectLookup read(UUID attemptId) {
         return execute("read", read, () -> {
             if (attemptId == null) throw new AttemptSubjectException(INVALID_SUBJECT);
-            return repository.read(attemptId);
+            var found = repository.read(attemptId);
+            if (recovery != null && found instanceof AttemptSubjectLookup.GuestBound guest) {
+                try {
+                    recovery.requireCurrent(guest.subject());
+                } catch (RuntimeException failure) {
+                    throw new AttemptSubjectException(PERSISTENCE_UNAVAILABLE);
+                }
+            }
+            return found;
         });
     }
 

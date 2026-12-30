@@ -3480,6 +3480,54 @@ Document its exact scope and apply the route's CSRF protection for cookie-authen
 unavailable targets to the same 404 ProblemDetail. Responses use `Cache-Control: no-store`.
 Offline packages and replay use their separately authorized scope.
 
+### Guest retirement and recovery (#1049)
+
+[Rule A30](retention-and-erasure.md) has two independent UTC clocks. The v1 entry and
+access rows use their own captured expiry. A guest attempt uses its admission expiry for the
+exact revision or assignment publication. The first eligible instant is that expiry plus
+30 days. An independent result grant, an unresolved purpose or an applicable hold can keep a
+binding pending. The installation must confirm the applicable assignment deadline and current
+references before allowing removal. Expiry and withdrawal continue to deny access immediately.
+
+V234 adds an indexed security journal. The #611 writers record issuance, exchange, one-time
+consumption, first use, rotation and withdrawal in the source transaction. Each event expires
+90 days after its own timestamp. The migration imports only recorded facts, using the original
+root first use. Counters in the exchange rate limiter have their own purpose. The current guest
+model stores no display name or verified contact. Any future contact or abuse evidence needs
+its own confirmed writer and classification before activation.
+
+`GuestRetentionService.preview` reads one publication and kind in ID order, up to 50 candidates
+plus a continuation check. Evaluate protections in one batch. For removal, recheck operator,
+installation, tenant, ownership, policy, protection version and the exact source under the
+publication lock. An uncertain reference stays pending while independent work can proceed.
+A retired slot keeps its attempt ID and loses all guest fields. It cannot bind a new participant.
+Keep results, audit, historical anonymous records and independently valid grants. Denial keys
+prevent reuse of a retired fingerprint or legacy mapping. No raw credential enters cleanup.
+
+Each working removal commits with a versioned receipt and #698 audit. After an uncertain
+commit, retry the same input and operator in a fresh transaction. A changed input conflicts.
+The original removal anchors the 30-day backup deadline, even after recovery. Backup completion
+requires separate evidence and remains pending here.
+
+Before managed use, install exactly one `GuestRetentionAuthority` and `GuestRestoreControl` and
+set `quizmaker.attempts.guest-retention-managed=true` on every reader and writer. Enabling
+guest exchange also requires these controls. Pin authenticated local authority and independent
+recovery evidence through commit. Only a positively identified live publication can skip replay.
+For a restore, bind the installation, tenant, publication, snapshot, lineage, restore identity
+and complete ordered evidence. Require positive coverage even for an empty history.
+Replay a single verified removal or security fact per step, with its audit and checkpoint.
+A scheduling hold stops new removal. A preservation conflict also stops affected replay and
+requires restriction until explicit resolution. Verify every surviving grant, denial key,
+binding, protected result and security fact against independent evidence before serving the
+publication. Missing issuance requires separate recovery. Replay never issues credentials.
+
+For example, a January 10 withdrawal still blocks the guest after restoring that morning's
+snapshot. A January 11 expiry makes an unprotected binding eligible on February 10. The
+withdrawal event remains until April 10 in 2027. A different guest keeps their own access.
+Install V234 and all writers, reconcile any mixed-version interval, and verify independent
+capture, restore and backup expiry before enabling guest traffic. Use a compatible forward
+fix after writes. This internal server operation adds no offline or HTTP command.
+
 ### Public guest invitation exchange (#801)
 
 `POST /api/v2/attempts/guest-capabilities/exchange` takes a prepared invitation, its exact

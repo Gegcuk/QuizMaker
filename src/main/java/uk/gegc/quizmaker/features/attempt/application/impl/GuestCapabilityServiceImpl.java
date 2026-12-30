@@ -7,6 +7,7 @@ import java.time.Instant;
 import java.util.Locale;
 import java.util.UUID;
 import java.util.function.Supplier;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
@@ -37,12 +38,20 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestCredent
 public class GuestCapabilityServiceImpl implements GuestCapabilityService {
     private final GuestCapabilityRepository repository;
     private final LegacyGuestPracticeLink legacy;
+    private final GuestRecoveryGuard recovery;
     private final Clock clock;
     private final TransactionTemplate transaction;
     private final MeterRegistry metrics;
 
     public GuestCapabilityServiceImpl(GuestCapabilityRepository repository, LegacyGuestPracticeLink legacy, Clock clock,
                                       PlatformTransactionManager manager, MeterRegistry metrics) {
+        this(repository, legacy, clock, manager, metrics, null);
+    }
+
+    @Autowired
+    public GuestCapabilityServiceImpl(GuestCapabilityRepository repository, LegacyGuestPracticeLink legacy, Clock clock,
+                                      PlatformTransactionManager manager, MeterRegistry metrics, GuestRecoveryGuard recovery) {
+        this.recovery = recovery;
         this.repository = repository;
         this.legacy = legacy;
         this.clock = clock;
@@ -52,7 +61,7 @@ public class GuestCapabilityServiceImpl implements GuestCapabilityService {
 
     @Override public Entry issueEntry(Resource resource, EntryMode mode, Instant expiresAt, Instant accessDeadline,
                                       GuestCredential preparedEntry) {
-        return execute("issue_entry", () -> {
+        return execute("issue_entry", resource, () -> {
             require(resource != null && mode != null && resource.family() == mode.family(), DENIED);
             var fingerprint = fingerprint(preparedEntry, ENTRY);
             var old = repository.lockEntry(fingerprint).orElse(null);
@@ -72,7 +81,7 @@ public class GuestCapabilityServiceImpl implements GuestCapabilityService {
     }
 
     @Override public Entry issueLegacyEntry(Resource practice, UUID trustedLinkId, Instant expiresAt) {
-        return execute("issue_legacy", () -> {
+        return execute("issue_legacy", practice, () -> {
             require(trustedLinkId != null, DENIED);
             var expires = time(expiresAt);
             // A caller can exchange in this same transaction. Lock the mapping exclusively
@@ -100,7 +109,7 @@ public class GuestCapabilityServiceImpl implements GuestCapabilityService {
 
     @Override public Grant exchange(Resource resource, GuestCredential entry, UUID exchangeId,
                                     GuestCredential replacement) {
-        return execute("exchange", () -> {
+        return execute("exchange", resource, () -> {
             var presented = fingerprint(entry, ENTRY);
             var row = repository.lockEntry(presented).orElseThrow(GuestCapabilityServiceImpl::denied);
             require(row.entry().legacyLinkId() == null && presented.matches(row.fingerprint()), DENIED);
@@ -110,7 +119,7 @@ public class GuestCapabilityServiceImpl implements GuestCapabilityService {
 
     @Override public Grant exchangeLegacy(Resource practice, UUID trustedLinkId, UUID exchangeId,
                                           GuestCredential replacement) {
-        return execute("exchange_legacy", () -> {
+        return execute("exchange_legacy", practice, () -> {
             require(trustedLinkId != null, DENIED);
             var row = repository.lockLegacyEntry(trustedLinkId).orElseThrow(GuestCapabilityServiceImpl::denied);
             return exchange(row, practice, exchangeId, replacement);
@@ -138,7 +147,7 @@ public class GuestCapabilityServiceImpl implements GuestCapabilityService {
 
     @Override public Grant issueAccess(UUID startGrant, Subject admittedGuest, Target target, Instant accessDeadline,
                                       GuestCredential preparedAccess) {
-        return execute("issue_access", () -> {
+        return execute("issue_access", target == null ? null : target.resource(), () -> {
             require(startGrant != null && admittedGuest != null && target != null && target.scope() != Scope.START, DENIED);
             var source = root(repository.findAccess(startGrant).orElseThrow(GuestCapabilityServiceImpl::denied));
             var parent = source.grant();
@@ -168,7 +177,7 @@ public class GuestCapabilityServiceImpl implements GuestCapabilityService {
     }
 
     @Override public Grant rotate(Target target, GuestCredentialTransport transport, GuestCredential replacement) {
-        return execute("rotate", () -> {
+        return execute("rotate", target == null ? null : target.resource(), () -> {
             var next = fingerprint(replacement, ACCESS);
             var row = lock(target, transport);
             var now = currentTime(row);
@@ -189,7 +198,7 @@ public class GuestCapabilityServiceImpl implements GuestCapabilityService {
     }
 
     @Override public void revokeEntry(Resource resource, UUID entryId) {
-        execute("revoke_entry", () -> {
+        execute("revoke_entry", resource, () -> {
             require(entryId != null, DENIED);
             var row = repository.lockEntry(entryId).orElseThrow(GuestCapabilityServiceImpl::denied);
             require(row.entry().resource().equals(resource), DENIED);
@@ -199,7 +208,7 @@ public class GuestCapabilityServiceImpl implements GuestCapabilityService {
     }
 
     @Override public void revokeAccess(Target target, UUID grantId) {
-        execute("revoke_access", () -> {
+        execute("revoke_access", target == null ? null : target.resource(), () -> {
             require(grantId != null, DENIED);
             var row = repository.findAccess(grantId).orElseThrow(GuestCapabilityServiceImpl::denied);
             require(row.grant().target().equals(target), DENIED);
@@ -210,7 +219,7 @@ public class GuestCapabilityServiceImpl implements GuestCapabilityService {
     }
 
     @Override public Grant resolve(Target target, GuestCredentialTransport transport) {
-        return execute("resolve", () -> {
+        return execute("resolve", target == null ? null : target.resource(), () -> {
             var locked = lock(target, transport);
             activeAccess(locked);
             return locked.access().grant();
@@ -218,7 +227,7 @@ public class GuestCapabilityServiceImpl implements GuestCapabilityService {
     }
 
     @Override public <T> T withAccess(Target target, GuestCredentialTransport transport, AuthorizedWork<T> work) {
-        return execute("use", () -> {
+        return execute("use", target == null ? null : target.resource(), () -> {
             require(work != null, DENIED);
             var locked = lock(target, transport);
             var time = activeAccess(locked);
@@ -315,11 +324,15 @@ public class GuestCapabilityServiceImpl implements GuestCapabilityService {
         } catch (RuntimeException ignored) { /* Optional metrics cannot alter a replay. */ }
     }
 
-    private <T> T execute(String operation, Supplier<T> work) {
+    private <T> T execute(String operation, Resource resource, Supplier<T> work) {
         String outcome = "unavailable";
         try {
             AttemptTransactions.requireCompatible(transaction.getTransactionManager(), true);
-            T result = transaction.execute(status -> work.get());
+            T result = transaction.execute(status -> {
+                require(resource != null, DENIED);
+                if (recovery != null) recovery.requireReady(resource);
+                return work.get();
+            });
             outcome = "accepted";
             return result;
         } catch (GuestAccessException failure) {
