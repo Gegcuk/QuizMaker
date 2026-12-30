@@ -561,8 +561,10 @@ must show the original committed form or a complete rollback. The sectioned fixt
 starts from a published policy, preserves the whole case, and reopens the saved layout
 after restart. Publication rejects an odd-sized form from a large bank of atomic pairs.
 A published 120-question bank across five grades starts and replays a sixty-question
-form with twelve questions per grade. The selector repeats this case and the
-200-question case across twelve seeds and checks that selected cases stay whole.
+form with twelve questions per grade. Run the scenario with pairs from one grade
+and with a cycle of mixed pairs across all five grades. The selector repeats both
+compositions at bank sizes of 120 and 200 across twelve seeds and checks that cases
+stay whole and a repeated seed gives the same form.
 The selector fixtures also cover mixed case sizes and an impossible difficulty split
 at a reachable total. Topic and joint quota fixtures cover a feasible reassignment,
 strict rounding, deterministic allocation and bounded search.

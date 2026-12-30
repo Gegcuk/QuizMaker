@@ -111,10 +111,13 @@ class StratifiedQuestionSelectionTest {
                 .containsExactlyInAnyOrderElementsOf(group.itemIds());
     }
 
-    @Test void oddSizeAmongLargeAtomicPairsIsRejectedBeforeMatching() {
-        var bank = IntStream.rangeClosed(1, 96).mapToObj(i -> item(i, 2)).toList();
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void oddSizeAmongLargeAtomicPairsIsRejectedBeforeMatching(boolean mixed) {
+        var bank = IntStream.rangeClosed(1, 96).mapToObj(i -> item(i, mixed ? 2 + i % 2 : 2)).toList();
         var cases = IntStream.range(0, 48).mapToObj(i -> new AtomicGroup(1, List.of(id(2 * i + 1), id(2 * i + 2)))).toList();
-        var config = config(47, new Share(EASY, 10_000));
+        var config = mixed ? config(47, new Share(EASY, 5_000), new Share(MEDIUM, 5_000))
+                : config(47, new Share(EASY, 10_000));
         assertImpossibleQuickly(input(config, bank, cases));
     }
 
@@ -130,25 +133,37 @@ class StratifiedQuestionSelectionTest {
     @ValueSource(ints = {12, 20})
     void publishedHomogeneousPairsFitFiveIndependentQuotasAcrossSeeds(int pairsPerGrade) {
         int perGrade = pairsPerGrade * 2;
-        int bankSize = 5 * perGrade;
-        var bank = IntStream.range(0, bankSize).mapToObj(i -> item(i + 1, 1 + i / perGrade)).toList();
-        var cases = IntStream.range(0, bankSize / 2).mapToObj(i ->
+        var bank = IntStream.range(0, 5 * perGrade).mapToObj(i -> item(i + 1, 1 + i / perGrade)).toList();
+        assertPublishedPairsAcrossSeeds(bank, pairsPerGrade);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {12, 20})
+    void publishedCycleOfMixedDifficultyPairsFitsFiveCoupledQuotasAcrossSeeds(int pairsPerType) {
+        var bank = IntStream.range(0, 10 * pairsPerType).mapToObj(i -> item(i + 1, 1 + (i / 2 + i % 2) % 5)).toList();
+        assertPublishedPairsAcrossSeeds(bank, pairsPerType);
+    }
+
+    private static void assertPublishedPairsAcrossSeeds(List<Item> bank, int expectedPerGrade) {
+        var cases = IntStream.range(0, bank.size() / 2).mapToObj(i ->
                 new AtomicGroup(1, List.of(id(2 * i + 1), id(2 * i + 2)))).toList();
         var shares = IntStream.rangeClosed(1, 5).mapToObj(grade -> new Share(new Bucket(null, grade), 2_000))
                 .toArray(Share[]::new);
-        var input = input(config(bankSize / 2, shares), bank, cases);
+        var input = input(config(bank.size() / 2, shares), bank, cases);
         StratifiedQuestionSelection.requireFeasible(input);
         var forms = new HashSet<List<UUID>>();
         for (int seed = 0; seed < 12; seed++) {
             var material = new byte[32];
             new Random(seed).nextBytes(material);
-            var result = RandomQuestionSelection.select(input, new SeedMaterial(1, material));
+            var seedMaterial = new SeedMaterial(1, material);
+            var result = RandomQuestionSelection.select(input, seedMaterial);
+            assertThat(RandomQuestionSelection.select(input, seedMaterial)).isEqualTo(result);
             forms.add(result.itemIds());
-            assertThat(result.evidence().random().candidateCount()).isEqualTo(bankSize);
+            assertThat(result.evidence().random().candidateCount()).isEqualTo(bank.size());
             assertThat(result.evidence().matchesAllocation(bank)).isTrue();
             for (var share : shares) {
                 assertThat(result.evidence().allocation().stream().filter(place -> place.bucket().equals(share.bucket())))
-                        .hasSize(pairsPerGrade);
+                        .hasSize(expectedPerGrade);
             }
             var selected = new HashSet<>(result.itemIds());
             assertThat(cases).allSatisfy(group -> assertThat(selected.contains(group.itemIds().get(0)))
@@ -181,15 +196,21 @@ class StratifiedQuestionSelectionTest {
                 .mapToObj(i -> new Share(new Bucket(id(10_000 + i), null), 10)).toList();
         var bank = IntStream.rangeClosed(1, 1_000).mapToObj(i -> item(i, 2, id(10_000 + i))).toList();
         var input = input(Configuration.stratified(1_000, new StratifiedQuotas(1, id(604), shares)), bank, List.of());
+        assertThatThrownBy(() -> StratifiedQuestionSelection.requireFeasible(input))
+                .isInstanceOfSatisfying(QuestionSelectionException.class, e -> assertThat(e.reason()).isEqualTo(SEARCH_LIMIT));
         assertThatThrownBy(() -> RandomQuestionSelection.select(input, SEED))
                 .isInstanceOfSatisfying(QuestionSelectionException.class, e -> assertThat(e.reason()).isEqualTo(SEARCH_LIMIT));
     }
 
     private static void assertImpossibleQuickly(Input input) {
-        assertTimeout(Duration.ofSeconds(2), () ->
-                assertThatThrownBy(() -> RandomQuestionSelection.select(input, SEED))
-                        .isInstanceOfSatisfying(QuestionSelectionException.class,
-                                e -> assertThat(e.reason()).isEqualTo(INSUFFICIENT_CANDIDATES)));
+        assertTimeout(Duration.ofSeconds(2), () -> {
+            assertThatThrownBy(() -> StratifiedQuestionSelection.requireFeasible(input))
+                    .isInstanceOfSatisfying(QuestionSelectionException.class,
+                            e -> assertThat(e.reason()).isEqualTo(INSUFFICIENT_CANDIDATES));
+            assertThatThrownBy(() -> RandomQuestionSelection.select(input, SEED))
+                    .isInstanceOfSatisfying(QuestionSelectionException.class,
+                            e -> assertThat(e.reason()).isEqualTo(INSUFFICIENT_CANDIDATES));
+        });
     }
 
     private static Configuration config(int total, Share... shares) {

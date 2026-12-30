@@ -85,21 +85,22 @@ public final class StratifiedQuestionSelection {
         eligible.removeIf(candidate -> unavailable.contains(candidate.id()));
 
         boolean disjoint = eligible.stream().allMatch(candidate -> candidate.buckets().size() == 1);
-        if (disjoint && usable.stream().allMatch(StratifiedQuestionSelection::homogeneous)) {
-            return allocations(quotas, independentBuckets(usable, singletons, capacities, budget));
+        if (disjoint) {
+            if (usable.stream().allMatch(StratifiedQuestionSelection::homogeneous))
+                return allocations(quotas, independentBuckets(usable, singletons, capacities, budget));
+
+            // Publication and start check the same sizes and quota vectors in the same order.
+            usable.sort(Comparator.comparingInt(List::size));
+            require(reachableSize(usable, singletons.size(), config.count(), budget), INSUFFICIENT_CANDIDATES);
+            return allocations(quotas, disjointBuckets(usable, singletons, capacities, budget));
         }
 
         require(reachableSize(usable, singletons.size(), config.count(), budget), INSUFFICIENT_CANDIDATES);
 
         var groups = usable.stream().map(group -> group.stream().map(Candidate::id).toList()).toList();
-        var relaxed = disjoint ? complete(capacities, null, eligible)
-                : match(eligible, capacities, new CaseChoices(Set.of(), Set.of()), config.count(), budget);
+        var relaxed = match(eligible, capacities, new CaseChoices(Set.of(), Set.of()), config.count(), budget);
         require(relaxed.size() == config.count(), INSUFFICIENT_CANDIDATES);
         if (splitCase(groups, relaxed.keySet(), budget).isEmpty()) return allocations(quotas, relaxed);
-
-        // Mixed cases couple the quotas. Merge case subsets that consume the same quota counts.
-        if (disjoint)
-            return allocations(quotas, disjointBuckets(usable, singletons, capacities, budget));
 
         // Overlapping topic quotas use matching with bounded branching on split cases.
         var pending = new ArrayDeque<CaseChoices>();
@@ -120,7 +121,7 @@ public final class StratifiedQuestionSelection {
         throw new QuestionSelectionException(INSUFFICIENT_CANDIDATES);
     }
 
-    /** Publication feasibility uses authored IDs as a stable ordering without issuing a start seed. */
+    /** Publication checks the same difficulty composition as start without issuing a seed. */
     public static void requireFeasible(Input input) {
         allocate(input, input.eligibleItems().stream().map(Item::id).toList());
     }
@@ -208,49 +209,87 @@ public final class StratifiedQuestionSelection {
 
     private static Map<UUID, Integer> disjointBuckets(List<List<Candidate>> cases, List<Candidate> singles,
                                                        List<Integer> capacities, WorkBudget budget) {
-        var available = new int[capacities.size()];
-        singles.forEach(candidate -> available[candidate.buckets().get(0)]++);
-        var reachable = new LinkedHashMap<List<Integer>, CasePath>();
-        reachable.put(capacities, null);
+        int quotaCount = capacities.size();
+        var byComposition = new HashMap<List<Integer>, List<List<Candidate>>>();
         for (var group : cases) {
-            var used = new int[capacities.size()];
+            budget.use(quotaCount);
+            var used = new int[quotaCount];
             group.forEach(candidate -> used[candidate.buckets().get(0)]++);
-            budget.use(reachable.size());
-            for (var state : List.copyOf(reachable.entrySet())) {
-                budget.use(used.length);
-                var remaining = new ArrayList<Integer>(used.length);
-                for (int index = 0; index < used.length; index++)
-                    remaining.add(state.getKey().get(index) - used[index]);
-                if (remaining.stream().anyMatch(count -> count < 0) || reachable.containsKey(remaining)) continue;
-                var path = new CasePath(group, state.getValue());
-                if (canFill(remaining, available)) return complete(remaining, path, singles);
-                reachable.put(remaining, path);
-            }
+            byComposition.computeIfAbsent(Arrays.stream(used).boxed().toList(), key -> new ArrayList<>()).add(group);
         }
-        if (canFill(capacities, available)) return complete(capacities, null, singles);
-        throw new QuestionSelectionException(INSUFFICIENT_CANDIDATES);
-    }
+        var types = byComposition.entrySet().stream().map(entry ->
+                new CaseType(entry.getKey().stream().mapToInt(Integer::intValue).toArray(), entry.getValue()))
+                .sorted((left, right) -> Arrays.compare(left.quotas(), right.quotas())).toList();
 
-    private static boolean canFill(List<Integer> remaining, int[] available) {
-        for (int index = 0; index < available.length; index++) {
-            if (remaining.get(index) > available[index]) return false;
-        }
-        return true;
-    }
+        var availableSingles = new int[quotaCount];
+        singles.forEach(candidate -> availableSingles[candidate.buckets().get(0)]++);
+        var remaining = capacities.stream().mapToInt(Integer::intValue).toArray();
+        var copies = planCases(types, availableSingles, remaining, budget);
 
-    private static Map<UUID, Integer> complete(List<Integer> remaining, CasePath path, List<Candidate> singles) {
+        // Equal vectors are interchangeable. Only the concrete cases and singles depend on the seed.
         var selected = new HashMap<UUID, Integer>();
-        for (var step = path; step != null; step = step.previous())
-            step.members().forEach(candidate -> selected.put(candidate.id(), candidate.buckets().get(0)));
-        var places = remaining.stream().mapToInt(Integer::intValue).toArray();
+        for (int type = 0; type < types.size(); type++) {
+            for (var group : types.get(type).groups().subList(0, copies[type]))
+                group.forEach(candidate -> selected.put(candidate.id(), candidate.buckets().get(0)));
+        }
         for (var candidate : singles) {
             int bucket = candidate.buckets().get(0);
-            if (places[bucket] > 0) {
+            if (remaining[bucket] > 0) {
                 selected.put(candidate.id(), bucket);
-                places[bucket]--;
+                remaining[bucket]--;
             }
         }
         return selected;
+    }
+
+    private static int[] planCases(List<CaseType> types, int[] singles, int[] remaining, WorkBudget budget) {
+        // Each suffix bounds the most a quota can receive from later case types and singles.
+        var available = new int[types.size() + 1][];
+        available[types.size()] = singles;
+        for (int index = types.size() - 1; index >= 0; index--) {
+            var type = types.get(index);
+            available[index] = available[index + 1].clone();
+            applyCopies(available[index], type, type.groups().size(), budget);
+        }
+        for (int bucket = 0; bucket < remaining.length; bucket++)
+            require(remaining[bucket] <= available[0][bucket], INSUFFICIENT_CANDIDATES);
+
+        var copies = new int[types.size()];
+        var minimum = new int[types.size()];
+        int index = 0;
+        boolean forward = true;
+        // One level per composition, with explicit backtracking to keep Java stack usage bounded.
+        while (index >= 0 && index < types.size()) {
+            var type = types.get(index);
+            if (forward) {
+                int maximum = type.groups().size();
+                int required = 0;
+                budget.use(remaining.length);
+                for (int bucket = 0; bucket < remaining.length; bucket++) {
+                    int contribution = type.quotas()[bucket];
+                    // A zero contribution leaves the already checked suffix bound unchanged.
+                    if (contribution == 0) continue;
+                    maximum = Math.min(maximum, remaining[bucket] / contribution);
+                    int deficit = remaining[bucket] - available[index + 1][bucket];
+                    if (deficit > 0) required = Math.max(required, (deficit - 1) / contribution + 1);
+                }
+                copies[index] = maximum;
+                minimum[index] = required;
+            } else {
+                applyCopies(remaining, type, copies[index], budget);
+                copies[index]--;
+            }
+            forward = copies[index] >= minimum[index];
+            if (forward) applyCopies(remaining, type, -copies[index], budget);
+            index += forward ? 1 : -1;
+        }
+        require(index == types.size(), INSUFFICIENT_CANDIDATES);
+        return copies;
+    }
+
+    private static void applyCopies(int[] totals, CaseType type, int copies, WorkBudget budget) {
+        budget.use(totals.length);
+        for (int bucket = 0; bucket < totals.length; bucket++) totals[bucket] += copies * type.quotas()[bucket];
     }
 
     private static List<Integer> capacities(StratifiedQuotas quotas, int count) {
@@ -313,7 +352,7 @@ public final class StratifiedQuestionSelection {
     private record Candidate(UUID id, List<Integer> buckets) { }
     private record IndependentBucket(int capacity, List<List<Candidate>> cases, List<Candidate> singles) { }
     private record CaseChoices(Set<UUID> required, Set<UUID> excluded) { }
-    private record CasePath(List<Candidate> members, CasePath previous) { }
+    private record CaseType(int[] quotas, List<List<Candidate>> groups) { }
 
     private static final class WorkBudget {
         private int remaining = WORK_LIMIT;

@@ -3815,10 +3815,11 @@ grade 4 yield 4, 4 and 2 questions from the immutable published revision.
   form validator. It selects an atomic case as a whole and preserves section and item
   order. Publication checks that the immutable revision can satisfy the policy.
   Selection solves independent difficulty quotas separately when every eligible case
-  belongs to a single quota. Mixed cases use the bounded search over reachable quota
-  allocations. If the search reaches its work limit, the operation reports temporary
-  unavailability. An impossible allocation
-  fails before any authoritative start effects commit.
+  belongs to a single quota. With mixed cases, publication and start run the same
+  bounded search for the number of cases of each difficulty composition. The start seed
+  selects the concrete cases and remaining independent questions after that calculation.
+  If the search reaches its work limit, the operation reports temporary unavailability.
+  An impossible allocation fails before any authoritative start effects commit.
 - The form stores exact selected occurrences and order. Its selection evidence stores
   the quota configuration, equivalence group, allocation and existing bounded seed
   provenance. Materialization and later use validate the saved allocation and bank size

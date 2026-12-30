@@ -967,10 +967,18 @@ class StructuredFormMaterializerMySqlIntegrationTest {
     }
 
     @Test void publishedSixtyCaseBankStartsAndReplaysAnExactSixtyQuestionForm() throws Exception {
+        assertPublishedSixtyCaseBank(index -> 1 + index / 24);
+    }
+
+    @Test void publishedMixedDifficultyPairCycleStartsAndReplaysAnExactSixtyQuestionForm() throws Exception {
+        assertPublishedSixtyCaseBank(index -> 1 + (index / 2 + index % 2) % 5);
+    }
+
+    private void assertPublishedSixtyCaseBank(IntUnaryOperator gradeAtPosition) {
         var shares = IntStream.rangeClosed(1, 5).mapToObj(grade -> new Share(new Bucket(null, grade), 2_000)).toList();
         var quotas = new StratifiedQuotas(1, UUID.randomUUID(), shares);
         var selection = SelectionPolicy.from(QuestionSelection.Configuration.stratified(60, quotas));
-        var launch = publishLaunch(60, false, null, QuestionType.MCQ_SINGLE, selection, index -> 1 + index / 24);
+        var launch = publishLaunch(60, false, null, QuestionType.MCQ_SINGLE, selection, gradeAtPosition);
         assertThat(launch.revision().items()).hasSize(120);
         assertThat(launch.revision().caseBlocks()).hasSize(60);
         var body = startBody(launch.revision().id(), launch.flat().version());
