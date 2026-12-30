@@ -11,6 +11,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.function.Function;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -93,21 +94,31 @@ public class GuestRetentionServiceImpl implements GuestRetentionService {
             var receipt = store.receipt(command.id());
             var target = command.target();
             var source = target.source();
-            if (receipt.isPresent()) {
-                var saved = receipt.get();
-                if (!command.equals(saved.command()) || !grant.actorId().equals(saved.actorId())) return CONFLICTING;
-                require(valid(saved) && store.lock(scope.resource(), source.kind(), source.id(), now()).isEmpty(), UNAVAILABLE);
-                return Working.applied(saved.removedAt());
-            }
+            if (receipt.isPresent()) return acknowledge(command, grant, receipt.get());
             var control = authority.controls(scope, List.of(source)).get(source.id());
             if (!clear(control) || control.version() != target.protectionVersion()) return PENDING;
             var at = now();
             if (!due(source, at) || !matches(scope, source, at)) return PENDING;
             store.retire(scope.resource(), source);
-            store.record(new Change(command, grant.actorId(), POLICY_VERSION, at));
+            try {
+                store.record(new Change(command, grant.actorId(), POLICY_VERSION, at));
+            } catch (DuplicateKeyException collision) {
+                // Publication locks do not serialize the same command ID across publications.
+                throw new ReceiptCollision();
+            }
             audit(scope, grant, command.id());
             return Working.applied(at);
-        });
+        }, grant -> acknowledge(command, grant, store.receipt(command.id()).orElseThrow()));
+    }
+
+    private static final class ReceiptCollision extends RuntimeException { }
+
+    private Working acknowledge(Command command, Grant grant, Change saved) {
+        if (grant.policyVersion() != POLICY_VERSION) return PENDING;
+        if (!command.equals(saved.command()) || !grant.actorId().equals(saved.actorId())) return CONFLICTING;
+        var source = command.target().source();
+        require(valid(saved) && store.lock(command.scope().resource(), source.kind(), source.id(), now()).isEmpty(), UNAVAILABLE);
+        return Working.applied(saved.removedAt());
     }
 
     @Override public Replay replay(Scope scope, UUID restoreId, long expectedPosition) {
@@ -137,7 +148,7 @@ public class GuestRetentionServiceImpl implements GuestRetentionService {
             if (position < window.steps()) {
                 var step = step(window, position + 1);
                 if (step instanceof Removal removal) {
-                    if (!replayRemoval(removal)) return new Replay(Outcome.PENDING, position, false, null);
+                    if (!replayRemoval(window, removal)) return new Replay(Outcome.PENDING, position, false, null);
                     original = Working.applied(removal.change().removedAt());
                 } else if (step instanceof Security event) {
                     store.reconcile(event);
@@ -168,7 +179,7 @@ public class GuestRetentionServiceImpl implements GuestRetentionService {
         return step;
     }
 
-    private boolean replayRemoval(Removal removal) {
+    private boolean replayRemoval(Window window, Removal removal) {
         var change = removal.change();
         var command = change.command();
         var scope = command.scope();
@@ -181,15 +192,33 @@ public class GuestRetentionServiceImpl implements GuestRetentionService {
         require(existing.isEmpty() || existing.get().equals(change), UNAVAILABLE);
         if (removal.snapshot().isPresent()) {
             var before = removal.snapshot().get();
-            require(existing.isEmpty() && valid(before) && before.kind() == source.kind()
-                    && before.id().equals(source.id()) && before.at().equals(source.at()), UNAVAILABLE);
-            if (!matches(scope, before, now())) return false;
+            require(existing.isEmpty(), UNAVAILABLE);
+            if (!valid(before) || before.kind() != source.kind() || !before.id().equals(source.id())
+                    || !before.at().equals(source.at()) || !matches(scope, before, now())) return false;
+            if (!source.equals(before) && !confirmedTransition(window, removal, source)) return false;
             store.retire(scope.resource(), before);
         } else {
             require(store.lock(scope.resource(), source.kind(), source.id(), now()).isEmpty(), UNAVAILABLE);
         }
         if (existing.isEmpty()) store.record(change);
         return true;
+    }
+
+    private boolean confirmedTransition(Window window, Removal removal, Source source) {
+        if (source.kind() != Kind.ENTRY && source.kind() != Kind.ACCESS) return false;
+        var facts = restore.transitions(window, removal);
+        if (facts == null || facts.isEmpty() || facts.size() > 3) return false;
+        for (var fact : facts.entrySet()) {
+            if (fact.getKey() == null || !precise(fact.getValue())
+                    || fact.getValue().isAfter(removal.change().removedAt())) return false;
+            boolean applicable = switch (fact.getKey()) {
+                case CLOSED, CONSUMED -> source.kind() == Kind.ENTRY;
+                case ROTATED, FIRST_USE, WITHDRAWN -> source.kind() == Kind.ACCESS;
+                default -> false;
+            };
+            if (!applicable) return false;
+        }
+        return store.matchesAfter(window.scope().resource(), source, facts);
     }
 
     private boolean matches(Scope scope, Source expected, Instant at) {
@@ -223,24 +252,41 @@ public class GuestRetentionServiceImpl implements GuestRetentionService {
                 correlation, grant.policyVersion(), grant.auditUntil()));
     }
 
+    private <T> T authorized(Scope scope, Operation operation, Function<Grant, T> action) {
+        return transaction.execute(status -> {
+            try {
+                require(status.isNewTransaction() && authority != null && restore != null, UNAVAILABLE);
+                var grant = authority.authorize(scope, operation);
+                require(grant != null && grant.actorId() != null && grant.auditUntil() != null
+                        && grant.auditUntil().isAfter(now()), DENIED);
+                if (operation != Operation.REPLAY) guard.maintenance(scope, false);
+                return action.apply(grant);
+            } catch (ReceiptCollision collision) {
+                throw collision;
+            } catch (GuestAccessException failure) {
+                throw new GuestAccessException(failure.reason());
+            } catch (RuntimeException failure) {
+                throw new GuestAccessException(UNAVAILABLE);
+            }
+        });
+    }
+
     private <T> T execute(Scope scope, Operation operation, Function<Grant, T> action) {
+        return execute(scope, operation, action, null);
+    }
+
+    private <T> T execute(Scope scope, Operation operation, Function<Grant, T> action, Function<Grant, T> onCollision) {
         require(scope != null && scope.resource() != null && scope.installationId() != null, DENIED);
         String outcome = "unavailable";
         try {
-            var result = transaction.execute(status -> {
-                try {
-                    require(status.isNewTransaction() && authority != null && restore != null, UNAVAILABLE);
-                    var grant = authority.authorize(scope, operation);
-                    require(grant != null && grant.actorId() != null && grant.auditUntil() != null
-                            && grant.auditUntil().isAfter(now()), DENIED);
-                    if (operation != Operation.REPLAY) guard.maintenance(scope, false);
-                    return action.apply(grant);
-                } catch (GuestAccessException failure) {
-                    throw new GuestAccessException(failure.reason());
-                } catch (RuntimeException failure) {
-                    throw new GuestAccessException(UNAVAILABLE);
-                }
-            });
+            T result;
+            try {
+                result = authorized(scope, operation, action);
+            } catch (ReceiptCollision collision) {
+                // The losing transaction has rolled back. Reauthorize and only read the winner.
+                require(onCollision != null, UNAVAILABLE);
+                result = authorized(scope, operation, onCollision);
+            }
             outcome = result instanceof Working w ? w.outcome().name() : result instanceof Replay r
                     ? r.outcome().name() : result instanceof Preview p && p.pending() > 0 ? "pending" : "completed";
             return result;

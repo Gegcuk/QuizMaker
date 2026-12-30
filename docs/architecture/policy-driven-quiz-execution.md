@@ -3506,6 +3506,10 @@ prevent reuse of a retired fingerprint or legacy mapping. No raw credential ente
 
 Each working removal commits with a versioned receipt and #698 audit. After an uncertain
 commit, retry the same input and operator in a fresh transaction. A changed input conflicts.
+When two publications race on the same command ID, roll back the losing transaction, recheck
+authority and read the winning receipt in a new transaction. Only an exact repeat can return
+the original acknowledgement. A uniqueness failure without a matching command ID remains
+unavailable.
 The original removal anchors the 30-day backup deadline, even after recovery. Backup completion
 requires separate evidence and remains pending here.
 
@@ -3516,10 +3520,18 @@ recovery evidence through commit. Only a positively identified live publication 
 For a restore, bind the installation, tenant, publication, snapshot, lineage, restore identity
 and complete ordered evidence. Require positive coverage even for an empty history.
 Replay a single verified removal or security fact per step, with its audit and checkpoint.
+Match the locked row to the authenticated snapshot and the removal receipt. Binding and
+security sources must match exactly. For an entry or access grant, the installation can supply
+independently recorded state changes between snapshot and removal through
+`GuestRestoreControl.transitions`. Project only those times onto empty fields and require
+the full resulting fingerprint to match the receipt before deleting anything. A changed guest,
+unconfirmed transition or mismatched event leaves the row intact and replay pending.
 A scheduling hold stops new removal. A preservation conflict also stops affected replay and
 requires restriction until explicit resolution. Verify every surviving grant, denial key,
 binding, protected result and security fact against independent evidence before serving the
-publication. Missing issuance requires separate recovery. Replay never issues credentials.
+publication. If an invitation was issued and retired between snapshots, a receipt alone
+cannot reconstruct its denial key. Keep the publication closed until the missing issuance
+evidence is recovered independently. Replay never issues credentials.
 
 For example, a January 10 withdrawal still blocks the guest after restoring that morning's
 snapshot. A January 11 expiry makes an unprotected binding eligible on February 10. The

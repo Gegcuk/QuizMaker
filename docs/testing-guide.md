@@ -83,7 +83,18 @@ in a separate catalog. Restore working rows, rebuild the services and replay twi
 exchange, typed subject reads and protected guest operations during missing, incomplete and
 verified coverage. A stale snapshot identity must invalidate a completed checkpoint.
 Inject failures after audit and checkpoint writes, inspect rollback through another connection
-and verify the original receipt time and backup deadline after retry.
+and verify the original receipt time and backup deadline after retry. Race two publications
+after both miss the same command ID. Expect one applied removal, one conflict, one receipt
+and one audit on the first attempt.
+
+Change the guest while keeping the attempt ID and expiry fixed. Check that replay leaves
+the original row, audit count and checkpoint untouched. Repeat with changed entry, access
+and security evidence. A confirmed withdrawal can explain only its own timestamp. Withhold
+the transition evidence and check that replay stays pending. Also exercise an invitation
+issued and retired after the snapshot. Its missing denial key must prevent certification.
+Restore the submissions and scores with the guest rows. After two replays verify the exact
+submission, attempt, form, policy and revision links and use the independent result grant
+through the real guest access and release checks.
 
 Inspect `quizmaker.attempt.guest.retention` by operation and outcome and
 `quizmaker.attempt.guest.retention.pending.age` for overdue protected rows. Keep identifiers

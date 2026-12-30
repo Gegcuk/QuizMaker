@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.attempt.application;
 
 import java.time.Instant;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import uk.gegc.quizmaker.features.attempt.application.GuestRetentionService.*;
@@ -17,6 +18,13 @@ public interface GuestRestoreControl {
 
     /** Authenticate the complete ordered history, including a positive absence proof for missing snapshot rows. */
     Step step(Window window, long position);
+
+    /**
+     * Independently authenticated, write-once state changes between this snapshot and removal.
+     * Bind each fact to this exact history, publication, source ID and version. Omit existing facts.
+     * An adapter without this evidence can replay only exact source matches.
+     */
+    default Map<Event, Instant> transitions(Window window, Removal removal) { return Map.of(); }
 
     /**
      * Compare the complete post-replay inventory to independent committed evidence, including consumption,

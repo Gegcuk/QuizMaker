@@ -2,6 +2,7 @@ package uk.gegc.quizmaker.features.attempt.domain.repository;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import uk.gegc.quizmaker.features.attempt.application.GuestRestoreControl.Security;
@@ -17,6 +18,8 @@ public interface GuestRetentionRepository {
     boolean current(GuestAttemptSubject guest);
     List<Row> page(Resource resource, Kind kind, UUID after, int limit, Instant now);
     Optional<Row> lock(Resource resource, Kind kind, UUID id, Instant now);
+    /** Compare the already locked snapshot row with the receipt without persisting intermediate state. */
+    boolean matchesAfter(Resource resource, Source expected, Map<Event, Instant> transitions);
     void retire(Resource resource, Source source);
     void reconcile(Security security);
     Optional<Change> receipt(UUID commandId);

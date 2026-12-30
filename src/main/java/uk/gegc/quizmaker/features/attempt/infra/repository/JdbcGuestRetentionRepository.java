@@ -7,8 +7,10 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Function;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Propagation;
@@ -67,23 +69,7 @@ public class JdbcGuestRetentionRepository implements GuestRetentionRepository {
     private List<Row> rows(Resource resource, Kind kind, UUID key, int limit, Instant now, boolean lock) {
         // All SQL fragments come from this closed list. Bind a preview to the entire original
         // association, including changes which do not move its expiry or primary key.
-        String columns = switch (kind) {
-            case ENTRY -> """
-                    expires_at, SHA2(CONCAT_WS('/', mode, issued_at, IFNULL(HEX(fingerprint),'-'),
-                    IFNULL(HEX(legacy_link_id),'-'), IFNULL(revoked_at,'-'), IFNULL(exchanged_at,'-')),256), FALSE
-                    """;
-            case ACCESS -> """
-                    expires_at, SHA2(CONCAT_WS('/', HEX(fingerprint), HEX(entry_id), HEX(root_id), HEX(subject_id),
-                    scope, HEX(target_id), issued_at, IFNULL(revoked_at,'-'), IFNULL(first_used_at,'-'),
-                    IFNULL(withdrawn_at,'-'), IFNULL(HEX(exchange_id),'-'), IFNULL(HEX(predecessor_id),'-')),256), FALSE
-                    """;
-            case BINDING -> """
-                    guest_admission_expires_at, SHA2(CONCAT_WS('/', HEX(guest_entry_id), HEX(guest_subject_id)),256),
-                    EXISTS(SELECT 1 FROM guest_access_capabilities a
-                        WHERE a.entry_id=guest_entry_id AND a.subject_id=guest_subject_id AND a.expires_at>?)
-                    """;
-            case SECURITY -> "recorded_at, SHA2(CONCAT_WS('/', HEX(source_id),kind),256), kind";
-        };
+        String columns = columns(kind, JdbcGuestRetentionRepository::stateColumn);
         boolean binding = kind == Kind.BINDING;
         String id = binding ? "attempt_id" : "id";
         String filter = key == null ? "" : " AND " + id + (lock ? "=" : ">") + "UUID_TO_BIN(?)";
@@ -101,6 +87,49 @@ public class JdbcGuestRetentionRepository implements GuestRetentionRepository {
             var source = new Source(kind, uuid(rs, 1), rs.getInt(2), instant(rs, 3), rs.getString(4));
             return new Row(source, kind == Kind.SECURITY ? !knownEvent(rs.getString(5)) : rs.getBoolean(5));
         }, params.toArray());
+    }
+
+    private static String columns(Kind kind, Function<Event, String> state) {
+        return switch (kind) {
+            case ENTRY -> """
+                    expires_at, SHA2(CONCAT_WS('/', mode, issued_at, IFNULL(HEX(fingerprint),'-'),
+                    IFNULL(HEX(legacy_link_id),'-'), IFNULL(%s,'-'), IFNULL(%s,'-')),256), FALSE
+                    """.formatted(state.apply(Event.CLOSED), state.apply(Event.CONSUMED));
+            case ACCESS -> """
+                    expires_at, SHA2(CONCAT_WS('/', HEX(fingerprint), HEX(entry_id), HEX(root_id), HEX(subject_id),
+                    scope, HEX(target_id), issued_at, IFNULL(%s,'-'), IFNULL(%s,'-'),
+                    IFNULL(%s,'-'), IFNULL(HEX(exchange_id),'-'), IFNULL(HEX(predecessor_id),'-')),256), FALSE
+                    """.formatted(state.apply(Event.ROTATED), state.apply(Event.FIRST_USE), state.apply(Event.WITHDRAWN));
+            case BINDING -> """
+                    guest_admission_expires_at, SHA2(CONCAT_WS('/', HEX(guest_entry_id), HEX(guest_subject_id)),256),
+                    EXISTS(SELECT 1 FROM guest_access_capabilities a
+                        WHERE a.entry_id=guest_entry_id AND a.subject_id=guest_subject_id AND a.expires_at>?)
+                    """;
+            case SECURITY -> "recorded_at, SHA2(CONCAT_WS('/', HEX(source_id),kind),256), kind";
+        };
+    }
+
+    @Override public boolean matchesAfter(Resource resource, Source expected, Map<Event, Instant> transitions) {
+        require(expected.kind() == Kind.ENTRY || expected.kind() == Kind.ACCESS, UNAVAILABLE);
+        var params = new ArrayList<>();
+        var conditions = new StringBuilder();
+        // Use the receipt's exact SQL encoding. Only project an independently recorded time
+        // onto a previously empty field. Identity, issuance and existing times come from the row.
+        String projection = columns(expected.kind(), event -> {
+            String column = stateColumn(event);
+            if (!transitions.containsKey(event)) return column;
+            params.add(time(transitions.get(event)));
+            conditions.append(" AND ").append(column).append(" IS NULL");
+            return "CAST(? AS DATETIME(6))";
+        });
+        params.add(bind(expected.id()));
+        params.add(resource.family().name());
+        params.add(bind(resource.id()));
+        params.add(bind(resource.publication()));
+        return sql.query("SELECT schema_version, " + projection + " FROM " + table(expected.kind())
+                        + " WHERE id=UUID_TO_BIN(?) AND " + RESOURCE + conditions,
+                (rs, i) -> rs.getInt(1) == expected.version() && instant(rs, 2).equals(expected.at())
+                        && expected.digest().equals(rs.getString(3)), params.toArray()).contains(true);
     }
 
     private static boolean knownEvent(String kind) {
@@ -133,17 +162,21 @@ public class JdbcGuestRetentionRepository implements GuestRetentionRepository {
         update("DELETE FROM " + table + where, id, family, resourceId, publication);
     }
 
-    @Override public void reconcile(Security step) {
-        Resource r = step.scope().resource();
-        // A security event can close access, consume a one-time entry or restore an earlier
-        // first-use anchor. It can never mint a capability or recreate a removed binding.
-        String column = switch (step.kind()) {
+    private static String stateColumn(Event event) {
+        return switch (event) {
             case CLOSED, ROTATED -> "revoked_at";
             case CONSUMED -> "exchanged_at";
             case WITHDRAWN -> "withdrawn_at";
             case FIRST_USE -> "first_used_at";
             default -> null;
         };
+    }
+
+    @Override public void reconcile(Security step) {
+        Resource r = step.scope().resource();
+        // A security event can close access, consume a one-time entry or restore an earlier
+        // first-use anchor. It can never mint a capability or recreate a removed binding.
+        String column = stateColumn(step.kind());
         if (column != null) {
             String table = switch (step.kind()) {
                 case CLOSED, CONSUMED -> table(Kind.ENTRY);

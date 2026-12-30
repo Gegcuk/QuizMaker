@@ -2,6 +2,7 @@ package uk.gegc.quizmaker.features.attempt.access;
 
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.LocalDateTime;
 import java.util.*;
@@ -19,7 +20,7 @@ final class GuestRetentionFixture implements GuestRetentionAuthority, GuestResto
     private static final Map<String, String> TABLES = Map.of(
             "guest_security_event", "id", "guest_entry_capabilities", "id", "guest_access_capabilities", "id",
             "attempt_participant_subject", "attempt_id", "guest_retention_receipt", "command_id",
-            "guest_retired_key", "deny_key");
+            "guest_retired_key", "deny_key", "attempt_submission", "id", "attempt_automatic_result", "id");
     private final JdbcTemplate sql;
     private final Clock clock;
     private final UUID installation;
@@ -31,6 +32,7 @@ final class GuestRetentionFixture implements GuestRetentionAuthority, GuestResto
     JdbcTemplate archive;
     boolean missing;
     boolean incomplete;
+    boolean withholdTransitions;
     int controlCalls;
     long before;
     long selects;
@@ -90,6 +92,22 @@ final class GuestRetentionFixture implements GuestRetentionAuthority, GuestResto
                 r.publication().toString(), position - removals.size() - 1);
     }
 
+    @Override public Map<Event, Instant> transitions(Window w, Removal removal) {
+        if (withholdTransitions) return Map.of();
+        var resource = w.scope().resource();
+        var source = removal.change().command().target().source();
+        return archive.query("""
+                SELECT e.kind,e.recorded_at FROM retained_guest_security_event e
+                WHERE e.family=? AND e.resource_id=UUID_TO_BIN(?) AND e.publication_id=UUID_TO_BIN(?)
+                    AND e.source_id=UUID_TO_BIN(?) AND e.schema_version=?
+                    AND e.kind IN ('CLOSED','CONSUMED','ROTATED','FIRST_USE','WITHDRAWN')
+                    AND NOT EXISTS (SELECT 1 FROM guest_security_event b WHERE b.id=e.id)
+                """, (rs, i) -> Map.entry(Event.valueOf(rs.getString(1)),
+                rs.getObject(2, LocalDateTime.class).toInstant(ZoneOffset.UTC)), resource.family().name(),
+                resource.id().toString(), resource.publication().toString(), source.id().toString(), source.version())
+                .stream().collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
+    }
+
     @Override public boolean verifyRemaining(Window w) {
         return !incomplete && TABLES.entrySet().stream().allMatch(e ->
                 Arrays.deepEquals(rows(sql, e.getKey(), e.getValue()), rows(archive, "retained_" + e.getKey(), e.getValue())));
@@ -130,6 +148,14 @@ final class GuestRetentionFixture implements GuestRetentionAuthority, GuestResto
         GuestRetentionFixture restore(Scope scope, Clock clock) {
             for (String table : TABLES.keySet()) {
                 sql.execute("CREATE TABLE " + catalog + ".retained_" + table + " AS SELECT * FROM " + table);
+            }
+            // Respect the result-to-submission FK in this isolated schema.
+            sql.update("DELETE FROM attempt_automatic_result");
+            sql.update("DELETE FROM attempt_submission");
+            sql.update("INSERT INTO attempt_submission SELECT * FROM " + catalog + ".attempt_submission");
+            sql.update("INSERT INTO attempt_automatic_result SELECT * FROM " + catalog + ".attempt_automatic_result");
+            for (String table : TABLES.keySet()) {
+                if (table.equals("attempt_submission") || table.equals("attempt_automatic_result")) continue;
                 if (table.equals("attempt_participant_subject")) {
                     sql.update("""
                             UPDATE attempt_participant_subject s JOIN %s.attempt_participant_subject b USING (attempt_id)
