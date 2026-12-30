@@ -490,9 +490,10 @@ These scopes remain visible and unresolved; the approved batch does not declare 
 
 [ADAPTIVE-05 and ADAPTIVE-06](adaptive-execution.md#executable-examples)
 distinguish an unresolved failure, confirmed technical cancellation and a normal
-stop. The [implementation owners](adaptive-execution.md#delivery-and-verification)
-must still prove the actual decision transaction, restart, authorized delivery
-and recovery. The examples confer no operator permission.
+stop. [#1149 owns attempt integration](adaptive-execution.md#adaptive-attempt-integration)
+from admission through released review, including rollback and recovery.
+[#694](https://github.com/Gegcuk/QuizMaker/issues/694) verifies the integrated
+flow before activation. The examples confer no operator permission.
 
 **Sources:** [#685 D25/D26/R15](https://github.com/Gegcuk/QuizMaker/issues/685), [22 October Q18 refinement](decision-register.md#adaptive-bank-sufficiency-direction); consumers #569/#571/#645 and authoring preview #693.
 

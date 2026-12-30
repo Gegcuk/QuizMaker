@@ -66,7 +66,9 @@ follows authored edges. Neither chooses the next Adaptive question.
 
 - Count each accepted answer once. From answer five onward, stop when
   normalized correctness reaches **80% or higher**. Stop at item 20
-  even below mastery. At the limit no path requests item 21. Mastery controls
+  even below mastery. The first stop ends the path. Reject any history
+  with a later answer, even if that answer lowers the running percentage.
+  At the limit no path requests item 21. Mastery controls
   selection only. Grading, result release and any independent lifecycle deadline
   keep their own authority.
 - Publication owns the immutable revision and canonical configuration binding.
@@ -77,8 +79,11 @@ follows authored edges. Neither chooses the next Adaptive question.
   references, chosen source identity or stop, and protected reason. Form owns
   the ordered occurrences. Under the [append contract](policy-driven-quiz-execution.md#neutral-progressive-append-contract-661),
   commit decision, evidence, trace, receipt and any append together in the
-  caller's writable `READ_COMMITTED` transaction. Persist a stop without
-  appending anything or incrementing the form version.
+  caller's writable `READ_COMMITTED` transaction. For expected version `v`,
+  an append records `v + 1` as required by the
+  [form receipt](../../src/main/java/uk/gegc/quizmaker/features/attempt/domain/model/form/ProgressiveFormAppend.java).
+  A stop records `v` and appends nothing. Check these relationships before
+  using a stored version as an item position, including on replay.
   A failed write rolls back the unit. Serialize by form, guard expected state
   and form version, and enforce unique `(formId, decisionId)`. Independent forms
   can progress concurrently.
@@ -151,18 +156,94 @@ identity. Offline packages and local selection cannot advance Adaptive attempts.
 
 ## Delivery and verification
 
-The [programme tracker](https://github.com/Gegcuk/QuizMaker/issues/472) and
-[Adaptive track](https://github.com/Gegcuk/QuizMaker/issues/484) separate these
-five direct consumers of #685. Each row names the additional evidence needed
-from the real implementation.
+The component issues under [#484](https://github.com/Gegcuk/QuizMaker/issues/484)
+need a separate [attempt integration](#adaptive-attempt-integration) step.
+**#694 requires this integration before conformance and activation.** Its tests
+must exercise the production call chain without supplying the missing calls.
 
 | Owner | Evidence to carry forward |
 | --- | --- |
-| [#693](https://github.com/Gegcuk/QuizMaker/issues/693) · revision configuration | ADAPTIVE-01–04. Prove bounded coverage for every supported continuation. Test publication rollback, canonical replay, stale preview and dynamic admission against concurrent eligibility changes. [Author preview](https://github.com/Gegcuk/QuizMaker-Frontend/issues/211) consumes only static coverage. |
+| [#693](https://github.com/Gegcuk/QuizMaker/issues/693) · revision configuration | ADAPTIVE-01–04. Prove bounded coverage for every supported continuation. Test publication rollback, canonical replay, stale preview and validation with changed eligibility inputs. [Author preview](https://github.com/Gegcuk/QuizMaker-Frontend/issues/211) consumes only static coverage. |
 | [#569](https://github.com/Gegcuk/QuizMaker/issues/569) · pure strategy | ADAPTIVE-02, 03, 06. Golden cases for immutable inputs, order-independent ties, duplicate and unknown input rejection, threshold and hard limit. |
 | [#571](https://github.com/Gegcuk/QuizMaker/issues/571) · decision writer | ADAPTIVE-04–06. Use [append tests](../../src/test/java/uk/gegc/quizmaker/features/attempt/form/ProgressiveFormAppendPlannerTest.java) for identity checks. Prove reached-write rollback, independent forms, one concurrent winner, lost acknowledgement and restart with fresh MySQL reads. |
 | [#645](https://github.com/Gegcuk/QuizMaker/issues/645) · participant delivery | ADAPTIVE-05, 06. Exercise concurrent next commands, revoked replay, stop, denial and positive controls through MVC and grouped schemas. Inspect nested payloads and errors for leaks. |
+| [#1149](https://github.com/Gegcuk/QuizMaker/issues/1149) · attempt integration | ADAPTIVE-04–06. Connect the real start, response, progress, completion and release paths. Prove admission races, replay and rollback at the command boundaries. |
 | [#694](https://github.com/Gegcuk/QuizMaker/issues/694) · conformance and controlled activation | Repeat ADAPTIVE-01–06 across real publication, start, selection, commit, delivery, review and recovery. Verify web/native compatibility, bounded multi-parent SQL where applicable, activation and rollback. |
+
+### Adaptive attempt integration
+
+In **#1149** the **Attempt application** connects the existing attempt services
+to #645 and its prerequisites #571, #569 and #693. It hands completed
+submissions to Results.
+Keep the flow disabled for public use until #694 verifies it.
+
+Today [policy validation](../../src/main/java/uk/gegc/quizmaker/features/attempt/domain/model/policy/ResolvedAttemptPolicy.java)
+ties progressive content to revision format 4.
+[AttemptReadFactsServiceImpl](../../src/main/java/uk/gegc/quizmaker/features/attempt/application/impl/AttemptReadFactsServiceImpl.java)
+expects a Branching path for progressive reads, and
+[SubmittedAttemptSourceImpl](../../src/main/java/uk/gegc/quizmaker/features/attempt/application/impl/SubmittedAttemptSourceImpl.java)
+requires a scenario graph when loading a progressive submission. Integration
+must distinguish the captured Adaptive binding across policy validation,
+access, commands, views and grading. A progressive flag alone cannot identify
+the strategy. Reject missing or ambiguous bindings and preserve Branching.
+
+1. **Start and first decision.** Extend the [canonical start](policy-driven-quiz-execution.md#dark-atomic-authenticated-all-start-600)
+   to recheck #693's exact revision, configuration and current eligible supply
+   under the admission guards. Bind the subject, policy and progressive form.
+   Invoke #571 with empty answer history for the first selection. Commit the
+   first decision and item with the start receipt, trace and applicable
+   [allowance](policy-driven-quiz-execution.md#atomic-canonical-start-allowance-549).
+   Failure after the initial append rolls back the entire start.
+2. **Accepted answer to next decision.** The Attempt application connects
+   [#543 response acceptance](policy-driven-quiz-execution.md#dark-single-response-acceptance-543)
+   to #571. When Ivan answers item one, verify that it was delivered to him.
+   On the [fresh response path](../../src/main/java/uk/gegc/quizmaker/features/attempt/application/impl/ResponseAcceptanceServiceImpl.java),
+   derive correctness from the immutable accepted response and captured scoring
+   contract. Pass that evidence and the locked versions to #571, which calls
+   #569 and persists the selection for item two. Repeat for each fresh answer
+   until #571 records a stop. An exact response retry returns the saved
+   acknowledgement without invoking the strategy.
+   Use the [command transaction](policy-driven-quiz-execution.md#v2-transaction-ownership-and-composition-905)
+   for this composition. Roll back an incomplete write together with the
+   fresh answer and its receipt. Preserve every previously committed answer.
+   For an unresolved shortage, block progress. Only after authorized Q27
+   confirmation can the separate [#620 cancellation](https://github.com/Gegcuk/QuizMaker/issues/620)
+   commit with [#698 audit evidence](policy-driven-quiz-execution.md#internal-execution-audit-evidence-and-export-698).
+   A failed audit rolls back that transition.
+3. **Delivery and resume.** Wire #645 to the committed decision and the
+   [participant view](policy-driven-quiz-execution.md#canonical-participant-view-526).
+   Reauthorize reads, retries and writes. A next request or reconnect can
+   only consume committed state. If delivery rolls back, the selection remains
+   pending delivery. Retrying the command records one delivery of that item.
+4. **Stop to submission.** A persisted normal stop closes selection. Enforce
+   the captured completion and confirmation rules through
+   [#529](policy-driven-quiz-execution.md#dark-atomic-terminal-submission-529).
+   Serialize completion against another answer or advance. Commit one terminal
+   submission for the delivered path. A failed submission leaves the committed
+   stop intact. Technical cancellation must never enter automatic grading.
+5. **Result and review.** Feed the committed submission to
+   [#603](policy-driven-quiz-execution.md#dark-automatic-result-facts-603)
+   with its exact delivered items and accepted answers. Drive the applicable
+   release command and enforce [#555 disclosure](policy-driven-quiz-execution.md#terminal-disclosure-decision-contract-555)
+   on result and review reads. [#556](policy-driven-quiz-execution.md#immediate-practice-release-556)
+   handles eligible immediate practice only. The integration task must supply
+   the real grading and release handoff for the selected mode, including work
+   discovery after restart. Preserve independent worker transactions. Resume
+   failed grading or release from its durable predecessor without duplicating
+   the result or exposing hidden fields.
+
+Use [the branching integration tests](../../src/test/java/uk/gegc/quizmaker/features/attempt/submission/BranchingAttemptMySqlIntegrationTest.java)
+as a model for committed fixtures and fresh reads. Reach each write before
+injecting a fault. Race admission against exclusion and two commands against
+one version. After a lost acknowledgement and restart, replay the original
+authorized command. A committed command recovers one effect without a new
+selection. A rolled-back command can execute once from the last committed state.
+Changed reuse must conflict. Verify that a revoked caller cannot replay.
+The integration test must start through the application and reach the second
+item, normal stop, submission, grade, release and review without the test
+calling the strategy or inserting a decision.
+
+### Compatibility and activation
 
 Keep fixed forms and legacy attempts unchanged. No Adaptive backfill or inference
 from missing metadata. Use additive storage with indexed exact bindings. Apply
@@ -342,10 +423,18 @@ item 21. An invalid prefix cannot justify advancement.
 
 ```pycon
 >>> def normal_stop(accepted, version=1):
-...     n = len(accepted)
-...     if version != 1 or n > 20 or any(bit not in (0, 1) for bit in accepted):
+...     if version != 1 or len(accepted) > 20:
 ...         raise ValueError("unsupported evidence")
-...     return n == 20 or (n >= 5 and sum(accepted) * 10_000 >= n * 8_000)
+...     correct = 0
+...     for count, bit in enumerate(accepted, start=1):
+...         if bit not in (0, 1):
+...             raise ValueError("unsupported evidence")
+...         correct += bit
+...         if count >= 5 and correct * 10_000 >= count * 8_000:
+...             if count != len(accepted):
+...                 raise ValueError("answer after mastery")
+...             return True
+...     return len(accepted) == 20
 >>> ivan = [1, 1, 1, 0, 0]
 >>> [normal_stop(case) for case in [[1] * 4, ivan, [1] * 4 + [0], [1] * 5]]
 [False, False, True, True]
@@ -355,6 +444,21 @@ item 21. An invalid prefix cannot justify advancement.
 [20]
 >>> normal_stop([0] * 4 + [1] * 16)
 True
+>>> mastered = [1, 1, 1, 1, 0]
+>>> normal_stop(mastered)
+True
+>>> normal_stop(mastered + [0])
+Traceback (most recent call last):
+...
+ValueError: answer after mastery
+>>> normal_stop(mastered + [1])
+Traceback (most recent call last):
+...
+ValueError: answer after mastery
+>>> normal_stop(ivan + [1] * 5 + [0])
+Traceback (most recent call last):
+...
+ValueError: answer after mastery
 >>> normal_stop(ivan, version=99)
 Traceback (most recent call last):
 ...
@@ -389,9 +493,16 @@ form reaches mastery at five and replays its stop at the same form version.
 ...     saved_request, version = saved[request[0]]
 ...     if request != saved_request:
 ...         return "conflict"
+...     expected = saved_request[1]
+...     if type(expected) is not int or expected < 0 or type(version) is not int:
+...         return "inconsistent"
 ...     if saved_request[-1] == "stop":
-...         return ("replay", version, "stop", ()) if version == len(committed_path) else "inconsistent"
-...     if version > len(committed_path) or committed_path[version - 1] != saved_request[-1]:
+...         if version != expected or version != len(committed_path):
+...             return "inconsistent"
+...         return ("replay", version, "stop", ())
+...     if version != expected + 1 or version > len(committed_path):
+...         return "inconsistent"
+...     if committed_path[version - 1] != saved_request[-1]:
 ...         return "inconsistent"
 ...     return ("replay", version, saved_request[-1], ())
 >>> replay(original, True, path, receipts)
@@ -410,6 +521,20 @@ form reaches mastery at five and replays its stop at the same form version.
 (('item-6', 'item-7'), 1)
 >>> replay(stop, True, path[:5], {"decision-stop": (stop, 5)})  # Separate form with 4/5.
 ('replay', 5, 'stop', ())
+>>> def retry_with_version(command, version, items):
+...     return replay(command, True, items, {command[0]: (command, version)})
+>>> [retry_with_version(stop, v, path[:v]) for v in (4, 6)]
+['inconsistent', 'inconsistent']
+>>> retry_with_version(stop, 5, path[:6])  # A stop cannot have a later suffix.
+'inconsistent'
+>>> retry_with_version(original, 0, path[:6])  # Never read position -1.
+'inconsistent'
+>>> retry_with_version(original, 5, path[:4] + ("item-6",))
+'inconsistent'
+>>> retry_with_version(original, 7, path[:5] + ("item-7", "item-6"))
+'inconsistent'
+>>> retry_with_version(original, 6, path[:6]) == retry_with_version(original, 6, path)
+True
 
 ```
 
