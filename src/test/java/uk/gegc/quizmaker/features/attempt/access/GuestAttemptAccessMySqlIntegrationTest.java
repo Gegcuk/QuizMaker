@@ -1,5 +1,6 @@
 package uk.gegc.quizmaker.features.attempt.access;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -24,6 +25,8 @@ import org.springframework.security.authentication.UsernamePasswordAuthenticatio
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -32,23 +35,43 @@ import uk.gegc.quizmaker.features.attempt.api.GuestAttemptAccessHttp;
 import uk.gegc.quizmaker.features.attempt.api.GuestCapabilityExchangeController;
 import uk.gegc.quizmaker.features.attempt.application.AttemptAccessService;
 import uk.gegc.quizmaker.features.attempt.application.AuthenticatedSubjectResolver;
+import uk.gegc.quizmaker.features.attempt.application.GuestCapabilityExchange;
 import uk.gegc.quizmaker.features.attempt.application.GuestCapabilityService;
-import uk.gegc.quizmaker.features.attempt.application.GuestCredentialTransport;
 import uk.gegc.quizmaker.features.attempt.application.GuestCredentialTransport.Presentation;
+import uk.gegc.quizmaker.features.attempt.application.GuestCredentialTransport;
+import uk.gegc.quizmaker.features.attempt.application.GuestRestoreControl;
+import uk.gegc.quizmaker.features.attempt.application.GuestRetentionAuthority.Control;
+import uk.gegc.quizmaker.features.attempt.application.GuestRetentionAuthority.Protection;
+import uk.gegc.quizmaker.features.attempt.application.GuestRetentionService.Command;
+import uk.gegc.quizmaker.features.attempt.application.GuestRetentionService.Kind;
+import uk.gegc.quizmaker.features.attempt.application.GuestRetentionService.Outcome;
+import uk.gegc.quizmaker.features.attempt.application.GuestRetentionService;
 import uk.gegc.quizmaker.features.attempt.application.LegacyGuestPracticeLink;
 import uk.gegc.quizmaker.features.attempt.application.impl.AttemptAccessServiceImpl;
 import uk.gegc.quizmaker.features.attempt.application.impl.AttemptSubjectServiceImpl;
 import uk.gegc.quizmaker.features.attempt.application.impl.GuestAttemptSubjectServiceImpl;
+import uk.gegc.quizmaker.features.attempt.application.impl.GuestCapabilityExchangeImpl;
 import uk.gegc.quizmaker.features.attempt.application.impl.GuestCapabilityServiceImpl;
+import uk.gegc.quizmaker.features.attempt.application.impl.GuestRecoveryGuard;
+import uk.gegc.quizmaker.features.attempt.application.impl.GuestRetentionServiceImpl;
 import uk.gegc.quizmaker.features.attempt.application.impl.ParticipantSubjectResolverImpl;
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactionException;
 import uk.gegc.quizmaker.features.attempt.application.transaction.AttemptTransactions;
+import uk.gegc.quizmaker.features.attempt.audit.application.ExecutionAuditService;
+import uk.gegc.quizmaker.features.attempt.audit.application.impl.ExecutionAuditServiceImpl;
+import uk.gegc.quizmaker.features.attempt.audit.infra.JdbcExecutionAuditRepository;
 import uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAccessException;
 import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccess.*;
+import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestAccessException;
 import uk.gegc.quizmaker.features.attempt.domain.model.guest.GuestCredential;
+import uk.gegc.quizmaker.features.attempt.domain.model.subject.AttemptSubjectException;
+import uk.gegc.quizmaker.features.attempt.domain.repository.AttemptSubjectRepository;
 import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcAttemptAccessRepository;
 import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcAttemptSubjectRepository;
 import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcGuestCapabilityRepository;
+import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcGuestRetentionRepository;
+import uk.gegc.quizmaker.features.auth.config.AuthRateLimitProperties;
+import uk.gegc.quizmaker.features.auth.infra.ratelimit.MySqlAuthRateLimitStore;
 import uk.gegc.quizmaker.features.quiz.application.QuizPracticeSourceService;
 import uk.gegc.quizmaker.features.result.application.impl.ResultDisclosureServiceImpl;
 import uk.gegc.quizmaker.features.result.domain.model.disclosure.ResultDisclosure;
@@ -56,6 +79,7 @@ import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 
 import java.sql.SQLException;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -65,6 +89,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -109,6 +134,7 @@ class GuestAttemptAccessMySqlIntegrationTest {
         Flyway.configure().dataSource(source).locations("classpath:db/migration").load().migrate();
         sql = new JdbcTemplate(source);
         manager = new DataSourceTransactionManager(source);
+        sql.execute("CREATE TABLE test_guest_scope (publication_id BINARY(16) PRIMARY KEY)");
         sql.execute("CREATE TABLE guest_access_test_effect (attempt_id BINARY(16) PRIMARY KEY)");
     }
 
@@ -382,6 +408,697 @@ class GuestAttemptAccessMySqlIntegrationTest {
         }
     }
 
+    private GuestRetentionFixture installation(Resource... resources) {
+        for (Resource resource : resources) {
+            sql.update("INSERT INTO test_guest_scope VALUES(UUID_TO_BIN(?))", resource.publication().toString());
+        }
+        return new GuestRetentionFixture(sql, clock, UUID.randomUUID());
+    }
+
+    private GuestRecoveryGuard guard(GuestRetentionFixture installation) {
+        return new GuestRecoveryGuard(new JdbcGuestRetentionRepository(sql),
+                List.of(installation), List.of(installation), true, false);
+    }
+
+    private GuestCapabilityService managed(GuestRetentionFixture installation) {
+        return new GuestCapabilityServiceImpl(new JdbcGuestCapabilityRepository(sql),
+                mock(LegacyGuestPracticeLink.class), clock, manager, metrics, guard(installation));
+    }
+
+    private GuestRetentionService retention(GuestRetentionFixture installation) {
+        var audit = new ExecutionAuditServiceImpl(new JdbcExecutionAuditRepository(sql), manager, clock);
+        return retention(installation, audit);
+    }
+
+    private GuestRetentionService retention(GuestRetentionFixture installation, ExecutionAuditService audit) {
+        return new GuestRetentionServiceImpl(new JdbcGuestRetentionRepository(sql),
+                List.of(installation), List.of(installation), guard(installation), audit, clock, metrics, manager);
+    }
+
+    private GuestCapabilityExchange exchange(GuestRetentionFixture installation) {
+        var capabilities = managed(installation);
+        var resolver = new ParticipantSubjectResolverImpl(capabilities,
+                new AttemptSubjectServiceImpl(new JdbcAttemptSubjectRepository(new NamedParameterJdbcTemplate(sql)),
+                        manager, metrics, guard(installation)), mock(AuthenticatedSubjectResolver.class), manager, metrics);
+        var settings = new AuthRateLimitProperties();
+        settings.setKeySecret("fixture".repeat(8));
+        return new GuestCapabilityExchangeImpl(capabilities, resolver, new MySqlAuthRateLimitStore(
+                sql, new ObjectMapper(), manager, settings, clock), settings, manager, metrics);
+    }
+
+    private static GuestCapabilityExchange.Command exchangeFor(BoundAttempt attempt) {
+        return new GuestCapabilityExchange.Command(attempt.entry().resource(), attempt.entryCredential().valueForTransport(),
+                UUID.randomUUID(), GuestCapabilityExchange.Transport.WEB, "192.0.2.1", false);
+    }
+
+    private static int count(String table) {
+        return sql.queryForObject("SELECT COUNT(*) FROM " + table, Integer.class);
+    }
+
+    private static void unavailable(Runnable operation) {
+        assertThatThrownBy(operation::run).isInstanceOfSatisfying(GuestAccessException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(GuestAccessException.Reason.UNAVAILABLE)).hasNoCause();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void retentionUsesTwoExactCutoffsAndNeverReopensAnAttemptSlot(boolean exam) {
+        var owner = attempt(exam);
+        var result = submitAndScore(owner);
+        var resource = owner.entry().resource();
+        var installation = installation(resource);
+        var scope = installation.scope(resource);
+        var service = retention(installation);
+        var revoked = NOW.plusSeconds(300);
+        time.set(revoked);
+        managed(installation).revokeAccess(owner.execute().grant().target(), owner.execute().grant().id());
+        var deadline = owner.entry().expiresAt().plus(Duration.ofDays(30));
+        time.set(deadline.minusNanos(1000));
+        assertThat(service.preview(scope, Kind.BINDING, null, 10).eligible()).isEmpty();
+        time.set(deadline);
+        var target = service.preview(scope, Kind.BINDING, null, 10).eligible().get(0);
+        var command = new Command(UUID.randomUUID(), scope, target);
+        var effect = service.remove(command);
+        assertThat(effect.outcome()).isEqualTo(Outcome.APPLIED);
+        assertThat(effect.removedAt()).isEqualTo(deadline);
+        assertThat(effect.backupDeadline()).isEqualTo(deadline.plus(Duration.ofDays(30)));
+        assertThat(effect.backup()).isEqualTo(GuestRetentionService.Backup.PENDING);
+        time.set(deadline.plusNanos(1000));
+        assertThat(service.remove(command)).isEqualTo(effect);
+        assertThat(service.preview(scope, Kind.BINDING, null, 10).eligible()).isEmpty();
+        assertThat(sql.queryForObject("""
+                SELECT COUNT(*) FROM attempt_participant_subject s JOIN attempt_automatic_result r ON r.attempt_id=s.attempt_id
+                WHERE r.id=UUID_TO_BIN(?) AND s.subject_type='RETIRED_GUEST' AND s.guest_subject_id IS NULL
+                    AND s.guest_entry_id IS NULL AND s.user_id IS NULL AND r.basis_points=10000
+                """, Integer.class, result.toString())).isOne();
+        assertThatThrownBy(() -> managed(installation).resolve(owner.start().target(), transport(owner.startCredential())))
+                .isInstanceOf(GuestAccessException.class);
+        var nextAccess = service.preview(scope, Kind.ACCESS, null, 10).eligible();
+        assertThat(nextAccess).hasSize(1);
+        assertThat(service.remove(new Command(command.id(), scope, nextAccess.get(0))).outcome()).isEqualTo(Outcome.CONFLICT);
+        assertThat(service.remove(new Command(UUID.randomUUID(), scope, nextAccess.get(0))).outcome()).isEqualTo(Outcome.APPLIED);
+        var entry = service.preview(scope, Kind.ENTRY, null, 10).eligible().get(0);
+        assertThat(service.remove(new Command(UUID.randomUUID(), scope, entry)).outcome()).isEqualTo(Outcome.APPLIED);
+        unavailable(() -> managed(installation).issueEntry(resource, owner.entry().mode(),
+                deadline.plusSeconds(100), deadline.plusSeconds(100), owner.entryCredential()));
+        var fresh = GuestCredential.generate(ENTRY);
+        managed(installation).issueEntry(resource, owner.entry().mode(), deadline.plusSeconds(100), deadline.plusSeconds(100), fresh);
+        var freshAccess = GuestCredential.generate(ACCESS);
+        var first = managed(installation).exchange(resource, fresh, UUID.randomUUID(), freshAccess);
+        var bind = new GuestAttemptSubjectServiceImpl(managed(installation),
+                new JdbcAttemptSubjectRepository(new NamedParameterJdbcTemplate(sql)), manager, metrics);
+        assertThatThrownBy(() -> AttemptTransactions.readCommitted(manager).executeWithoutResult(status ->
+                bind.bindOrReplay(owner.id(), resource, transport(freshAccess))))
+                .isInstanceOf(AttemptSubjectException.class);
+        assertThat(firstUse(first)).isNull();
+
+        assertThat(service.preview(scope, Kind.SECURITY, null, 50).eligible()).isEmpty();
+        time.set(revoked.plus(Duration.ofDays(90)).minusNanos(1000));
+        assertThat(service.preview(scope, Kind.SECURITY, null, 50).eligible()).hasSize(4);
+        time.set(revoked.plus(Duration.ofDays(90)));
+        var security = service.preview(scope, Kind.SECURITY, null, 50).eligible();
+        assertThat(security).hasSize(5);
+        var withdrawal = security.stream().filter(t -> t.source().at().equals(revoked)).findFirst().orElseThrow();
+        assertThat(service.remove(new Command(UUID.randomUUID(), scope, withdrawal)).outcome()).isEqualTo(Outcome.APPLIED);
+        time.set(clock.instant().plusNanos(1000));
+        assertThat(service.preview(scope, Kind.SECURITY, null, 50).eligible()).hasSize(4);
+    }
+
+    @Test void retentionKeepsAnIndependentResultGrantAndClassifiesEachCandidate() {
+        var owner = attempt(true);
+        var result = submitAndScore(owner);
+        var resource = owner.entry().resource();
+        var installation = installation(resource);
+        var scope = installation.scope(resource);
+        var service = retention(installation);
+        var capability = managed(installation);
+        var credential = GuestCredential.generate(ACCESS);
+        var target = new Target(resource, Scope.RESULT, result);
+        capability.issueAccess(owner.start().id(), owner.start().subject(), target, NOW.plus(Duration.ofDays(45)), credential);
+        time.set(NOW.plus(Duration.ofDays(31)));
+        assertThat(service.preview(scope, Kind.BINDING, null, 10).pending()).isOne();
+        var available = access(capability).withGuestAccess(owner.id(), RESULT, transport(credential), a -> a.guest().target());
+        assertThat(available).isEqualTo(target);
+        installation.authorized = false;
+        assertThatThrownBy(() -> service.preview(scope, Kind.ACCESS, null, 10)).isInstanceOf(GuestAccessException.class);
+        installation.authorized = true;
+        var foreign = new GuestRetentionService.Scope(scope.installationId(), UUID.randomUUID(), resource);
+        assertThatThrownBy(() -> service.preview(foreign, Kind.ACCESS, null, 10)).isInstanceOf(GuestAccessException.class);
+        installation.policy = 2;
+        assertThat(service.preview(scope, Kind.ACCESS, null, 10).pending()).isEqualTo(3);
+        installation.policy = 1;
+        var before = service.preview(scope, Kind.ACCESS, null, 10);
+        assertThat(before.eligible()).hasSize(2);
+        var candidate = before.eligible().get(0);
+        var command = new Command(UUID.randomUUID(), scope, candidate);
+        for (var protection : List.of(Protection.PRESERVATION_CONFLICT, Protection.SCHEDULING_HOLD, Protection.UNKNOWN)) {
+            installation.controls.put(candidate.source().id(), new Control(2, protection));
+            assertThat(service.remove(command).outcome()).isEqualTo(Outcome.PENDING);
+            assertThat(service.preview(scope, Kind.ACCESS, null, 10).pending()).isOne();
+        }
+        installation.controls.put(candidate.source().id(), new Control(3, Protection.CLEAR));
+        assertThat(service.remove(command).outcome()).isEqualTo(Outcome.PENDING);
+        assertThat(service.remove(new Command(UUID.randomUUID(), scope, before.eligible().get(1))).outcome())
+                .isEqualTo(Outcome.APPLIED);
+        var current = service.preview(scope, Kind.ACCESS, null, 10).eligible().get(0);
+        sql.update("UPDATE guest_access_capabilities SET subject_id=UUID_TO_BIN(UUID()) WHERE id=UUID_TO_BIN(?)",
+                current.source().id().toString());
+        assertThat(service.remove(new Command(UUID.randomUUID(), scope, current)).outcome()).isEqualTo(Outcome.PENDING);
+        assertThat(access(capability).withGuestAccess(owner.id(), RESULT, transport(credential),
+                a -> a.guest().target()).id()).isEqualTo(result);
+    }
+
+    @Test void retentionRollbackAfterAuditAndLostAcknowledgementLeaveOneEffect() {
+        var owner = attempt(false);
+        var installation = installation(owner.entry().resource());
+        var scope = installation.scope(owner.entry().resource());
+        time.set(NOW.plus(Duration.ofDays(31)));
+        var service = retention(installation);
+        var command = new Command(UUID.randomUUID(), scope, service.preview(scope, Kind.BINDING, null, 10).eligible().get(0));
+        int receipts = count("guest_retention_receipt");
+        int audits = count("execution_audit_fact");
+        var reached = new AtomicInteger();
+        var audit = spy(new ExecutionAuditServiceImpl(new JdbcExecutionAuditRepository(sql), manager, clock));
+        org.mockito.Mockito.doAnswer(invocation -> {
+            invocation.callRealMethod();
+            assertThat(count("guest_retention_receipt")).isEqualTo(receipts + 1);
+            assertThat(count("execution_audit_fact")).isEqualTo(audits + 1);
+            reached.incrementAndGet();
+            throw new DataAccessResourceFailureException("synthetic failure after durable writes");
+        }).when(audit).record(org.mockito.ArgumentMatchers.any());
+        unavailable(() -> retention(installation, audit).remove(command));
+        assertThat(reached).hasValue(1);
+        assertThat(count("guest_retention_receipt")).isEqualTo(receipts);
+        assertThat(count("execution_audit_fact")).isEqualTo(audits);
+        assertThat(service.preview(scope, Kind.BINDING, null, 10).eligible()).containsExactly(command.target());
+        var loseAcknowledgement = spy(new ExecutionAuditServiceImpl(new JdbcExecutionAuditRepository(sql), manager, clock));
+        org.mockito.Mockito.doAnswer(invocation -> {
+            var evidence = invocation.callRealMethod();
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override public void afterCommit() {
+                    reached.incrementAndGet();
+                    throw new DataAccessResourceFailureException("lost acknowledgement");
+                }
+            });
+            return evidence;
+        }).when(loseAcknowledgement).record(org.mockito.ArgumentMatchers.any());
+        unavailable(() -> retention(installation, loseAcknowledgement).remove(command));
+        assertThat(reached).hasValue(2);
+        time.set(clock.instant().plusSeconds(60));
+        var replayed = retention(installation).remove(command);
+        assertThat(replayed.removedAt()).isEqualTo(NOW.plus(Duration.ofDays(31)));
+        assertThat(count("guest_retention_receipt")).isEqualTo(receipts + 1);
+        assertThat(count("execution_audit_fact")).isEqualTo(audits + 1);
+        installation.actor = UUID.randomUUID();
+        assertThat(service.remove(command).outcome()).isEqualTo(Outcome.CONFLICT);
+    }
+
+    @Test void exchangeActivationWithoutIndependentCoverageAndStaleBindingReadsFailClosed() {
+        var owner = attempt(false);
+        var resource = owner.entry().resource();
+        var installation = installation(resource);
+        var missing = new GuestRecoveryGuard(new JdbcGuestRetentionRepository(sql), List.of(), List.of(), false, true);
+        var closed = new GuestCapabilityServiceImpl(new JdbcGuestCapabilityRepository(sql),
+                mock(LegacyGuestPracticeLink.class), clock, manager, metrics, missing);
+        unavailable(() -> closed.exchange(resource, owner.entryCredential(), UUID.randomUUID(), GuestCredential.generate(ACCESS)));
+        var subjects = new JdbcAttemptSubjectRepository(new NamedParameterJdbcTemplate(sql));
+        var reader = new AttemptSubjectServiceImpl(subjects, manager, metrics, guard(installation));
+        var found = reader.read(owner.id());
+        var stale = mock(AttemptSubjectRepository.class);
+        org.mockito.Mockito.when(stale.read(owner.id())).thenReturn(found);
+        time.set(NOW.plus(Duration.ofDays(31)));
+        var service = retention(installation);
+        var scope = installation.scope(resource);
+        var removal = new Command(UUID.randomUUID(), scope, service.preview(scope, Kind.BINDING, null, 1).eligible().get(0));
+        assertThat(service.remove(removal).outcome()).isEqualTo(Outcome.APPLIED);
+        assertThatThrownBy(() -> new AttemptSubjectServiceImpl(stale, manager, metrics, guard(installation)).read(owner.id()))
+                .isInstanceOf(AttemptSubjectException.class);
+    }
+
+    @Test void restoredRevocationGuardsExchangeResolutionAndOperationUntilEvidenceIsComplete() {
+        var owner = attempt(true);
+        var other = attempt(false);
+        var resource = owner.entry().resource();
+        var installation = installation(resource, other.entry().resource());
+        var scope = installation.scope(resource);
+        var command = exchangeFor(owner);
+        var exchange = exchange(installation).exchange(command);
+        var execute = owner.execute();
+        var result = submitAndScore(owner);
+        var scores = grant(owner.start(), result, Scope.RESULT);
+        var actual = access(managed(installation)).withGuestAccess(owner.id(), VIEW, execute.transport(), a -> a.attemptId());
+        assertThat(actual).isEqualTo(owner.id());
+        try (var snapshot = new GuestRetentionFixture.Snapshot(sql)) {
+            time.set(NOW.plusSeconds(20));
+            managed(installation).revokeAccess(execute.grant().target(), execute.grant().id());
+            deny(() -> access(managed(installation)).withGuestAccess(owner.id(), VIEW, execute.transport(),
+                    GuestAttemptAccessMySqlIntegrationTest::unexpected));
+            var fresh = snapshot.restore(scope, clock);
+            var recovery = retention(fresh);
+            var window = fresh.window;
+            var restored = managed(fresh);
+            var projection = access(restored);
+            var typed = new AttemptSubjectServiceImpl(new JdbcAttemptSubjectRepository(new NamedParameterJdbcTemplate(sql)),
+                    manager, metrics, guard(fresh));
+            assertThatThrownBy(() -> typed.read(owner.id())).isInstanceOf(AttemptSubjectException.class);
+            assertThatThrownBy(() -> projection.withGuestAccess(owner.id(), VIEW, execute.transport(),
+                    GuestAttemptAccessMySqlIntegrationTest::unexpected)).isInstanceOfSatisfying(AttemptAccessException.class,
+                    failure -> assertThat(failure.reason()).isEqualTo(AttemptAccessException.Reason.UNAVAILABLE));
+            assertThatThrownBy(() -> exchange(fresh).exchange(command)).isInstanceOfSatisfying(GuestCapabilityExchange.Rejected.class,
+                    failure -> assertThat(failure.reason()).isEqualTo(GuestCapabilityExchange.Rejected.Reason.UNAVAILABLE));
+            fresh.missing = true;
+            unavailable(() -> recovery.replay(scope, window.restoreId(), 0));
+            unavailable(() -> restored.resolve(owner.start().target(), transport(owner.startCredential())));
+            fresh.missing = false;
+            fresh.incomplete = true;
+            assertThat(recovery.replay(scope, window.restoreId(), 1).outcome()).isEqualTo(Outcome.CONFLICT);
+            for (long i = 0; i < window.steps(); i++) {
+                var progress = recovery.replay(scope, window.restoreId(), i);
+                assertThat(progress.position()).isEqualTo(i + 1);
+                assertThat(progress.complete()).isFalse();
+            }
+            assertThat(recovery.replay(scope, window.restoreId(), window.steps()).outcome()).isEqualTo(Outcome.PENDING);
+            unavailable(() -> restored.resolve(owner.start().target(), transport(owner.startCredential())));
+            fresh.incomplete = false;
+            assertThat(retention(fresh).replay(scope, window.restoreId(), window.steps()).complete()).isTrue();
+            assertThat(retention(fresh).replay(scope, window.restoreId(), 0).complete()).isTrue();
+            deny(() -> projection.withGuestAccess(owner.id(), VIEW, execute.transport(),
+                    GuestAttemptAccessMySqlIntegrationTest::unexpected));
+            assertThat(sql.queryForObject("SELECT withdrawn_at FROM guest_access_capabilities WHERE id=UUID_TO_BIN(?)",
+                    LocalDateTime.class, execute.grant().id().toString())).isEqualTo(AT.plusSeconds(20));
+            assertScoreAndSubmission(owner, result);
+            var released = projection.withGuestAccess(owner.id(), RESULT, scores.transport(),
+                    authority -> disclosure(authority, ResultDisclosure.ReleaseState.RELEASED));
+            assertThat(released.allows(ResultDisclosure.Category.TOTAL_SCORE)).isTrue();
+            assertThat(exchange(fresh).exchange(command).credential().fingerprint(ACCESS))
+                    .isEqualTo(exchange.credential().fingerprint(ACCESS));
+            var allowed = projection.withGuestAccess(other.id(), VIEW, other.execute().transport(), a -> a.attemptId());
+            assertThat(allowed).isEqualTo(other.id());
+            fresh.window = new GuestRestoreControl.Window(scope, window.restoreId(), UUID.randomUUID(),
+                    window.lineageId(), window.evidenceId(), window.steps());
+            unavailable(() -> restored.resolve(owner.start().target(), transport(owner.startCredential())));
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Kind.class)
+    void replayLeavesChangedIdentityIntactEvenWithMatchingIdAndTime(Kind kind) {
+        var owner = attempt(false);
+        var resource = owner.entry().resource();
+        var installation = installation(resource);
+        var scope = installation.scope(resource);
+        var store = new JdbcGuestRetentionRepository(sql);
+        var service = retention(installation);
+        try (var snapshot = new GuestRetentionFixture.Snapshot(sql)) {
+            // Simulate drift between the authenticated snapshot and the eventual removal.
+            time.set(NOW.plusSeconds(10));
+            var id = switch (kind) {
+                case BINDING -> owner.id();
+                case ENTRY -> owner.entry().id();
+                case ACCESS -> owner.start().id();
+                case SECURITY -> store.page(resource, kind, null, 1, clock.instant()).get(0).source().id();
+            };
+            var before = store.lock(resource, kind, id, clock.instant()).orElseThrow().source();
+            var update = switch (kind) {
+                case BINDING -> "UPDATE attempt_participant_subject SET guest_subject_id=UUID_TO_BIN(UUID()) WHERE attempt_id";
+                case ENTRY -> "UPDATE guest_entry_capabilities SET mode='PRACTICE_ONE_TIME' WHERE id";
+                case ACCESS -> "UPDATE guest_access_capabilities SET subject_id=UUID_TO_BIN(UUID()) WHERE id";
+                case SECURITY -> "UPDATE guest_security_event SET source_id=UUID_TO_BIN(UUID()) WHERE id";
+            };
+            assertThat(sql.update(update + "=UUID_TO_BIN(?)", id.toString())).isOne();
+            // A real withdrawal must not excuse a change to immutable identity.
+            if (kind == Kind.ACCESS) managed(installation).revokeAccess(owner.start().target(), id);
+            if (kind == Kind.ENTRY) managed(installation).revokeEntry(resource, id);
+            time.set(NOW.plus(Duration.ofDays(kind == Kind.SECURITY ? 91 : 32)));
+            var target = service.preview(scope, kind, null, 10).eligible().stream()
+                    .filter(t -> t.source().id().equals(id)).findFirst().orElseThrow();
+            assertThat(target.source().at()).isEqualTo(before.at());
+            assertThat(target.source().digest().equals(before.digest())).isFalse();
+            var command = new Command(UUID.randomUUID(), scope, target);
+            assertThat(service.remove(command).outcome()).isEqualTo(Outcome.APPLIED);
+            var fresh = snapshot.restore(scope, clock);
+            int audits = count("execution_audit_fact");
+            for (int retry = 0; retry < 2; retry++) {
+                var result = retention(fresh).replay(scope, fresh.window.restoreId(), 0);
+                assertThat(result.outcome()).isEqualTo(Outcome.PENDING);
+                assertThat(result.position()).isZero();
+                assertThat(result.complete()).isFalse();
+            }
+            assertThat(store.lock(resource, kind, id, clock.instant()).orElseThrow().source()).isEqualTo(before);
+            assertThat(store.receipt(command.id())).isEmpty();
+            assertThat(store.checkpoint(resource, fresh.window.restoreId())).isEmpty();
+            assertThat(count("execution_audit_fact")).isEqualTo(audits);
+            unavailable(() -> managed(fresh).resolve(owner.start().target(), transport(owner.startCredential())));
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Kind.class, names = {"ENTRY", "ACCESS"})
+    void replayAcceptsOnlyIndependentlyConfirmedWithdrawalAfterSnapshot(Kind kind) {
+        replayWithdrawal(kind, 0, false);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Kind.class, names = {"ENTRY", "ACCESS"})
+    void replayCanRetireAfterWithdrawalHasAlreadyBeenApplied(Kind kind) {
+        replayWithdrawal(kind, 1, false);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1, 2})
+    void retirementCanPrecedeFollowOrSeparateFirstUseAndWithdrawal(int eventsFirst) {
+        replayWithdrawal(Kind.ACCESS, eventsFirst, true);
+    }
+
+    private void replayWithdrawal(Kind kind, int eventsFirst, boolean includeFirstUse) {
+        var owner = attempt(false);
+        var resource = owner.entry().resource();
+        var installation = installation(resource);
+        var scope = installation.scope(resource);
+        var service = retention(installation);
+        var grant = includeFirstUse ? owner.execute().grant() : owner.start();
+        try (var snapshot = new GuestRetentionFixture.Snapshot(sql)) {
+            if (includeFirstUse) {
+                time.set(NOW.plusSeconds(5));
+                access(managed(installation)).withGuestAccess(owner.id(), VIEW, owner.execute().transport(), a -> a.attemptId());
+            }
+            time.set(NOW.plusSeconds(10).plusNanos(123456000));
+            var id = kind == Kind.ACCESS ? grant.id() : owner.entry().id();
+            if (kind == Kind.ACCESS) managed(installation).revokeAccess(grant.target(), id);
+            else managed(installation).revokeEntry(resource, id);
+            time.set(NOW.plus(Duration.ofDays(32)));
+            var target = service.preview(scope, kind, null, 10).eligible().stream()
+                    .filter(t -> t.source().id().equals(id)).findFirst().orElseThrow();
+            var command = new Command(UUID.randomUUID(), scope, target);
+            var original = service.remove(command);
+            assertThat(original.outcome()).isEqualTo(Outcome.APPLIED);
+            var fresh = snapshot.restore(scope, clock, eventsFirst);
+            var window = fresh.window;
+            assertThat(window.steps()).isEqualTo(includeFirstUse ? 3 : 2);
+            var store = new JdbcGuestRetentionRepository(sql);
+            int audits = count("execution_audit_fact");
+            for (long i = 0; i < window.steps(); i++) {
+                if (i == eventsFirst) {
+                    var row = store.lock(resource, kind, id, clock.instant()).orElseThrow();
+                    assertThat(row.source().equals(target.source())).isEqualTo(i == window.steps() - 1);
+                    fresh.withholdTransitions = true;
+                    var pending = retention(fresh).replay(scope, window.restoreId(), i);
+                    assertThat(pending.outcome()).isEqualTo(Outcome.PENDING);
+                    assertThat(pending.position()).isEqualTo(i);
+                    assertThat(store.receipt(command.id())).isEmpty();
+                    assertThat(store.lock(resource, kind, id, clock.instant())).contains(row);
+                    fresh.withholdTransitions = false;
+                }
+                var applied = retention(fresh).replay(scope, window.restoreId(), i);
+                assertThat(applied.outcome()).isEqualTo(Outcome.APPLIED);
+                assertThat(applied.position()).isEqualTo(i + 1);
+                assertThat(applied.complete()).isEqualTo(i + 1 == window.steps());
+                if (i == eventsFirst) assertThat(applied.original()).isEqualTo(original);
+                assertThat(retention(fresh).replay(scope, window.restoreId(), i)).isEqualTo(applied);
+            }
+            assertThat(retention(fresh).replay(scope, window.restoreId(), eventsFirst).complete()).isTrue();
+            assertThat(store.lock(resource, kind, id, clock.instant())).isEmpty();
+            assertThat(store.receipt(command.id()).orElseThrow().command()).isEqualTo(command);
+            assertThat(count("execution_audit_fact")).isEqualTo(audits + (int) window.steps());
+            assertThat(fresh.verifyRemaining(window)).isTrue();
+        }
+    }
+
+    private enum ReplayDrift { IDENTITY, GRANT_TIME, EVENT_TIME }
+
+    @ParameterizedTest
+    @EnumSource(ReplayDrift.class)
+    void alreadyReplayedWithdrawalCannotHideDrift(ReplayDrift drift) {
+        var owner = attempt(false);
+        var resource = owner.entry().resource();
+        var installation = installation(resource);
+        var scope = installation.scope(resource);
+        var grant = owner.start();
+        var id = grant.id().toString();
+        var other = UUID.randomUUID().toString();
+        var service = retention(installation);
+        var store = new JdbcGuestRetentionRepository(sql);
+        try (var snapshot = new GuestRetentionFixture.Snapshot(sql)) {
+            if (drift == ReplayDrift.IDENTITY) {
+                sql.update("UPDATE guest_access_capabilities SET subject_id=UUID_TO_BIN(?) WHERE id=UUID_TO_BIN(?)", other, id);
+            }
+            time.set(NOW.plusSeconds(10));
+            managed(installation).revokeAccess(grant.target(), grant.id());
+            time.set(NOW.plus(Duration.ofDays(32)));
+            var target = service.preview(scope, Kind.ACCESS, null, 10).eligible().stream()
+                    .filter(t -> t.source().id().equals(grant.id())).findFirst().orElseThrow();
+            var command = new Command(UUID.randomUUID(), scope, target);
+            assertThat(service.remove(command).outcome()).isEqualTo(Outcome.APPLIED);
+            var fresh = snapshot.restore(scope, clock, 1);
+            var restoreId = fresh.window.restoreId();
+            assertThat(retention(fresh).replay(scope, restoreId, 0).position()).isOne();
+            int changed = switch (drift) {
+                // The working row now matches the receipt but no longer matches the authenticated snapshot.
+                case IDENTITY -> sql.update("UPDATE guest_access_capabilities SET subject_id=UUID_TO_BIN(?) WHERE id=UUID_TO_BIN(?)",
+                        other, id);
+                case GRANT_TIME -> sql.update("""
+                        UPDATE guest_access_capabilities SET withdrawn_at=withdrawn_at + INTERVAL 1 MICROSECOND
+                        WHERE id=UUID_TO_BIN(?)
+                        """, id);
+                case EVENT_TIME -> sql.update("""
+                        UPDATE guest_security_event SET recorded_at=recorded_at + INTERVAL 1 MICROSECOND
+                        WHERE source_id=UUID_TO_BIN(?) AND kind='WITHDRAWN'
+                        """, id);
+            };
+            assertThat(changed).isOne();
+            var row = store.lock(resource, Kind.ACCESS, grant.id(), clock.instant()).orElseThrow();
+            assertThat(row.source().equals(target.source())).isEqualTo(drift != ReplayDrift.GRANT_TIME);
+            var checkpoint = store.checkpoint(resource, restoreId).orElseThrow();
+            int audits = count("execution_audit_fact");
+            int keys = count("guest_retired_key");
+            for (int retry = 0; retry < 2; retry++) {
+                var result = retention(fresh).replay(scope, restoreId, 1);
+                assertThat(result.outcome()).isEqualTo(Outcome.PENDING);
+                assertThat(result.position()).isOne();
+                assertThat(result.complete()).isFalse();
+            }
+            assertThat(store.receipt(command.id())).isEmpty();
+            assertThat(store.checkpoint(resource, restoreId)).contains(checkpoint);
+            assertThat(store.lock(resource, Kind.ACCESS, grant.id(), clock.instant())).contains(row);
+            assertThat(count("execution_audit_fact")).isEqualTo(audits);
+            assertThat(count("guest_retired_key")).isEqualTo(keys);
+            unavailable(() -> managed(fresh).resolve(owner.start().target(), transport(owner.startCredential())));
+        }
+    }
+
+    @Test void missingIssuanceBetweenSnapshotAndRemovalCannotCertifyTheDenialKey() {
+        var resource = new Resource(Family.PRACTICE, UUID.randomUUID(), UUID.randomUUID());
+        var installation = installation(resource);
+        var scope = installation.scope(resource);
+        int keys = count("guest_retired_key");
+        try (var snapshot = new GuestRetentionFixture.Snapshot(sql)) {
+            var invitation = GuestCredential.generate(ENTRY);
+            var expiry = NOW.plusSeconds(600);
+            managed(installation).issueEntry(resource, EntryMode.PRACTICE_SHARED, expiry, expiry, invitation);
+            time.set(NOW.plus(Duration.ofDays(32)));
+            var service = retention(installation);
+            var command = new Command(UUID.randomUUID(), scope, service.preview(scope, Kind.ENTRY, null, 1).eligible().get(0));
+            var original = service.remove(command);
+            assertThat(original.outcome()).isEqualTo(Outcome.APPLIED);
+            assertThat(count("guest_retired_key")).isEqualTo(keys + 1);
+            var fresh = snapshot.restore(scope, clock);
+            var window = fresh.window;
+            for (long i = 0; i < window.steps(); i++) {
+                assertThat(retention(fresh).replay(scope, window.restoreId(), i).complete()).isFalse();
+            }
+            assertThat(retention(fresh).replay(scope, window.restoreId(), 0).original()).isEqualTo(original);
+            assertThat(retention(fresh).replay(scope, window.restoreId(), window.steps()).outcome()).isEqualTo(Outcome.PENDING);
+            assertThat(count("guest_retired_key")).isEqualTo(keys);
+            var later = clock.instant().plusSeconds(600);
+            unavailable(() -> managed(fresh).issueEntry(resource, EntryMode.PRACTICE_SHARED, later, later, invitation));
+        }
+    }
+
+    @Test void concurrentCommandIdAcrossPublicationsReportsConflictOnFirstResponse() throws Exception {
+        var first = attempt(false).entry().resource();
+        var second = attempt(false).entry().resource();
+        var installation = installation(first, second);
+        time.set(NOW.plus(Duration.ofDays(32)));
+        var id = UUID.randomUUID();
+        var commands = List.of(first, second).stream().map(resource -> {
+            var scope = installation.scope(resource);
+            return new Command(id, scope, retention(installation).preview(scope, Kind.BINDING, null, 1).eligible().get(0));
+        }).toList();
+        var barrier = new CyclicBarrier(2);
+        var reads = new AtomicInteger();
+        var connections = java.util.concurrent.ConcurrentHashMap.<Long>newKeySet();
+        var store = spy(new JdbcGuestRetentionRepository(sql));
+        org.mockito.Mockito.doAnswer(invocation -> {
+            var result = invocation.callRealMethod();
+            connections.add(sql.queryForObject("SELECT CONNECTION_ID()", Long.class));
+            if (reads.incrementAndGet() <= 2) {
+                assertThat(result).isEqualTo(Optional.empty());
+                barrier.await(10, SECONDS);
+            }
+            return result;
+        }).when(store).receipt(id);
+        var service = new GuestRetentionServiceImpl(store, List.of(installation), List.of(installation), guard(installation),
+                new ExecutionAuditServiceImpl(new JdbcExecutionAuditRepository(sql), manager, clock), clock, metrics, manager);
+        int audits = count("execution_audit_fact");
+        int receipts = count("guest_retention_receipt");
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var calls = commands.stream().map(c -> pool.submit(() -> service.remove(c))).toList();
+            var results = List.of(calls.get(0).get(20, SECONDS), calls.get(1).get(20, SECONDS));
+            assertThat(results).extracting(GuestRetentionService.Working::outcome)
+                    .containsExactlyInAnyOrder(Outcome.APPLIED, Outcome.CONFLICT);
+            assertThat(reads).hasValue(3);
+            // DriverManagerDataSource opens a fresh physical connection for each transaction.
+            assertThat(connections).hasSize(3);
+            for (int i = 0; i < commands.size(); i++) {
+                var command = commands.get(i);
+                assertThat(retention(installation).remove(command)).isEqualTo(results.get(i));
+                var remaining = retention(installation).preview(command.scope(), Kind.BINDING, null, 1).eligible();
+                if (results.get(i).outcome() == Outcome.APPLIED) assertThat(remaining).isEmpty();
+                else assertThat(remaining).containsExactly(command.target());
+            }
+            assertThat(count("execution_audit_fact")).isEqualTo(audits + 1);
+            assertThat(count("guest_retention_receipt")).isEqualTo(receipts + 1);
+        } finally { pool.shutdownNow(); }
+    }
+
+    @Test void restoredRemovalReplaysOnceWithOriginalTimeEvenAfterCheckpointFailure() {
+        var owner = attempt(false);
+        var ownerResult = submitAndScore(owner);
+        var other = attempt(true);
+        var otherResult = submitAndScore(other);
+        var resource = owner.entry().resource();
+        var installation = installation(resource, other.entry().resource());
+        var credential = GuestCredential.generate(ACCESS);
+        var target = new Target(other.entry().resource(), Scope.RESULT, otherResult);
+        managed(installation).issueAccess(other.start().id(), other.start().subject(), target,
+                NOW.plus(Duration.ofDays(60)), credential);
+        var scope = installation.scope(resource);
+        time.set(NOW.plus(Duration.ofDays(32)));
+        try (var snapshot = new GuestRetentionFixture.Snapshot(sql)) {
+            var service = retention(installation);
+            var command = new Command(UUID.randomUUID(), scope, service.preview(scope, Kind.BINDING, null, 10).eligible().get(0));
+            var original = service.remove(command);
+            assertThat(original.outcome()).isEqualTo(Outcome.APPLIED);
+            time.set(clock.instant().plusSeconds(1));
+            for (var kind : List.of(Kind.ACCESS, Kind.ENTRY)) {
+                for (var candidate : service.preview(scope, kind, null, 10).eligible()) {
+                    assertThat(service.remove(new Command(UUID.randomUUID(), scope, candidate)).outcome())
+                            .isEqualTo(Outcome.APPLIED);
+                }
+            }
+            time.set(clock.instant().plus(Duration.ofDays(10)));
+            var fresh = snapshot.restore(scope, clock);
+            var window = fresh.window;
+            var recovery = retention(fresh);
+            fresh.controls.put(owner.id(), new Control(2, Protection.PRESERVATION_CONFLICT));
+            assertThat(recovery.replay(scope, window.restoreId(), 0).outcome()).isEqualTo(Outcome.PENDING);
+            fresh.controls.put(owner.id(), new Control(3, Protection.SCHEDULING_HOLD));
+            var store = spy(new JdbcGuestRetentionRepository(sql));
+            var reached = new AtomicInteger();
+            org.mockito.Mockito.doAnswer(invocation -> {
+                invocation.callRealMethod();
+                assertThat(store.receipt(command.id())).isPresent();
+                assertThat(store.checkpoint(resource, window.restoreId())).isPresent();
+                reached.incrementAndGet();
+                throw new DataAccessResourceFailureException("after checkpoint");
+            }).when(store).save(org.mockito.ArgumentMatchers.eq(resource), org.mockito.ArgumentMatchers.eq(window.restoreId()),
+                    org.mockito.ArgumentMatchers.any());
+            var failing = new GuestRetentionServiceImpl(store, List.of(fresh), List.of(fresh), guard(fresh),
+                    new ExecutionAuditServiceImpl(new JdbcExecutionAuditRepository(sql), manager, clock), clock, metrics, manager);
+            unavailable(() -> failing.replay(scope, window.restoreId(), 0));
+            assertThat(reached).hasValue(1);
+            assertThat(store.receipt(command.id())).isEmpty();
+            assertThat(store.checkpoint(resource, window.restoreId())).isEmpty();
+            assertThat(sql.queryForObject("SELECT subject_type FROM attempt_participant_subject WHERE attempt_id=UUID_TO_BIN(?)",
+                    String.class, owner.id().toString())).isEqualTo("CAPABILITY_GUEST");
+            assertThat(recovery.replay(scope, window.restoreId(), 0).original()).isEqualTo(original);
+            for (long i = 1; i < window.steps(); i++) recovery.replay(scope, window.restoreId(), i);
+            var replay = retention(fresh).replay(scope, window.restoreId(), 0);
+            assertThat(replay.complete()).isTrue();
+            assertThat(replay.original()).isEqualTo(original);
+            assertScoreAndSubmission(owner, ownerResult);
+            assertScoreAndSubmission(other, otherResult);
+            var results = access(managed(fresh));
+            var released = results.withGuestAccess(other.id(), RESULT, transport(credential),
+                    authority -> disclosure(authority, ResultDisclosure.ReleaseState.RELEASED));
+            assertThat(released.allows(ResultDisclosure.Category.TOTAL_SCORE)).isTrue();
+            deny(() -> results.withGuestAccess(owner.id(), RESULT, transport(credential),
+                    GuestAttemptAccessMySqlIntegrationTest::unexpected));
+            for (var kind : List.of(Kind.BINDING, Kind.ENTRY, Kind.ACCESS)) {
+                assertThat(recovery.preview(scope, kind, null, 10).eligible()).isEmpty();
+            }
+            var later = clock.instant().plusSeconds(600);
+            unavailable(() -> managed(fresh).issueEntry(resource, owner.entry().mode(), later, later, owner.entryCredential()));
+            assertThat(sql.queryForObject("SELECT subject_type FROM attempt_participant_subject WHERE attempt_id=UUID_TO_BIN(?)",
+                    String.class, owner.id().toString())).isEqualTo("RETIRED_GUEST");
+        }
+    }
+
+    @Test void retentionWaitsForRevocationAndRejectsTheChangedPreviewWhileAnotherPublicationProgresses() throws Exception {
+        var owner = attempt(false);
+        var other = attempt(false);
+        var resource = owner.entry().resource();
+        var installation = installation(resource, other.entry().resource());
+        var scope = installation.scope(resource);
+        time.set(NOW.plus(Duration.ofDays(32)));
+        var service = retention(installation);
+        var target = service.preview(scope, Kind.ACCESS, null, 10).eligible().stream()
+                .filter(t -> t.source().id().equals(owner.start().id())).findFirst().orElseThrow();
+        var command = new Command(UUID.randomUUID(), scope, target);
+        var otherScope = installation.scope(other.entry().resource());
+        var otherCommand = new Command(UUID.randomUUID(), otherScope,
+                service.preview(otherScope, Kind.BINDING, null, 10).eligible().get(0));
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var contender = AttemptTransactions.readCommitted(manager).execute(status -> {
+                managed(installation).revokeAccess(owner.start().target(), owner.start().id());
+                var waiting = pool.submit(() -> service.remove(command));
+                awaitRowWait(waiting, "test_guest_scope");
+                try {
+                    assertThat(pool.submit(() -> service.remove(otherCommand)).get(10, SECONDS).outcome()).isEqualTo(Outcome.APPLIED);
+                } catch (Exception error) { throw new AssertionError(error); }
+                return waiting;
+            });
+            assertThat(contender.get(10, SECONDS).outcome()).isEqualTo(Outcome.PENDING);
+            assertThat(service.preview(scope, Kind.ACCESS, null, 10).eligible()).doesNotContain(target);
+        } finally { pool.shutdownNow(); }
+    }
+
+    @Test void retentionPreviewUsesOneIndexedPageAndOneBatchOfDecisionsAcrossMultipleGuests() {
+        var owner = attempt(false);
+        var resource = owner.entry().resource();
+        var installation = installation(resource);
+        var scope = installation.scope(resource);
+        var service = retention(installation);
+        time.set(NOW.plus(Duration.ofDays(31)));
+        assertThat(service.preview(scope, Kind.BINDING, null, 10).eligible()).hasSize(1);
+        long one = installation.selects;
+        time.set(NOW);
+        var capability = managed(installation);
+        var binder = new GuestAttemptSubjectServiceImpl(capability,
+                new JdbcAttemptSubjectRepository(new NamedParameterJdbcTemplate(sql)), manager, metrics);
+        for (int i = 0; i < 4; i++) {
+            var access = GuestCredential.generate(ACCESS);
+            capability.exchange(resource, owner.entryCredential(), UUID.randomUUID(), access);
+            AttemptTransactions.readCommitted(manager).executeWithoutResult(status ->
+                    binder.bindOrReplay(UUID.randomUUID(), resource, transport(access)));
+        }
+        time.set(NOW.plus(Duration.ofDays(31)));
+        var all = service.preview(scope, Kind.BINDING, null, 10);
+        assertThat(all.eligible()).hasSize(5);
+        assertThat(installation.selects).isEqualTo(one).isEqualTo(2);
+        assertThat(installation.controlCalls).isEqualTo(2);
+        var first = service.preview(scope, Kind.BINDING, null, 3);
+        var second = service.preview(scope, Kind.BINDING, first.next(), 3);
+        assertThat(second.next()).isNull();
+        assertThat(java.util.stream.Stream.concat(first.eligible().stream(), second.eligible().stream()).toList())
+                .isEqualTo(all.eligible());
+        sql.update("UPDATE guest_security_event SET schema_version=2 WHERE publication_id=UUID_TO_BIN(?)",
+                resource.publication().toString());
+        assertThat(service.preview(scope, Kind.SECURITY, null, 50).pending()).isGreaterThan(1);
+    }
+
     private BoundAttempt attempt(boolean exam) {
         var id = UUID.randomUUID();
         var revision = UUID.randomUUID();
@@ -447,6 +1164,19 @@ class GuestAttemptAccessMySqlIntegrationTest {
                 {"attemptLimit":1,"cooldownSeconds":0,"examTimeZone":"UTC",
                  "release":{"configurationId":"synthetic","publicationVersion":1,"source":"fixture","rule":{}}}
                 """);
+    }
+
+    private static void assertScoreAndSubmission(BoundAttempt attempt, UUID result) {
+        assertThat(sql.queryForObject("""
+                SELECT r.basis_points FROM attempt_automatic_result r
+                JOIN attempt_submission s ON s.id=r.submission_id AND s.attempt_id=r.attempt_id
+                    AND s.form_id=r.form_id AND s.policy_snapshot_id=r.policy_snapshot_id
+                    AND s.quiz_revision_id=r.quiz_revision_id
+                WHERE r.id=UUID_TO_BIN(?) AND r.attempt_id=UUID_TO_BIN(?) AND r.form_id=UUID_TO_BIN(?)
+                    AND r.policy_snapshot_id=UUID_TO_BIN(?) AND r.quiz_revision_id=UUID_TO_BIN(?)
+                    AND r.passed AND r.earned_points=1 AND r.possible_points=1
+                """, Integer.class, result.toString(), attempt.id().toString(), attempt.form().toString(),
+                attempt.policy().toString(), attempt.revision().toString())).isEqualTo(10000);
     }
 
     private static UUID submitAndScore(BoundAttempt attempt) {

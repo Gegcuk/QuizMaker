@@ -17,11 +17,14 @@ import java.util.UUID;
 @Immutable
 @Table(name = "attempt_participant_subject", indexes = {
         @Index(name = "ix_attempt_subject_user", columnList = "user_id,attempt_id", unique = true),
-        @Index(name = "ix_attempt_guest_expiry", columnList = "subject_type,guest_admission_expires_at,attempt_id")
+        @Index(name = "ix_attempt_guest_expiry", columnList = "subject_type,guest_admission_expires_at,attempt_id"),
+        @Index(name = "ix_guest_binding_page",
+                columnList = "guest_resource_family,guest_resource_id,guest_publication_id,attempt_id")
 })
 @Check(constraints = """
         schema_version = 1 AND (
-            (CAST(subject_type AS BINARY) = CAST('AUTHENTICATED_USER' AS BINARY) AND user_id IS NOT NULL
+            (((CAST(subject_type AS BINARY) = CAST('AUTHENTICATED_USER' AS BINARY) AND user_id IS NOT NULL)
+                OR (CAST(subject_type AS BINARY) = CAST('RETIRED_GUEST' AS BINARY) AND user_id IS NULL))
                 AND guest_subject_id IS NULL AND guest_entry_id IS NULL AND guest_resource_family IS NULL
                 AND guest_resource_id IS NULL AND guest_publication_id IS NULL AND guest_admission_expires_at IS NULL)
             OR

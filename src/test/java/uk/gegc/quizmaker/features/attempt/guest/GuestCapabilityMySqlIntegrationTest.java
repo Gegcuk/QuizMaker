@@ -131,8 +131,16 @@ class GuestCapabilityMySqlIntegrationTest {
         assertThat(Flyway.configure().dataSource(dataSource).locations("classpath:db/migration")
                 .target("228").load().migrate().migrationsExecuted).isOne();
         sql.update("DELETE FROM share_links");
-        new ResourceDatabasePopulator(new ClassPathResource("db/migration/V77__create_shared_auth_rate_limits.sql"))
+        new ResourceDatabasePopulator(new ClassPathResource("db/migration/V77__create_shared_auth_rate_limits.sql"),
+                new ClassPathResource("db/migration/V234__guest_retention_and_recovery.sql"))
                 .execute(dataSource);
+        assertThat(sql.queryForList("SELECT kind FROM guest_security_event", String.class))
+                .containsExactlyInAnyOrder("INVITED", "CONSUMED", "EXCHANGED", "ISSUED", "FIRST_USE");
+        assertThat(sql.queryForObject("SELECT recorded_at FROM guest_security_event WHERE kind='FIRST_USE'",
+                LocalDateTime.class)).isEqualTo(LocalDateTime.parse("2026-12-27T12:01:00"));
+        sql.update("DELETE FROM guest_security_event");
+        sql.update("DELETE FROM guest_access_capabilities");
+        sql.update("DELETE FROM guest_entry_capabilities");
     }
 
     private static void upgradeV226(DriverManagerDataSource dataSource) {
@@ -177,8 +185,6 @@ class GuestCapabilityMySqlIntegrationTest {
                 SELECT COUNT(*) FROM guest_access_capabilities WHERE entry_id=UUID_TO_BIN(?)
                     AND root_id=UUID_TO_BIN(?) AND (exchange_id IS NOT NULL OR predecessor_id=UUID_TO_BIN(?))
                 """, Integer.class, entry, root, root)).isEqualTo(2);
-        sql.update("DELETE FROM guest_access_capabilities");
-        sql.update("DELETE FROM guest_entry_capabilities");
     }
 
     @AfterAll static void cleanup() {
@@ -196,7 +202,7 @@ class GuestCapabilityMySqlIntegrationTest {
             sql.execute("DROP TRIGGER IF EXISTS reject_exchange");
             sql.execute("DROP TRIGGER IF EXISTS reject_guest_subject");
             for (var table : new String[]{"attempt_participant_subject", "users", "guest_access_capabilities",
-                    "guest_entry_capabilities", "caller_effect", "share_links", "auth_rate_limits"}) {
+                    "guest_entry_capabilities", "guest_security_event", "caller_effect", "share_links", "auth_rate_limits"}) {
                 sql.update("DELETE FROM " + table);
             }
         }

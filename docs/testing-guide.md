@@ -60,6 +60,53 @@ The test adapter supplies source authority only. The certificate writes, result 
 release checks are real. Public verification (#558), event production (#837) and notification
 delivery (#800) have separate activation evidence. Invoke this consumer through its application service.
 
+## Guest retirement and recovery (#1049)
+
+```bash
+python3 -B tools/agent/verify.py test GuestAttemptAccessMySqlIntegrationTest GuestCapabilityMySqlIntegrationTest \
+  GuestCapabilityExchangeOpenApiTest AttemptAccessMySqlIntegrationTest AttemptSubjectMySqlIntegrationTest \
+  AttemptSubjectSchemaMySqlIntegrationTest AuthenticatedSubjectResolverMySqlIntegrationTest ParticipantSubjectResolverTest
+```
+
+Use disposable MySQL 8.4.13. Check the populated legacy migration and the full Flyway path.
+Use committed practice and exam attempts and the actual exchange, binding, issuance and
+withdrawal services. Advance the injected clock across expiry plus 30 days and a later event
+plus 90 days at microsecond precision. Check the protected score, independent result access,
+spent key and occupied participant slot. Exercise a foreign scope, changed source, unknown
+version, hold and preservation conflict. Observe the actual lock wait during revocation
+while a different publication commits. Compare session SELECT counts for one and five guests
+and check pagination. The JDBC page uses a single indexed existence check per binding in
+one statement. The installation supplies one batch of protection decisions.
+
+The synthetic installation saves an earlier committed snapshot and retains the real changes
+in a separate catalog. Restore working rows, rebuild the services and replay twice. Check
+exchange, typed subject reads and protected guest operations during missing, incomplete and
+verified coverage. A stale snapshot identity must invalidate a completed checkpoint.
+Inject failures after audit and checkpoint writes, inspect rollback through another connection
+and verify the original receipt time and backup deadline after retry. Race two publications
+after both miss the same command ID. Expect one applied removal, one conflict, one receipt
+and one audit on the first attempt.
+
+Change the guest while keeping the attempt ID and expiry fixed. Check that replay leaves
+the original row, audit count and checkpoint untouched. Repeat with changed entry, access
+and security evidence. Replay the changes since the snapshot in separate windows with
+withdrawal first and removal first for both entries and access grants. Also put removal
+between first use and withdrawal. Retry each step from a fresh service and verify the same
+receipt, original time, audit count and final inventory. Withhold transition evidence, change
+the guest to match only the receipt or shift the grant or journal time by one microsecond.
+Each mismatch must leave removal pending without advancing the checkpoint. Also exercise
+an invitation issued and retired after the snapshot. Its missing denial key must prevent
+certification.
+Restore the submissions and scores with the guest rows. After two replays verify the exact
+submission, attempt, form, policy and revision links and use the independent result grant
+through the real guest access and release checks.
+
+Inspect `quizmaker.attempt.guest.retention` by operation and outcome and
+`quizmaker.attempt.guest.retention.pending.age` for overdue protected rows. Keep identifiers
+out of labels. Local replay proves the server boundary. Installation authority, completeness
+of the independent archive, mixed-version rollout and physical backup deletion require
+installation evidence before activation. See [the recovery contract](architecture/policy-driven-quiz-execution.md#guest-retirement-and-recovery-1049).
+
 ## Bound guest attempt access (#626)
 
 ```sh
