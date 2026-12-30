@@ -1,5 +1,65 @@
 # QuizMaker Testing Guide
 
+## Formal certificate correction lifecycle (#635)
+
+```sh
+python3 -B tools/agent/verify.py test AttemptStartMySqlIntegrationTest ImmediateResultReleaseMySqlIntegrationTest
+```
+
+Issue a certificate through a real formal start, grade and official release on MySQL 8.4.13.
+Commit a newer result version through the result projection, then invoke the internal lifecycle
+consumer as a trusted correction source. The current selected result in the captured comparison
+scope determines eligibility. Losing eligibility revokes the original certificate. A different
+eligible result or version produces one replacement using the initial issuer's finality, release
+and persistence rules. The original issuance, exact result versions and replacement link remain
+available in history.
+
+Check a stale version, exact replay, changed replay, wrong scope, technical invalidation and
+unavailable graded activity evidence.
+Race duplicate commands on the real entrant guard. Inject failures after closing the old
+certificate, inserting a replacement and writing the transition. Use fresh reads to verify
+rollback, then retry. Simulate a lost commit acknowledgement and recreate the consumer before
+replay. Repeat the lifecycle with a disabled holder and a retained expiry. Check that a verified
+clarification commits once and preserves the original revocation and validity.
+
+V231 preserves V229 issuance rows and the one-initial-certificate guarantee. It allows one
+current certificate per opportunity and retains older rows. V232 indexes the last certificate
+in the chain, including a revoked certificate. It keeps the revocation receipt and links a
+later reissuance to it. With 80%, then 65%, then 75%, processing the failing correction early
+or after the passing correction leaves one current certificate for 75%. The earlier revocation
+remains recorded if it committed. Test both delivery orders and the application of V231 and V232
+to existing issuance and revocation data.
+
+While holding the result selection scope lock, compare the projection's version, disposition
+and score to the latest immutable versions. Check that a risk retake is marked as settled exactly
+when it has a result in that scope or a recorded cancellation. Drift returns `NOT_READY` before
+writing the correction version and its selection effect or applying a certificate transition.
+Rebuild the projection and repeat the same event. Exercise mismatched scores in both directions,
+a mismatched disposition, a projection one version behind and a corrupted settlement flag.
+For a technically invalid risk retake, verify the exact captured predecessor. Then correct
+either the retake or the predecessor and compare the final certificate in both delivery orders.
+With ordinary retakes, change the higher score or invalidate its result and check that the
+certificate follows the best eligible released result. A result from another publication of the
+same quiz is outside the comparison scope.
+
+V233 records the exact selected result and version before and after a correction under the same
+scope lock and transaction as the result version. Only the latest correction that changed the
+selection can apply a transition, and its selected version must still match. Verify this even
+when the selection returns to a previously selected version or a later version on the same
+attempt leaves selection intact. Deliver a non-winning correction before and after committing a
+correction that revokes or replaces the certificate. It receives a
+durable `UNCHANGED` receipt and creates no transition. The event and result version responsible
+for the revocation remain available for clarification. Roll back after writing the selection effect
+and inject a failure after writing the unchanged receipt, then verify rollback and retry. A current
+correction recorded before V233 without a prior certificate receipt returns `NOT_READY` because
+its selection effect is unknown.
+The added reads use indexed JDBC scalar lookups and the existing bounded result selection queries.
+
+A correction source must supply one authoritative scoped adapter before using this consumer.
+The test adapter supplies source authority only. The certificate writes, result versions and
+release checks are real. Public verification (#558), event production (#837) and notification
+delivery (#800) have separate activation evidence. Invoke this consumer through its application service.
+
 ## Bound guest attempt access (#626)
 
 ```sh

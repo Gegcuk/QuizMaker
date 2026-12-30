@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.result.domain.model;
 
 import java.time.Instant;
+import java.util.Objects;
 import java.util.UUID;
 
 /** Internal selection evidence. Source access and participant disclosure are separate contracts. */
@@ -38,6 +39,20 @@ public final class ResultSelection {
 
     public record View(Reference latest, Reference best, Reference selected, SelectionKind selectionKind) {
         @Override public String toString() { return "ResultSelectionView"; }
+    }
+
+    public record SelectedVersion(UUID resultId, long version) {
+        public static SelectedVersion from(Reference result) {
+            return result == null ? null : new SelectedVersion(result.resultId(), result.version());
+        }
+
+        @Override public String toString() { return "SelectedResultVersion[redacted]"; }
+    }
+
+    public record CorrectionEffect(UUID scopeId, SelectedVersion before, SelectedVersion after) {
+        public boolean changedSelection() { return !Objects.equals(before, after); }
+
+        @Override public String toString() { return "ResultCorrectionEffect[redacted]"; }
     }
 
     /** Full authoritative version. A duplicate event id requires the exact same version and facts. */

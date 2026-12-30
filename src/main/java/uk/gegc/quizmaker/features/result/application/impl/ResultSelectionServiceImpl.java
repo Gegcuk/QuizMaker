@@ -199,13 +199,22 @@ public class ResultSelectionServiceImpl implements ResultSelectionService {
                 return replay.get();
             }
             require(results.version(version.resultId(), version.number()).isEmpty(), CONFLICT);
+            boolean assignment = location.scope().contextKind() == ContextKind.ASSIGNMENT;
+            require(!assignment || results.matchesCurrentVersions(location.scopeId()), NOT_READY);
+            var before = assignment ? selectedVersion(location.scopeId()) : null;
             boolean applied = results.insertVersion(version);
-            if (applied && location.scope().contextKind() == ContextKind.ASSIGNMENT) {
+            if (applied && assignment) {
+                var after = selectedVersion(location.scopeId());
+                results.recordCorrectionEffect(version.eventId(), new CorrectionEffect(location.scopeId(), before, after));
                 events.publishEvent(new ResultSelectionVersionApplied(version.resultId()));
             }
             committed("version", applied ? "applied" : "stale");
             return version;
         });
+    }
+
+    private SelectedVersion selectedVersion(UUID scopeId) {
+        return SelectedVersion.from(results.read(scopeId).view().selected());
     }
 
     @Override public RiskConsent recordRiskConsent(RiskConsent consent) {

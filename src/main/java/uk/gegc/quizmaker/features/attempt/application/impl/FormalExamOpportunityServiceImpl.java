@@ -4,6 +4,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -19,6 +20,7 @@ import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublicationException;
 import uk.gegc.quizmaker.features.assignment.domain.model.FormalExamPolicy;
 import uk.gegc.quizmaker.features.assignment.domain.model.FormalExamPolicy.CompletionMode;
+import uk.gegc.quizmaker.features.assignment.domain.repository.AssignmentPublicationRepository.RetainedFormalPublication;
 import uk.gegc.quizmaker.features.attempt.application.AttemptAllowanceService;
 import uk.gegc.quizmaker.features.attempt.application.AuthenticatedSubjectResolver;
 import uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService;
@@ -188,7 +190,20 @@ public class FormalExamOpportunityServiceImpl implements FormalExamOpportunitySe
         var context = assignments.lockPreviewPublication(publication, subject);
         var scope = scope(context);
         allowanceGuard.lockAssignment(scope);
-        var current = reconcile(context, scope);
+        return issuanceEligibility(reconcile(context, scope), scope, approval);
+    }
+
+    @Override public ReplacementEvaluation evaluateReplacement(RetainedFormalPublication publication, Scope scope) {
+        require(TransactionSynchronizationManager.isActualTransactionActive(), ELIGIBILITY_UNAVAILABLE);
+        AttemptTransactions.requireCompatible(transaction.getTransactionManager(), true);
+        require(scope.kind() == RetakeEligibility.ContextKind.ASSIGNMENT, ELIGIBILITY_UNAVAILABLE);
+        var current = inspect(publication.id(), publication.policy(), publication.closesAt(), scope, false);
+        require(current.state() != null && current.state().closure() != null, ELIGIBILITY_UNAVAILABLE);
+        return new ReplacementEvaluation(ResultSelection.SelectedVersion.from(current.selected()),
+                issuanceEligibility(current, scope, null));
+    }
+
+    private IssuanceEligibility issuanceEligibility(Snapshot current, Scope scope, Approval approval) {
         var terms = current.exam().certificate();
         var selected = current.selected();
         if (terms == null || current.state() == null) return IssuanceEligibility.Waiting.INELIGIBLE;
@@ -247,7 +262,11 @@ public class FormalExamOpportunityServiceImpl implements FormalExamOpportunitySe
 
     private Snapshot inspect(uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.Snapshot assignment,
             Instant closesAt, Scope scope) {
-        var exam = assignment.definition().policy().formalExam();
+        return inspect(assignment.id(), assignment.definition().policy().formalExam(), closesAt, scope, true);
+    }
+
+    private Snapshot inspect(UUID publicationId, FormalExamPolicy exam, Instant closesAt, Scope scope,
+                             boolean projectMissingScores) {
         require(exam != null && exam.supportsParticipantStart() && closesAt != null, UNSUPPORTED_CAPABILITY);
         var now = CommandReceipt.time(clock.instant());
         var policy = new AttemptLimitPolicy(AttemptLimitMode.FIXED_COUNT, exam.attemptLimit(), Duration.ofSeconds(exam.cooldownSeconds()));
@@ -256,14 +275,14 @@ public class FormalExamOpportunityServiceImpl implements FormalExamOpportunitySe
                 RetakeEligibility.Entry.OPEN, new RetakeEligibility.Policy(1, policy.maximumAttempts(), policy.cooldown()), facts), now);
         require(assessment.remainingAttempts() != null, ELIGIBILITY_UNAVAILABLE);
         var state = opportunities.find(scope).orElse(null);
-        require(state == null || state.publicationId().equals(assignment.id()), STALE_PUBLICATION);
+        require(state == null || state.publicationId().equals(publicationId), STALE_PUBLICATION);
         require(state == null || exam.certificate() != null, ELIGIBILITY_UNAVAILABLE);
         var close = state == null ? closesAt : cap(state.firstStartedAt(), closesAt, exam.certificate().windowSeconds());
-        var grades = opportunities.grades(scope, assignment.id());
-        var selected = select(grades, exam);
+        var grades = opportunities.grades(scope, publicationId);
+        var selected = select(grades, exam, projectMissingScores);
         boolean active = facts.starts().stream().anyMatch(a -> a.execution() == RetakeEligibility.Execution.ACTIVE);
         boolean automatic = exam.certificate() != null && exam.certificate().completionMode() == CompletionMode.AUTOMATIC_SUCCESS;
-        var outcomes = state == null ? null : opportunities.outcomes(scope, assignment.id(), FormalExamPolicy.RULES.passBasisPoints());
+        var outcomes = state == null ? null : opportunities.outcomes(scope, publicationId, FormalExamPolicy.RULES.passBasisPoints());
         var submittedIds = facts.starts().stream().filter(a -> a.execution() == RetakeEligibility.Execution.COMPLETED)
                 .map(RetakeEligibility.StartFact::id).toList();
         var gradedIds = grades.stream().map(GradedAttempt::attemptId).collect(Collectors.toSet());
@@ -290,10 +309,12 @@ public class FormalExamOpportunityServiceImpl implements FormalExamOpportunitySe
                 passFailRestricted, grades, selected, closure);
     }
 
-    private ResultSelection.Reference select(List<GradedAttempt> grades, FormalExamPolicy exam) {
+    private ResultSelection.Reference select(List<GradedAttempt> grades, FormalExamPolicy exam, boolean projectMissing) {
         var visible = grades.stream().filter(grade -> grade.officiallyReleased() || exam.earlyScore() != null).toList();
-        var projected = selection.projectFormalScores(visible.stream().filter(grade -> grade.projectedScope() == null)
-                .map(grade -> new FormalScore(grade.resultId(), grade.officiallyReleased())).toList());
+        var missing = visible.stream().filter(grade -> grade.projectedScope() == null)
+                .map(grade -> new FormalScore(grade.resultId(), grade.officiallyReleased())).toList();
+        require(projectMissing || missing.isEmpty(), ELIGIBILITY_UNAVAILABLE);
+        Map<UUID, ResultSelection.Location> projected = projectMissing ? selection.projectFormalScores(missing) : Map.of();
         UUID scope = null;
         UUID result = null;
         for (var grade : visible) {

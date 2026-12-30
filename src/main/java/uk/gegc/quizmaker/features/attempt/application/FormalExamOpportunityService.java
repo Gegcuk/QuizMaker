@@ -7,11 +7,13 @@ import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Reference;
 import uk.gegc.quizmaker.features.assignment.domain.model.FormalExamPolicy.CompletionMode;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.Snapshot;
+import uk.gegc.quizmaker.features.assignment.domain.repository.AssignmentPublicationRepository.RetainedFormalPublication;
 import uk.gegc.quizmaker.features.attempt.domain.repository.FormalExamOpportunityRepository.Closure;
 import uk.gegc.quizmaker.features.attempt.domain.repository.FormalExamOpportunityRepository.Offer;
 import uk.gegc.quizmaker.features.attempt.domain.model.retake.RetakeEligibility.Scope;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelection;
 import uk.gegc.quizmaker.features.attempt.domain.model.subject.AttemptSubject;
+import uk.gegc.quizmaker.features.result.domain.model.ResultSelection.SelectedVersion;
 
 public interface FormalExamOpportunityService {
     record RiskOffer(UUID id, Instant deadline) { }
@@ -28,6 +30,7 @@ public interface FormalExamOpportunityService {
         record Deferred(Instant dueAt) implements IssuanceEligibility { }
         enum Waiting implements IssuanceEligibility { PENDING, INELIGIBLE, APPROVAL_REQUIRED }
     }
+    record ReplacementEvaluation(SelectedVersion selected, IssuanceEligibility eligibility) { }
     record StartPlan(QuestionSelection.Result retainedSelection, Instant deadline, boolean first, Offer risk, Instant acceptedAt) { }
 
     Progress read(Reference publication);
@@ -44,4 +47,11 @@ public interface FormalExamOpportunityService {
 
     /** The system issuer supplies the subject and publication bound to a committed formal release. */
     IssuanceEligibility evaluateIssuance(Reference publication, AttemptSubject subject, Approval approval);
+
+    /**
+     * Reuses issuance rules for an already-issued certificate and its retained publication.
+     * The correction consumer has verified scope and holds the entrant and result selection guards.
+     * The holder's current login and participant permissions are not correction authority.
+     */
+    ReplacementEvaluation evaluateReplacement(RetainedFormalPublication publication, Scope scope);
 }

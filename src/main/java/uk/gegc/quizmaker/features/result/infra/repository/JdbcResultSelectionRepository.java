@@ -228,9 +228,54 @@ public class JdbcResultSelectionRepository implements ResultSelectionRepository 
                 id("result", resultId).addValue("version", number), JdbcResultSelectionRepository::storedVersion);
     }
 
+    @Override public Optional<Version> latestVersion(UUID resultId) {
+        return one("SELECT " + VERSION + """
+                 FROM result_selection_version WHERE result_id=UUID_TO_BIN(:result)
+                 ORDER BY version DESC LIMIT 1
+                """, id("result", resultId), JdbcResultSelectionRepository::storedVersion);
+    }
+
     @Override public Optional<Version> event(UUID eventId) {
         return one("SELECT " + VERSION + " FROM result_selection_version WHERE event_id=UUID_TO_BIN(:event)",
                 id("event", eventId), JdbcResultSelectionRepository::storedVersion);
+    }
+
+    @Override public void recordCorrectionEffect(UUID eventId, CorrectionEffect effect) {
+        var before = effect.before();
+        var after = effect.after();
+        update("""
+                INSERT INTO result_selection_correction_effects
+                    (event_id, scope_id, before_result_id, before_version, after_result_id, after_version)
+                VALUES (UUID_TO_BIN(:event), UUID_TO_BIN(:scope), UUID_TO_BIN(:before), :beforeVersion,
+                        UUID_TO_BIN(:after), :afterVersion)
+                """, id("event", eventId).addValue("scope", effect.scopeId().toString())
+                .addValue("before", before == null ? null : before.resultId().toString())
+                .addValue("beforeVersion", before == null ? null : before.version())
+                .addValue("after", after == null ? null : after.resultId().toString())
+                .addValue("afterVersion", after == null ? null : after.version()));
+    }
+
+    @Override public Optional<CorrectionEffect> correctionEffect(UUID eventId) {
+        return one("""
+                SELECT BIN_TO_UUID(scope_id) scope_id, BIN_TO_UUID(before_result_id) before_id, before_version,
+                       BIN_TO_UUID(after_result_id) after_id, after_version
+                FROM result_selection_correction_effects WHERE event_id=UUID_TO_BIN(:event)
+                """, id("event", eventId), (row, n) -> new CorrectionEffect(uuid(row, "scope_id"),
+                selectedVersion(row, "before_id", "before_version"), selectedVersion(row, "after_id", "after_version")));
+    }
+
+    @Override public Optional<UUID> latestSelectionChange(UUID scopeId) {
+        // Sequence allocation and the selected result snapshots are serialized by the scope lock.
+        return one("""
+                SELECT BIN_TO_UUID(event_id) event_id FROM result_selection_correction_effects
+                WHERE scope_id=UUID_TO_BIN(:scope) AND selection_changed=TRUE
+                ORDER BY sequence_id DESC LIMIT 1
+                """, id("scope", scopeId), (row, n) -> uuid(row, "event_id"));
+    }
+
+    private static SelectedVersion selectedVersion(ResultSet row, String idColumn, String versionColumn) throws SQLException {
+        var result = uuid(row, idColumn);
+        return result == null ? null : new SelectedVersion(result, row.getLong(versionColumn));
     }
 
     @Override public boolean earlyScoreEnabled(UUID attemptId) {
@@ -372,22 +417,39 @@ public class JdbcResultSelectionRepository implements ResultSelectionRepository 
 
     private record RiskOutcome(Reference result, String disposition, UUID predecessor, boolean cancelled) { }
 
+    private static final String LATEST_VERSION = """
+            result_selection_version v ON v.result_id=e.result_id
+                AND v.version=(SELECT MAX(h.version) FROM result_selection_version h WHERE h.result_id=e.result_id)
+            """;
+    private static final String VERSION_DRIFT = """
+            e.current_version<>v.version OR e.disposition<>v.disposition OR NOT (e.basis_points <=> v.basis_points)
+            """;
+    private static final String RISK_WITH_RESULT = """
+            result_selection_risk r
+            LEFT JOIN result_selection_entry e ON e.attempt_id=r.attempt_id AND e.scope_id=r.scope_id
+            """;
+    private static final String EXPECTED_SETTLEMENT = "(r.cancellation_id IS NOT NULL OR e.result_id IS NOT NULL)";
+    private static final String SETTLEMENT_DRIFT = "r.settled<>" + EXPECTED_SETTLEMENT;
+
+    @Override public boolean matchesCurrentVersions(UUID scopeId) {
+        return one("SELECT 1 FROM result_selection_entry e LEFT JOIN " + LATEST_VERSION + """
+                WHERE e.scope_id=UUID_TO_BIN(:scope) AND (v.result_id IS NULL OR
+                """ + VERSION_DRIFT + """
+                )
+                UNION ALL
+                SELECT 1 FROM
+                """ + RISK_WITH_RESULT + """
+                WHERE r.scope_id=UUID_TO_BIN(:scope) AND
+                """ + SETTLEMENT_DRIFT + " LIMIT 1", id("scope", scopeId), (row, n) -> true).isEmpty();
+    }
+
     @Override public boolean rebuild(UUID scopeId) {
-        int entries = update("""
-                UPDATE result_selection_entry e
-                JOIN result_selection_version v ON v.result_id=e.result_id
-                    AND v.version=(SELECT MAX(h.version) FROM result_selection_version h WHERE h.result_id=e.result_id)
+        int entries = update("UPDATE result_selection_entry e JOIN " + LATEST_VERSION + """
                 SET e.current_version=v.version,e.disposition=v.disposition,e.basis_points=v.basis_points
-                WHERE e.scope_id=UUID_TO_BIN(:scope) AND (e.current_version<>v.version
-                    OR e.disposition<>v.disposition OR NOT (e.basis_points <=> v.basis_points))
-                """, id("scope", scopeId));
-        int risks = update("""
-                UPDATE result_selection_risk r
-                LEFT JOIN result_selection_entry e ON e.attempt_id=r.attempt_id AND e.scope_id=r.scope_id
-                SET r.settled=(r.cancellation_id IS NOT NULL OR e.result_id IS NOT NULL)
-                WHERE r.scope_id=UUID_TO_BIN(:scope)
-                    AND r.settled<>(r.cancellation_id IS NOT NULL OR e.result_id IS NOT NULL)
-                """, id("scope", scopeId));
+                WHERE e.scope_id=UUID_TO_BIN(:scope) AND (
+                """ + VERSION_DRIFT + ")", id("scope", scopeId));
+        int risks = update("UPDATE " + RISK_WITH_RESULT + "SET r.settled=" + EXPECTED_SETTLEMENT
+                + " WHERE r.scope_id=UUID_TO_BIN(:scope) AND " + SETTLEMENT_DRIFT, id("scope", scopeId));
         return entries > 0 || risks > 0;
     }
 

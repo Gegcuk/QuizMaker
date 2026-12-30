@@ -6,6 +6,7 @@ import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentAdministrati
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentContract.*;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentEligibility.Reference;
 import uk.gegc.quizmaker.features.assignment.domain.model.AssignmentPublication.*;
+import uk.gegc.quizmaker.features.assignment.domain.model.FormalExamPolicy;
 
 /** Scalar JDBC persistence, joining the application transaction. */
 public interface AssignmentPublicationRepository {
@@ -18,11 +19,16 @@ public interface AssignmentPublicationRepository {
     Participation publishedParticipation(Head head);
     Optional<Receipt> receipt(UUID assignmentId, UUID actorId, UUID commandId);
     Optional<Captured> snapshot(UUID assignmentId, UUID id, Status status);
+    Optional<RetainedFormalPublication> retainedFormalPublication(UUID assignmentId, UUID publicationId);
     boolean revisionExists(UUID id, int schemaVersion);
     Optional<FormalSource> formalSource(UUID revisionId);
     /** Called after locking the assignment head, shared with start and adjustment writers. */
     boolean attemptPolicyFixed(UUID assignmentId);
     record FormalSource(UUID contentOwnerId, UUID quizId, long questionCount, long supportedQuestionCount) { }
+    record RetainedFormalPublication(UUID id, int version, Scope scope, UUID quizRevisionId,
+                                     FormalExamPolicy policy, Instant closesAt) {
+        @Override public String toString() { return "RetainedFormalPublication[redacted]"; }
+    }
     void insert(Captured captured);
     void point(Head before, Head after);
     void record(UUID assignmentId, UUID actorId, UUID commandId, Receipt receipt, Instant now);

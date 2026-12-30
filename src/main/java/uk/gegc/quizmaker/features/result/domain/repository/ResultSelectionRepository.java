@@ -26,7 +26,13 @@ public interface ResultSelectionRepository {
     Optional<Location> officialProjection(UUID resultId);
     Map<UUID, Location> locations(List<UUID> resultIds);
     Optional<Version> version(UUID resultId, long number);
+    Optional<Version> latestVersion(UUID resultId);
     Optional<Version> event(UUID eventId);
+    void recordCorrectionEffect(UUID eventId, CorrectionEffect effect);
+    Optional<CorrectionEffect> correctionEffect(UUID eventId);
+    Optional<UUID> latestSelectionChange(UUID scopeId);
+    /** Verify projected result versions and risk settlement while holding the selection scope lock. */
+    boolean matchesCurrentVersions(UUID scopeId);
     boolean earlyScoreEnabled(UUID attemptId);
     List<UUID> earlyScoreAttempts(List<UUID> attemptIds);
     void recordEarlyScore(UUID resultId, UUID disclosureId);
