@@ -7380,6 +7380,13 @@ The retained identity consists of the assignment's participant name/designation 
 
 ## Teacher Reporting
 
+The [reporting v1 contract](results-reporting.md) defines who can see each field,
+how to count retakes and cancellations, and which small cells to suppress. Its
+[executable examples](results-reporting.md#executable-examples) cover REPORTS-01
+through REPORTS-06 and CSV-01 through CSV-04. The current quiz summary counts
+attempts. Assignment reporting needs the historical roster, one selected result
+per participant and an independent check of official release.
+
 The assignment and reporting model should eventually support:
 
 - participant status;
