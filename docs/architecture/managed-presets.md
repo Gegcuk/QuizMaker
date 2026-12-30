@@ -68,8 +68,9 @@ the selected preset and authorized author values.
    `SHUFFLED_PER_ATTEMPT`. Option shuffling respects pinned options,
    `shuffleAllowed`, authored order and case blocks. Hints can be on or off
    within the [authored hint rules](https://github.com/Gegcuk/QuizMaker/issues/687).
-   A requested count must be 1–100, within the allowed range and no greater
-   than the eligible bank or either maximum. Reject out-of-range requests.
+   A requested count must be an integer from 1 to 100, within the allowed
+   range and no greater than the eligible bank or either maximum. Reject
+   invalid types and out-of-range requests.
    Formal presets expose no participant overrides by default. No participant
    can alter access, timing, grading, pass thresholds,
    attempts, release, review visibility or [answer retries](decision-register.md#d12).
@@ -118,7 +119,10 @@ version. If binding commits first, retirement fails. If retirement commits
 first, the new binding fails. Check the prior lifecycle state under the same
 transaction so competing transitions cannot both win. Reuse publication
 authority for retirement as specified in [#708](https://github.com/Gegcuk/QuizMaker/issues/708).
-No administrator may bypass a protected use.
+No administrator may bypass a protected use. A live assignment pointing to a
+retired version contradicts the retirement proof. Stop execution and report
+the inconsistency. Keep the original definition available for authorized
+historical inspection without substituting the successor.
 
 Bind the actor's command key to the operation, scope, expected revision and
 canonical input. Check current authority before returning an acknowledgement.
@@ -142,6 +146,14 @@ The [21 October launch decision](decision-register.md#access-aware-start) and
 in 2026 distinguish choosing an authorized policy from changing its settings.
 For example, a learner can choose an offered timed assessment without having
 permission to edit its duration.
+
+Follow the [#600 receipt contract](policy-driven-quiz-execution.md#dark-atomic-authenticated-all-start-600).
+Check current account and resource authority before looking up a receipt.
+Compare the original request, including whether a selection was supplied.
+On an exact retry, verify continued access to the **saved** policy before
+returning the original acknowledgement. Resolve today's alternatives only
+for a fresh command. Changing the selection or launch context under the same
+key conflicts even if both requests would select the same policy.
 
 | Situation | Decision and effects |
 | --- | --- |
@@ -272,10 +284,12 @@ The draft advances from revision 7 to 8. Durations here are in minutes.
 >>> supersede(1, 1), supersede(1, 2), supersede(2, 1)
 ('conflict', 'recorded', 'conflict')
 >>> deprecated.add(1)
+>>> def inspect_version(version):
+...     return versions.get(version, "unavailable")
 >>> def select(eligible, bound=None):
 ...     if bound is not None:
-...         return versions.get(bound, "unavailable")
-...     return versions.get(max(eligible - retired, default=None), "unavailable")
+...         return "unavailable" if bound in retired else inspect_version(bound)
+...     return inspect_version(max(eligible - retired, default=None))
 >>> snapshot, select({2}, assignment), select({1, 2}), select({2}, 99)
 ((1, 45), 45, 60, 'unavailable')
 >>> select(set()), select({2, 99})
@@ -284,23 +298,42 @@ The draft advances from revision 7 to 8. Durations here are in minutes.
 ```
 
 The operator first sees two protected uses, Ivan's attempt and the pinned
-assignment. Only the final case models a later verified release of both
-references with no hold. The publication remains available for inspection.
+assignment. An absent reference inventory or unknown hold blocks retirement.
+After both uses end, consider a new assignment competing with retirement.
+Each call below models one committed operation under the same version lock.
+The two orders describe the required outcomes for #708's MySQL race tests.
 
 ```pycon
->>> def retire(org, version, protected_uses, held):
+>>> references = {1: {"attempt", "assignment"}}
+>>> def bind(version, reference):
+...     if version not in references or select({version}) == "unavailable":
+...         return "blocked"
+...     references[version].add(reference)
+...     return "bound"
+>>> def retire(org, version, held):
 ...     if not publisher(org):
 ...         return "denied"
-...     if version not in versions or protected_uses != 0 or held is not False:
+...     uses = references.get(version)
+...     if version not in versions or uses is None or uses or held is not False:
 ...         return "blocked"
 ...     retired.add(version)
 ...     return "retired"
->>> [retire("A", 1, uses, held) for uses, held in [(2, False), (0, True), (None, False), (0, None)]]
-['blocked', 'blocked', 'blocked', 'blocked']
->>> retire("B", 1, 0, False), retired
+>>> retire("A", 1, False), retire("A", 2, False)
+('blocked', 'blocked')
+>>> references[1].clear()
+>>> retire("A", 1, True), retire("A", 1, None)
+('blocked', 'blocked')
+>>> retire("B", 1, False), retired
 ('denied', set())
->>> retire("A", 1, 0, False), select({1}), versions[1], successors[1], 1 in deprecated
-('retired', 'unavailable', 45, 2, True)
+>>> bind(1, "new assignment"), retire("A", 1, False), select({2}, 1)
+('bound', 'blocked', 45)
+>>> references[1].remove("new assignment")
+>>> retire("A", 1, False), bind(1, "late assignment"), references[1]
+('retired', 'blocked', set())
+>>> select({1}), select({2}, 1), select({1, 2})
+('unavailable', 'unavailable', 60)
+>>> inspect_version(1), successors[1], 1 in deprecated
+(45, 2, True)
 
 ```
 
@@ -321,7 +354,7 @@ Here the author and preset permit counts up to 20 and 30 respectively.
 >>> author_settings({"hints": "off", "access": "public"}), author_settings({"unknown": 1})
 ('forbidden override', 'forbidden override')
 >>> def preview(choice, allowed, count, bank, pinned=False, author_max=20, preset_max=30):
-...     if not 1 <= count <= min(100, bank, author_max, preset_max):
+...     if type(count) is not int or not 1 <= count <= min(100, bank, author_max, preset_max):
 ...         return "invalid count"
 ...     if choice is not None and choice not in (allowed & {"on", "off"}):
 ...         return "forbidden override"
@@ -335,6 +368,8 @@ Here the author and preset permit counts up to 20 and 30 respectively.
 (('on', 'participant'), 'pinned option stays fixed')
 >>> [preview(None, set(), n, bank) for n, bank in [(0, 20), (21, 40), (10, 9)]]
 ['invalid count', 'invalid count', 'invalid count']
+>>> [preview(None, set(), n, 20) for n in (True, False, 1.5, 10.0, "10", None)]
+['invalid count', 'invalid count', 'invalid count', 'invalid count', 'invalid count', 'invalid count']
 >>> [preview(None, set(), n, 110, author_max=110, preset_max=110) for n in (100, 101)]
 [(('off', 'author'), 'valid'), 'invalid count']
 
@@ -349,6 +384,10 @@ start to represent its attempt, form, snapshot, allowance charge when required,
 clock if timed and start event. A choice response never enters that store.
 Each distinct key represents an independent eligible learner or opportunity.
 Repeated keys refer to the same learner and opportunity throughout.
+Within that scope the only varying request fields are the route and optional
+selection. Current grants and server time are independent inputs. For the
+assignment route the server supplies exactly one bound policy. Times below
+are minutes from a fixed origin.
 
 ```pycon
 >>> from collections import namedtuple
@@ -356,44 +395,104 @@ Repeated keys refer to the same learner and opportunity throughout.
 >>> practice = Rules(None, "after acceptance", None)
 >>> policies = {"default": practice, "A": practice, "B": practice,
 ...             "exam": Rules(20, "after release", 1)}
+>>> full_rights = {"owner", "full editor"}
+>>> launch_rights = full_rights | {"take only"}
 >>> def ordinary(right, available, selected=None):
-...     if right not in {"owner", "full editor", "take only"}:
+...     if right not in launch_rights:
 ...         return "denied"
 ...     if selected is not None:
 ...         return selected if selected in available else "denied"
-...     if right in {"owner", "full editor"}:
+...     if right in full_rights:
 ...         return "default"
 ...     if not available:
 ...         return "denied"
 ...     return available[0] if len(available) == 1 else "choose"
+>>> def disabled_timer(available, right="take only"):
+...     decision = ordinary(right, available)
+...     if decision in {"denied", "choose"}:
+...         return decision
+...     if decision not in policies or policies[decision].minutes is not None:
+...         return "unsupported"
+...     return decision
+>>> CommittedStart = namedtuple("CommittedStart", "request policy rules deadline")
 >>> starts = {}
->>> def start(key, decision, route="ordinary"):
+>>> def start(key, right, available, selected=None, *, route="ordinary", now=0):
+...     if right not in launch_rights:
+...         return "denied"
+...     if route == "assignment" and len(available) != 1:
+...         return "denied"
+...     request = (route, selected)
+...     saved = starts.get(key)
+...     if saved is not None:
+...         if saved.request != request:
+...             return "conflict"
+...         default_grant = (route != "assignment" and selected is None
+...                          and right in full_rights and saved.policy == "default")
+...         return "replay" if default_grant or saved.policy in available else "denied"
+...     if route == "ordinary":
+...         decision = ordinary(right, available, selected)
+...     elif route == "assignment":
+...         bound = available[0]
+...         decision = bound if selected in (None, bound) else "denied"
+...     elif route == "legacy TIMED" and selected is None:
+...         decision = disabled_timer(available, right)
+...     else:
+...         return "unsupported"
 ...     if decision in {"denied", "choose", "unsupported"}:
 ...         return decision
 ...     if decision not in policies:
 ...         return "unsupported"
-...     if key in starts:
-...         return "replay" if starts[key][:2] == (route, decision) else "conflict"
-...     starts[key] = (route, decision, policies[decision])
+...     rules = policies[decision]
+...     deadline = None if rules.minutes is None else now + rules.minutes
+...     starts[key] = CommittedStart(request, decision, rules, deadline)
 ...     return "created"
 >>> offers = ("A", "exam")
 >>> [ordinary(role, offers) for role in ("owner", "full editor", "metadata editor")]
 ['default', 'default', 'denied']
->>> start("owner run", ordinary("owner", offers))
+>>> start("owner run", "owner", offers)
 'created'
->>> rules = starts["owner run"][2]
+>>> rules = starts["owner run"].rules
 >>> def solution_visible(rules, accepted):
 ...     return accepted and rules.feedback == "after acceptance"
 >>> rules.minutes, [solution_visible(rules, accepted) for accepted in (False, True)]
 (None, [False, True])
 >>> before = starts.copy()
->>> start("selection", ordinary("take only", offers)), starts == before
+>>> start("selection", "take only", offers), starts == before
 ('choose', True)
->>> selected = ordinary("take only", offers, "exam")
->>> start("selection", selected), start("selection", selected), len(starts) - len(before)
+>>> selected = ("selection", "take only", offers, "exam")
+>>> start(*selected), start(*selected), len(starts) - len(before)
 ('created', 'replay', 1)
->>> starts["selection"][2].minutes
+>>> starts["selection"].rules.minutes
 20
+
+```
+
+Ivan starts at minute 10 with only the exam available. The acknowledgement
+is lost. At minute 15 the author also offers practice. A fresh request would
+need a choice. The original request still refers to the exam due at minute 30.
+Explicitly selecting that same exam changes the original request.
+
+```pycon
+>>> start("lost ack", "take only", ("exam",), now=10)
+'created'
+>>> original = starts["lost ack"]
+>>> original.policy, original.deadline
+('exam', 30)
+>>> before = starts.copy()
+>>> start("fresh", "take only", offers, now=15)
+'choose'
+>>> start("lost ack", "take only", offers, now=15)
+'replay'
+>>> starts["lost ack"] is original, starts["lost ack"].deadline - 15
+(True, 15)
+>>> start("lost ack", "take only", offers, "exam", now=15)
+'conflict'
+>>> start("selection", "take only", ("exam",))
+'conflict'
+>>> start("lost ack", "take only", ("A",)), starts == before
+('denied', True)
+>>> start("owner run", "take only", offers), starts == before
+('denied', True)
 
 ```
 
@@ -405,23 +504,23 @@ under its own rules. For an ordinary launch, losing the selected grant or all
 access between offer and start must leave the store unchanged.
 
 ```pycon
->>> def assigned(bound, requested=None):
-...     return bound if requested in (None, bound) else "denied"
 >>> editor_default = ordinary("full editor", offers)
->>> start("assigned", assigned("exam", editor_default), "assignment")
+>>> start("assigned", "full editor", ("exam",), editor_default, route="assignment")
 'denied'
 >>> "assigned" in starts
 False
->>> start("bound", assigned("exam"), "assignment"), starts["bound"][2]
-('created', Rules(minutes=20, feedback='after release', limit=1))
+>>> start("bound", "full editor", ("exam",), route="assignment")
+'created'
+>>> starts["bound"].rules
+Rules(minutes=20, feedback='after release', limit=1)
 >>> before = starts.copy()
->>> start("stale", ordinary("take only", ("A",), "exam"))
+>>> start("stale", "take only", ("A",), "exam")
 'denied'
->>> start("lost", ordinary("none", offers, "exam")), starts == before
+>>> start("lost", "none", offers, "exam"), starts == before
 ('denied', True)
->>> start("selection", ordinary("none", offers, "exam")), starts == before
+>>> start("selection", "none", offers, "exam"), starts == before
 ('denied', True)
->>> start("valid", ordinary("take only", offers, "exam"))
+>>> start("valid", "take only", offers, "exam")
 'created'
 
 ```
@@ -434,24 +533,21 @@ because this mapper cannot handle it. A required timer prevents this untimed
 mapping. A route change cannot replace an already captured timed start.
 
 ```pycon
->>> def disabled_timer(available):
-...     decision = ordinary("take only", available)
-...     if decision in {"denied", "choose"}:
-...         return decision
-...     if decision not in policies or policies[decision].minutes is not None:
-...         return "unsupported"
-...     return decision
 >>> before = starts.copy()
 >>> [disabled_timer(items) for items in [(), ("A",), ("A", "B"), offers, ("exam",)]]
 ['denied', 'A', 'choose', 'choose', 'unsupported']
->>> starts == before, start("legacy", disabled_timer(("A",)))
+>>> starts == before, start("legacy", "take only", ("A",), route="legacy TIMED")
 (True, 'created')
->>> starts["legacy"][2].minutes is None
+>>> starts["legacy"].deadline is None
 True
+>>> start("legacy", "take only", ("A", "B"), route="legacy TIMED")
+'replay'
 >>> before = starts.copy()
->>> start("selection", "A"), start("selection", "exam", "assignment")
-('conflict', 'conflict')
->>> start("selection", "exam"), starts == before, starts["selection"][2].minutes
+>>> start("selection", "take only", offers, "A")
+'conflict'
+>>> start("selection", "take only", ("exam",), "exam", route="assignment")
+'conflict'
+>>> start(*selected), starts == before, starts["selection"].rules.minutes
 ('replay', True, 20)
 
 ```
