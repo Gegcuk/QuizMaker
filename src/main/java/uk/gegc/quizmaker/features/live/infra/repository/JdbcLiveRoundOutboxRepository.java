@@ -4,6 +4,7 @@ import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
+import uk.gegc.quizmaker.features.live.application.LiveRecoveryAccess;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveRoundOutboxRepository;
 import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 
@@ -17,8 +18,10 @@ import java.util.UUID;
 @Repository
 public class JdbcLiveRoundOutboxRepository implements LiveRoundOutboxRepository {
     private final JdbcTemplate sql;
+    private final LiveRecoveryAccess recovery;
 
-    public JdbcLiveRoundOutboxRepository(JdbcTemplate sql) {
+    public JdbcLiveRoundOutboxRepository(JdbcTemplate sql, LiveRecoveryAccess recovery) {
+        this.recovery = recovery;
         this.sql = sql;
     }
 
@@ -43,13 +46,21 @@ public class JdbcLiveRoundOutboxRepository implements LiveRoundOutboxRepository 
     }
 
     @Override
-    public Optional<Head> lockReadyHead() {
+    public Optional<Head> lockReadyHead(Head after) {
+        String seek = after == null ? "" : " AND (ready_at>? OR (ready_at=? AND session_id>UUID_TO_BIN(?)))";
         return query("""
-                SELECT BIN_TO_UUID(session_id), head_version, attempts
+                SELECT BIN_TO_UUID(session_id), head_version, attempts, ready_at
                 FROM live_round_outbox_streams FORCE INDEX (ix_live_round_outbox_ready)
-                WHERE ready_at <= UTC_TIMESTAMP(6)
+                WHERE ready_at <= UTC_TIMESTAMP(6)%s
                 ORDER BY ready_at, session_id LIMIT 1 FOR UPDATE SKIP LOCKED
-                """, (row, index) -> new Head(UUID.fromString(row.getString(1)), row.getLong(2), row.getInt(3)));
+                """.formatted(seek), (row, index) -> new Head(UUID.fromString(row.getString(1)), row.getLong(2),
+                        row.getInt(3), row.getObject(4, LocalDateTime.class)),
+                after == null ? new Object[0] : new Object[]{after.readyAt(), after.readyAt(), after.sessionId().toString()});
+    }
+
+    @Override
+    public boolean available(UUID sessionId) {
+        return recovery.available(sessionId);
     }
 
     @Override
@@ -63,6 +74,7 @@ public class JdbcLiveRoundOutboxRepository implements LiveRoundOutboxRepository 
 
     @Override
     public TransportAcceptance acceptForTransport(UUID sessionId, long sequence, UUID eventId, int formatVersion) {
+        if (!recovery.available(sessionId)) return TransportAcceptance.UNCONFIRMED;
         var key = new Object[]{sessionId.toString(), sequence, eventId.toString(), formatVersion};
         String acceptedAt = """
                 SELECT transport_accepted_at IS NOT NULL FROM live_round_outbox_events

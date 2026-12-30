@@ -1,5 +1,6 @@
 package uk.gegc.quizmaker.features.live.domain.repository;
 
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -9,7 +10,9 @@ public interface LiveRoundOutboxRepository {
 
     void append(UUID sessionId, long roundVersion, UUID eventId);
 
-    Optional<Head> lockReadyHead();
+    default Optional<Head> lockReadyHead() { return lockReadyHead(null); }
+    Optional<Head> lockReadyHead(Head after);
+    boolean available(UUID sessionId);
 
     Optional<EventRecord> event(Head head);
 
@@ -35,7 +38,7 @@ public interface LiveRoundOutboxRepository {
 
     enum TransportAcceptance { FIRST, REPEATED, MISSING, UNCONFIRMED }
 
-    record Head(UUID sessionId, long sequence, int attempts) { }
+    record Head(UUID sessionId, long sequence, int attempts, LocalDateTime readyAt) { }
 
     record EventRecord(UUID eventId, int formatVersion) { }
     record ReplayEvent(UUID eventId, long sequence, int formatVersion, long ageMicros) { }

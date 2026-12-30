@@ -12,6 +12,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.PreparedStatementSetter;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
+import uk.gegc.quizmaker.features.live.application.LiveRecoveryAccess;
 import uk.gegc.quizmaker.features.live.domain.model.LiveAdmissionException;
 import uk.gegc.quizmaker.features.live.domain.model.LiveMembershipEnd;
 import uk.gegc.quizmaker.features.live.domain.model.LiveRoundEligibility;
@@ -34,8 +35,10 @@ public class JdbcLiveAdmissionRepository implements LiveAdmissionRepository {
             FROM live_memberships WHERE session_id=UUID_TO_BIN(?) AND
             """;
     private final JdbcTemplate jdbc;
+    private final LiveRecoveryAccess recovery;
 
-    public JdbcLiveAdmissionRepository(JdbcTemplate jdbc) {
+    public JdbcLiveAdmissionRepository(JdbcTemplate jdbc, LiveRecoveryAccess recovery) {
+        this.recovery = recovery;
         this.jdbc = jdbc;
     }
 
@@ -45,13 +48,17 @@ public class JdbcLiveAdmissionRepository implements LiveAdmissionRepository {
             case SHARED -> "FOR SHARE";
             case EXCLUSIVE -> "FOR UPDATE";
         };
-        return find("""
+        var lobby = find("""
                 SELECT started_at, capacity, created_at, mode, config_version, team_count FROM live_sessions
                 WHERE id=UUID_TO_BIN(?)
+                  AND NOT EXISTS (SELECT 1 FROM live_retention_receipts r
+                                  WHERE r.session_id=live_sessions.id AND r.kind='ROUNDS')
                 """ + clause, keys(sessionId), (row, index) -> new Lobby(
                 row.getObject("started_at") == null ? State.CREATED : State.STARTED,
                 row.getInt("capacity"), instant(row, "created_at"), storedMode(row.getString("mode")),
                 row.getInt("config_version"), row.getObject("team_count", Integer.class)));
+        if (lobby.isPresent() && !recovery.available(sessionId)) throw new LiveAdmissionException(UNAVAILABLE);
+        return lobby;
     }
 
     private static Optional<Mode> storedMode(String value) {

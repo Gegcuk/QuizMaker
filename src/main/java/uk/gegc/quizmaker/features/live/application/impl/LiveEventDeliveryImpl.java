@@ -34,6 +34,8 @@ public class LiveEventDeliveryImpl implements LiveEventDelivery {
     private final LiveEventTransport transport;
     private final TransactionTemplate transaction;
     private final MeterRegistry metrics;
+    private final AtomicReference<Head> resumeAfter = new AtomicReference<>();
+
     private final AtomicReference<Backlog> backlog = new AtomicReference<>(new Backlog(0, 0, false));
 
     public LiveEventDeliveryImpl(LiveRoundOutboxRepository outbox, LiveEventTransport transport,
@@ -55,8 +57,9 @@ public class LiveEventDeliveryImpl implements LiveEventDelivery {
             throw new IllegalStateException("Live event delivery requires transaction ownership");
         }
         int processed = 0;
+        var scan = new Scan(resumeAfter.getAndSet(null));
         while (processed < batchSize) {
-            var work = transaction.execute(status -> takeNext());
+            var work = transaction.execute(status -> takeNext(scan));
             if (work == null) break;
             processed++;
             if (work.rejection() != null) {
@@ -71,8 +74,25 @@ public class LiveEventDeliveryImpl implements LiveEventDelivery {
         return processed;
     }
 
-    private Work takeNext() {
-        var head = outbox.lockReadyHead().orElse(null);
+    // A scan hint only. Never claim, delay or debit an unverified session. Continue past
+    // a full page of blocked rooms next poll, then wrap to the normal ready queue.
+    private static final class Scan {
+        private Head after;
+        private int skipped;
+
+        Scan(Head after) { this.after = after; }
+    }
+
+    private Work takeNext(Scan scan) {
+        var head = outbox.lockReadyHead(scan.after).orElse(null);
+        while (head != null && !outbox.available(head.sessionId())) {
+            scan.after = head;
+            if (++scan.skipped == MAX_BATCH_SIZE) {
+                resumeAfter.set(head);
+                return null;
+            }
+            head = outbox.lockReadyHead(scan.after).orElse(null);
+        }
         if (head == null) return null;
         var stored = outbox.event(head).orElse(null);
         if (stored == null) return quarantine(head, DeadLetter.MISSING_EVENT);

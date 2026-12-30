@@ -9958,6 +9958,65 @@ ordinary snapshot and resume contracts stay separate. #671 owns the activated
 composition of response acceptance, scoring, standings, and authorized event
 delivery. Team standings require the separately owned team capability.
 
+### Live outcome retention and recovery (#1052)
+
+`LiveRetentionService` owns bounded internal preview, removal and replay for a
+single installation, optional organization and Live session. The
+[retention contract](retention-and-erasure.md) governs the separate clocks.
+Preview pages use a keyset of at most 50 targets. Each removal rechecks the
+current scoped grant, saved purpose, control version, source fingerprint and
+preservation decision under the session lock. Missing classification, unsupported
+policy, a stale reference or unresolved protection leaves the target pending.
+An ambiguous actor or scope gets no preview or removal.
+
+* Raw events use the [#1007 worker](../runbooks/live-round-recovery.md#raw-live-event-retention-1007),
+  its UTC database cutoff, dispatcher acknowledgement and active session holds.
+  Both entry points write the same V235 evidence. The 90 days apply only to
+  the queued event. A gap still leads to a fresh authorized snapshot.
+* A finished individual v1 membership can retire with its own grant, responses
+  and settled scores when a trusted decision confirms the entire set under its
+  saved personal or formal purpose. A queued or missing score, correction,
+  manual standings publication or team roster blocks this path. Another
+  participant's facts survive and the normal standings projection still
+  determines visibility. Session settings alone establish no outcome purpose.
+* Shared round history requires separate authority, a finished individual
+  session, a drained stream and no remaining grants, memberships, publications,
+  team roster or raw events. The session command receipt remains. A retirement
+  receipt prevents its reuse as an empty game. Graphs exceeding 1,024 responses
+  per membership or 1,024 transitions per history stay pending in their entirety.
+
+V235 records the original command, scope, versions, digest, purpose, actor and
+working removal time with the deletion and #698 audit. It stores no answers,
+grant credentials, release payload or audit reason. On an uncertain commit,
+retry the same identity and input in a fresh transaction. An existing receipt
+must match and the exact target must be absent. A changed command conflicts.
+The raw sweep uses its committed cursor and original event identity. Working
+removal starts the 30-day backup deadline once. Backup proof stays pending
+independently of local replay.
+
+Before recovery traffic, isolate the restore and discard old connections,
+workers and process state. The installation must independently retain committed
+receipts and authenticate their scope, original times, ordering, snapshot,
+lineage and complete coverage, including any earlier removals. A database
+restored from that snapshot cannot certify itself. Replay consumes one ordered
+step per transaction and checkpoints it with audit. A scheduling hold can
+defer new work but cannot reverse an earlier erasure. A preservation conflict
+keeps replay pending. Changed evidence, unproven absence or an unresolved
+survivor check keeps the session unavailable. Only the same fully verified
+window opens session, admission, resume, standings, scoring and delivery paths.
+
+**Activation** requires V235, a durable installation setting
+`quizmaker.live.retention-managed=true` on every reader and worker, and exactly
+one trusted local `LiveRetentionControl` adapter. The adapter must pin authority
+and preservation through commit and verify surviving state, including scores,
+releases and dispatcher positions. Keep the setting enabled even if the adapter
+is unavailable. Existing unmanaged installations have no automatic outcome
+classification. This change supplies neither a production evidence provider
+nor an offline command. #851 owns integration and #845 installation recovery
+proof. Team and unsupported reference graphs require separate writer and
+recovery evidence. After any writes, preserve the receipts and use a compatible
+forward fix.
+
 ### Live orchestration
 
 ```text

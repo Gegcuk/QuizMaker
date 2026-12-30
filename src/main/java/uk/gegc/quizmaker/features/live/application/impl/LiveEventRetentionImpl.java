@@ -10,22 +10,25 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.live.application.LiveEventRetention;
+import uk.gegc.quizmaker.features.live.application.LiveRetentionService;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveEventRetentionRepository;
 import uk.gegc.quizmaker.features.live.domain.repository.LiveEventRetentionRepository.Cursor;
 
 @Service
 @ConditionalOnProperty(name = "quizmaker.live.event-retention.enabled", havingValue = "true")
 public class LiveEventRetentionImpl implements LiveEventRetention {
-    private static final int RETENTION_DAYS = 90;
     private static final String METRIC_PREFIX = "quizmaker.live.event.retention.";
 
     private final LiveEventRetentionRepository repository;
+    private final LiveRetentionService retention;
     private final TransactionTemplate transaction;
     private final MeterRegistry metrics;
     private final AtomicLong oldestExpiredAge = new AtomicLong();
 
     public LiveEventRetentionImpl(LiveEventRetentionRepository repository,
-                                  PlatformTransactionManager transactions, MeterRegistry metrics) {
+                                  PlatformTransactionManager transactions, MeterRegistry metrics,
+                                  LiveRetentionService retention) {
+        this.retention = retention;
         this.repository = repository;
         this.metrics = metrics;
         transaction = new TransactionTemplate(transactions);
@@ -69,9 +72,10 @@ public class LiveEventRetentionImpl implements LiveEventRetention {
                 held++;
             } else if (!repository.lockAcknowledgedStream(candidate) || !repository.lockEvent(candidate)) {
                 blocked++;
-            } else {
-                repository.deleteEvent(candidate);
+            } else if (retention.expire(candidate)) {
                 expired++;
+            } else {
+                blocked++;
             }
         }
         var next = page.size() == limit ? new Cursor(page.get(page.size() - 1).position(), through) : new Cursor(null, null);
