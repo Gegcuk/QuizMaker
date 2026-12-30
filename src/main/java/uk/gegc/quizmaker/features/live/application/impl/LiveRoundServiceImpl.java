@@ -65,10 +65,10 @@ public class LiveRoundServiceImpl implements LiveRoundService, LiveRoundExpiry {
         if (quizId == null || sessionId == null) throw new LiveRoundException(INVALID);
         return execute("read", false, () -> {
             UUID host = host(quizId);
-            var session = sessions.read(quizId, sessionId, host)
+            // Keep the history and its retirement receipt stable through the latest transition read.
+            var session = sessions.lockForHostSnapshot(quizId, sessionId, host)
                     .orElseThrow(() -> new LiveRoundException(NOT_FOUND));
             requireIndividual(session);
-            // A lobby read may overlap start. Return that coherent lobby state, without a second read.
             var progress = session.state() == LiveSession.State.CREATED ? initial(session)
                     : rounds.latest(sessionId).map(Transition::progress).orElseGet(() -> initial(session));
             return new Outcome(progress, "read");

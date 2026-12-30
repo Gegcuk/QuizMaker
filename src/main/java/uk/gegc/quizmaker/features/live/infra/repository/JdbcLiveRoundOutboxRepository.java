@@ -103,7 +103,7 @@ public class JdbcLiveRoundOutboxRepository implements LiveRoundOutboxRepository 
             return sql.query("""
                     SELECT BIN_TO_UUID(event_id), round_version, format_version,
                            GREATEST(0, TIMESTAMPDIFF(MICROSECOND, queued_at, UTC_TIMESTAMP(6)))
-                    FROM live_round_outbox_events
+                    FROM live_round_outbox_events FORCE INDEX (PRIMARY)
                     WHERE session_id=UUID_TO_BIN(?) AND round_version>? AND round_version<=?
                     ORDER BY round_version LIMIT ?
                     """, ps -> bind(ps, new Object[]{sessionId.toString(), afterSequence, throughSequence, limit}),
