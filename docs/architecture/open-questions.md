@@ -759,6 +759,15 @@ remain separate integrations under the approved admission contract.
 <a id="oq-r12"></a>
 ### R12 — Reports — PRODUCT REFINEMENTS DECIDED; BOUNDS/MAPPING PREPARATION
 
+The [#679 examples](results-reporting.md#executable-examples) cover the approved
+decisions. [#606](https://github.com/Gegcuk/QuizMaker/issues/606) owns projection
+and reconciliation, [#607](https://github.com/Gegcuk/QuizMaker/issues/607) owns
+authorized reads, [#644](https://github.com/Gegcuk/QuizMaker/issues/644) owns
+completion-only reports and [#71](https://github.com/Gegcuk/QuizMaker/issues/71)
+owns CSV delivery. Page limits, query latency targets and the relationship between
+report and source retention remain open. The [capacity examples](#preparation-evidence)
+describe workloads to measure before activation.
+
 **Source:** [#679 R12](https://github.com/Gegcuk/QuizMaker/issues/679), [Q23–Q25](decision-register.md#quiz-certificate-batch-approved), [Q33/Q45–Q48](decision-register.md#preparation-batch-approved).
 
 Preserve released assignment/form/topic dimensions, one selected eligible comparable result per participant, BEST_VALID or explicitly consented risk selection, current-access checks, k=5/complementary protection, scoped individual summaries without raw answers and separately authorized aggregate CSV. Ordinary non-Live leaderboards remain deferred. Q28 defines verified no-result cancellation; Q42–Q44 configure certificate completion and release.
