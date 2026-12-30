@@ -288,6 +288,13 @@ Archive a tag by hiding it from new selection while retaining existing question 
 <a id="oq-adaptive-sufficiency-proposal"></a>
 ### Q18 — Prevent predictable Adaptive shortages — DECIDED; PROOF PREPARATION
 
+The [#685 examples](adaptive-execution.md#executable-examples) cover a six-question
+eligible pool in a bank of twenty, overlapping pools, ordered reserves and a
+pre-start exclusion. [#693](https://github.com/Gegcuk/QuizMaker/issues/693)
+still needs a bounded proof for the actual supported routes. The static preview
+for [authoring](https://github.com/Gegcuk/QuizMaker-Frontend/issues/211) cannot
+replace publication validation or the participant-specific start check.
+
 [The approved contract](decision-register.md#adaptive-bank-sufficiency-direction) permits incomplete drafts but forbids executable publication without sufficient eligible distinct questions for every supported selection path to its normal stop. D25 may require twenty, not only five, and the global bank count is not proof of eligible supply. Revalidate applicable participant-specific dynamic eligibility before start without partial attempt/allowance on rejection. Keep the immutable bank/policy fixed; later publication cannot supply an active attempt.
 
 The author explicitly configures permitted lower/higher reserve levels and their preference order; use them only after genuine requested-level depletion. Preserve other topic/access/repeat/exclusion rules, grading weights and D25 evidence boundaries. No global fallback distance/direction/order default or cross-quiz/Learning selection input is introduced. Author diagnostics name the insufficient level/topic/reserve with useful bounded counts.
@@ -480,6 +487,12 @@ These scopes remain visible and unresolved; the approved batch does not declare 
 
 <a id="oq-r15"></a>
 ### Adaptive sufficiency and confirmed irrecoverability — DECIDED; RECOVERY PREPARATION
+
+[ADAPTIVE-05 and ADAPTIVE-06](adaptive-execution.md#executable-examples)
+distinguish an unresolved failure, confirmed technical cancellation and a normal
+stop. The [implementation owners](adaptive-execution.md#delivery-and-verification)
+must still prove the actual decision transaction, restart, authorized delivery
+and recovery. The examples confer no operator permission.
 
 **Sources:** [#685 D25/D26/R15](https://github.com/Gegcuk/QuizMaker/issues/685), [22 October Q18 refinement](decision-register.md#adaptive-bank-sufficiency-direction); consumers #569/#571/#645 and authoring preview #693.
 
