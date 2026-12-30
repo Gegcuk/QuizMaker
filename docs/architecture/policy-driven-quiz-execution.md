@@ -3813,13 +3813,22 @@ grade 4 yield 4, 4 and 2 questions from the immutable published revision.
   trusted metadata fixtures.
 - The sectioned start uses the already-published policy and the existing structured
   form validator. It selects an atomic case as a whole and preserves section and item
-  order. An impossible allocation fails within the start transaction before any
-  authoritative start effects commit.
+  order. Publication checks that the immutable revision can satisfy the policy.
+  Selection checks attainable form sizes and records reachable difficulty allocations
+  without enumerating equivalent case combinations. If the search reaches its work
+  limit, the operation reports temporary unavailability. An impossible allocation
+  fails before any authoritative start effects commit.
 - The form stores exact selected occurrences and order. Its selection evidence stores
   the quota configuration, equivalence group, allocation and existing bounded seed
-  provenance. Committed replay uses the saved form. Participant responses carry only
-  the selected presentation. Reporting still requires the same scoring and revision
-  contracts to compare forms in one equivalence group.
+  provenance. Materialization and later use validate the saved allocation against the
+  immutable grades. Committed replay uses the saved form and verifies its allocation
+  without selecting again. Participant responses carry only the selected presentation.
+  Reporting still requires the same scoring and revision contracts to compare forms
+  in one equivalence group.
+- The authenticated D38 formal assignment uses its captured `RANDOM_COUNT` policy.
+  The current practice and published section-policy paths exercise `STRATIFIED`.
+  Proving rejection of an impossible quota on an authenticated formal assignment
+  requires a formal route with an approved stratified policy.
 
 Example:
 

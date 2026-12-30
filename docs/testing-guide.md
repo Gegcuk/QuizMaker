@@ -559,9 +559,22 @@ composition requirements. Verify exact replay, conflicting quotas under the same
 an impossible quota, and a fault after the selection evidence insert. Fresh reads
 must show the original committed form or a complete rollback. The sectioned fixture
 starts from a published policy, preserves the whole case, and reopens the saved layout
-after restart. Topic and joint quota fixtures cover a feasible reassignment, strict
-rounding and deterministic allocation. The start reuses the immutable revision read
-and stores selection evidence with JDBC, so it adds no JPA relationship loading.
+after restart. Publication rejects an odd-sized form from a large bank of atomic pairs.
+The selector fixtures also cover mixed case sizes and an impossible difficulty split
+at a reachable total. Topic and joint quota fixtures cover a feasible reassignment,
+strict rounding, deterministic allocation and bounded search.
+
+Both materializers reject a quota allocation that disagrees with the published grades.
+MySQL cases swap two saved allocations and verify that replay, delivery, response,
+submission and grading reject the discrepancy. Start, materialization and grading
+reuse the immutable revision they already load. Replay and authorized access use one
+bounded JDBC projection of the selected questions and their recorded grades when they
+do not already load the revision. The ordinary paths add no JPA relationship loading.
+
+The authenticated D38 fixture starts and replays its captured `RANDOM_COUNT` form.
+Impossible quotas are covered through practice and published section policies. The
+formal acceptance case needs a formal assignment route with an approved stratified
+policy before it can be exercised through authenticated start.
 
 ## Versioned question difficulty (#1067)
 

@@ -91,13 +91,18 @@ public class JdbcStructuredFormRepository implements StructuredFormRepository {
     }
 
     @Override
-    public boolean hasStructure(UUID ownerId, UUID formId) {
+    public ReplayMode replayMode(UUID ownerId, UUID attemptId, UUID formId) {
         try {
-            return Boolean.TRUE.equals(jdbc.queryForObject("""
-                    SELECT EXISTS(SELECT 1 FROM attempt_form_structure s
-                      JOIN quiz_revisions r ON r.id=s.revision_id
-                      WHERE s.form_id=:form AND r.owner_id=:owner)
-                    """, form(formId).addValue("owner", bytes(ownerId)), Boolean.class));
+            return jdbc.query("""
+                    SELECT CASE WHEN %s THEN 'STRATIFIED' ELSE 'SECTIONED' END
+                    FROM attempt_form_structure s
+                    JOIN quiz_revisions r ON r.id=s.revision_id
+                    JOIN attempt_trace_stream t ON t.attempt_id=:attempt AND t.form_id=s.form_id
+                    JOIN attempt_policy_snapshot p ON p.id=t.policy_snapshot_id AND p.quiz_revision_id=r.id
+                    WHERE s.form_id=:form AND r.owner_id=:owner
+                    """.formatted(JdbcStratifiedSelection.STRATIFIED_POLICY),
+                    form(formId).addValue("owner", bytes(ownerId)).addValue("attempt", bytes(attemptId)),
+                    (row, index) -> ReplayMode.valueOf(row.getString(1))).stream().findFirst().orElse(ReplayMode.FLAT);
         } catch (DataAccessException failure) {
             throw SafeDataAccess.sanitize(failure);
         }

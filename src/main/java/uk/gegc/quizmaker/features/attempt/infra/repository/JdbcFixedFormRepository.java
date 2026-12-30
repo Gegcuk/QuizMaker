@@ -115,7 +115,18 @@ public class JdbcFixedFormRepository implements FixedFormRepository {
         if (formId == null) throw new FixedFormException(INVALID_FORM);
         var forms = findByIdsForShare(ownerId, List.of(formId));
         if (forms.isEmpty()) throw new FixedFormException(FORM_UNAVAILABLE);
-        return selection(forms.get(0), true);
+        return selection(forms.get(0), true).map(evidence -> {
+            if (evidence.allocation() != null) {
+                try { new JdbcStratifiedSelection(jdbc).verifyForm(formId, evidence); }
+                catch (DataAccessException failure) { throw SafeDataAccess.sanitize(failure); }
+            }
+            return evidence;
+        });
+    }
+
+    @Override
+    public void verifyCapturedStratification(UUID ownerId, UUID attemptId, UUID formId, UUID revisionId) {
+        new JdbcStratifiedSelection(jdbc).verifyAttempt(ownerId, attemptId, formId, revisionId);
     }
 
     @Override

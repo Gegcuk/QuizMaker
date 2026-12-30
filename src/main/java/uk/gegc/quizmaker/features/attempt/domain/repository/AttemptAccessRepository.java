@@ -24,8 +24,16 @@ public interface AttemptAccessRepository {
     /** Called after locking current capability authority, then rechecks the bound attempt and target. */
     Optional<Evidence> lockGuestEvidence(UUID attemptId, Grant grant, boolean command);
 
+    /** Recheck immutable allocation after the authenticated participant's current resource authorization. */
+    void verifyStratifiedForm(UUID attemptId, Evidence evidence);
+
     record Evidence(UUID quizId, UUID contentOwnerId, UUID revisionId, UUID formId,
-                    UUID policySnapshotId, LifecycleState lifecycle, boolean sectioned, Binding assignment) {
+                    UUID policySnapshotId, LifecycleState lifecycle, boolean sectioned, Binding assignment,
+                    boolean stratified) {
+        public Evidence(UUID quizId, UUID contentOwnerId, UUID revisionId, UUID formId,
+                        UUID policySnapshotId, LifecycleState lifecycle, boolean sectioned, Binding assignment) {
+            this(quizId, contentOwnerId, revisionId, formId, policySnapshotId, lifecycle, sectioned, assignment, false);
+        }
         public Evidence(UUID quizId, UUID contentOwnerId, UUID revisionId, UUID formId,
                         UUID policySnapshotId, LifecycleState lifecycle) {
             this(quizId, contentOwnerId, revisionId, formId, policySnapshotId, lifecycle, false, null);

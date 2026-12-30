@@ -117,6 +117,7 @@ public class StructuredFormMaterializerImpl implements StructuredFormMaterialize
         require(validation.valid(), INPUT_MISMATCH);
         var selected = new HashSet<>(command.selection().itemIds());
         requireSelectionMatchesPolicy(base.questionSelection(), command, selected);
+        require(command.evidence() == null || command.evidence().matchesRevision(revision), INPUT_MISMATCH);
         require(selected.size() == command.form().items().size()
                 && command.form().items().stream().allMatch(item -> selected.contains(item.sourceItemId())), INPUT_MISMATCH);
         var layout = StructuredFormLayout.capture(command.form(), revision, command.policyId());

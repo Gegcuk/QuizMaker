@@ -16,6 +16,9 @@ import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResoluti
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicy;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicyException;
+import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelection;
+import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelectionException;
+import uk.gegc.quizmaker.features.attempt.domain.model.selection.StratifiedQuestionSelection;
 import uk.gegc.quizmaker.features.attempt.domain.repository.SectionExecutionPolicyRepository;
 import uk.gegc.quizmaker.features.attempt.domain.repository.SectionExecutionPolicyRepository.Receipt;
 import uk.gegc.quizmaker.features.attempt.domain.repository.SectionExecutionPolicyRepository.RevisionLayout;
@@ -27,6 +30,7 @@ import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRevisionRepository;
 import java.time.Clock;
 import java.time.temporal.ChronoUnit;
 import java.util.Locale;
+import java.util.List;
 import java.util.UUID;
 import java.util.function.Supplier;
 
@@ -138,7 +142,17 @@ public final class SectionExecutionPolicyServiceImpl implements SectionExecution
         var request = new SectionPolicyResolution.Request(SectionPolicyResolution.VERSION, revision, revisionId,
                 settings.global(), settings.overrides());
         try {
-            return new SectionExecutionPolicy(resolver.resolveSections(request), settings.completionMode());
+            var resolution = resolver.resolveSections(request);
+            var base = resolution.global().base();
+            var selection = base.questionSelection().configuration();
+            if (selection.strategy() == QuestionSelection.Strategy.STRATIFIED) {
+                StratifiedQuestionSelection.requireFeasible(QuestionSelection.Input.fromRevision(base.content(), revision,
+                        selection, List.of(), new QuestionSelection.SelectionContext(1, revision.id())));
+            }
+            return new SectionExecutionPolicy(resolution, settings.completionMode());
+        } catch (QuestionSelectionException invalid) {
+            throw new SectionExecutionPolicyException(invalid.reason() == QuestionSelectionException.Reason.SEARCH_LIMIT
+                    ? UNAVAILABLE : INVALID_POLICY);
         } catch (PolicyResolutionException invalid) {
             throw new SectionExecutionPolicyException(INVALID_POLICY);
         }

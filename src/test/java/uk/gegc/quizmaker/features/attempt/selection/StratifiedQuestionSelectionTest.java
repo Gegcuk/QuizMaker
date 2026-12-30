@@ -22,10 +22,13 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.IntStream;
+import java.time.Duration;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeout;
 import static uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelectionException.Reason.INSUFFICIENT_CANDIDATES;
+import static uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelectionException.Reason.SEARCH_LIMIT;
 import static uk.gegc.quizmaker.features.attempt.domain.model.policy.PolicyValidationException.Reason.INVALID_VALUE;
 
 class StratifiedQuestionSelectionTest {
@@ -101,6 +104,48 @@ class StratifiedQuestionSelectionTest {
         var config = config(2, new Share(EASY, 10_000));
         assertThat(RandomQuestionSelection.select(input(config, bank, List.of(group)), SEED).itemIds())
                 .containsExactlyInAnyOrderElementsOf(group.itemIds());
+    }
+
+    @Test void oddSizeAmongLargeAtomicPairsIsRejectedBeforeMatching() {
+        var bank = IntStream.rangeClosed(1, 96).mapToObj(i -> item(i, 2)).toList();
+        var cases = IntStream.range(0, 48).mapToObj(i -> new AtomicGroup(1, List.of(id(2 * i + 1), id(2 * i + 2)))).toList();
+        var config = config(47, new Share(EASY, 10_000));
+        assertImpossibleQuickly(input(config, bank, cases));
+    }
+
+    @Test void attainableSizeCanStillHaveAnImpossibleDifficultyComposition() {
+        var bank = IntStream.rangeClosed(1, 96).mapToObj(i -> item(i, i % 2 == 1 ? 2 : 3)).toList();
+        var cases = IntStream.range(0, 48).mapToObj(i -> new AtomicGroup(1, List.of(id(2 * i + 1), id(2 * i + 2)))).toList();
+        assertImpossibleQuickly(input(config(48, new Share(EASY, 6_000), new Share(MEDIUM, 4_000)), bank, cases));
+        assertThat(RandomQuestionSelection.select(input(config(48, new Share(EASY, 5_000),
+                new Share(MEDIUM, 5_000)), bank, cases), SEED).itemIds()).hasSize(48);
+    }
+
+    @Test void mixedCaseSizesDoNotTreatAnEvenTargetAsAttainable() {
+        var bank = IntStream.rangeClosed(1, 160).mapToObj(i -> item(i, 2)).toList();
+        var cases = new ArrayList<AtomicGroup>();
+        for (int offset = 0; offset < bank.size(); offset += 8) {
+            cases.add(new AtomicGroup(1, List.of(id(offset + 1), id(offset + 2), id(offset + 3))));
+            cases.add(new AtomicGroup(1, IntStream.rangeClosed(offset + 4, offset + 8)
+                    .mapToObj(StratifiedQuestionSelectionTest::id).toList()));
+        }
+        assertImpossibleQuickly(input(config(4, new Share(EASY, 10_000)), bank, cases));
+    }
+
+    @Test void boundedWorkIsDistinctFromAnImpossibleQuota() {
+        var shares = IntStream.rangeClosed(1, 1_000)
+                .mapToObj(i -> new Share(new Bucket(id(10_000 + i), null), 10)).toList();
+        var bank = IntStream.rangeClosed(1, 1_000).mapToObj(i -> item(i, 2, id(10_000 + i))).toList();
+        var input = input(Configuration.stratified(1_000, new StratifiedQuotas(1, id(604), shares)), bank, List.of());
+        assertThatThrownBy(() -> RandomQuestionSelection.select(input, SEED))
+                .isInstanceOfSatisfying(QuestionSelectionException.class, e -> assertThat(e.reason()).isEqualTo(SEARCH_LIMIT));
+    }
+
+    private static void assertImpossibleQuickly(Input input) {
+        assertTimeout(Duration.ofSeconds(2), () ->
+                assertThatThrownBy(() -> RandomQuestionSelection.select(input, SEED))
+                        .isInstanceOfSatisfying(QuestionSelectionException.class,
+                                e -> assertThat(e.reason()).isEqualTo(INSUFFICIENT_CANDIDATES)));
     }
 
     private static Configuration config(int total, Share... shares) {

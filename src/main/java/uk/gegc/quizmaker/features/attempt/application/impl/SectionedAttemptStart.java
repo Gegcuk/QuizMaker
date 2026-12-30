@@ -148,7 +148,7 @@ public class SectionedAttemptStart {
         progress.initializeTiming(attemptId);
     }
 
-    boolean wasSectioned(UUID ownerId, UUID formId) {
-        return forms.hasStructure(ownerId, formId);
+    StructuredFormRepository.ReplayMode replayMode(UUID ownerId, UUID attemptId, UUID formId) {
+        return forms.replayMode(ownerId, attemptId, formId);
     }
 }

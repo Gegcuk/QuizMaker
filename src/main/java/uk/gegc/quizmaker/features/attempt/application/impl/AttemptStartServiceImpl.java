@@ -42,6 +42,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.subject.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.trace.ExecutionTrace;
 import uk.gegc.quizmaker.features.attempt.domain.repository.UngradedActivityRepository;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AssignedActivityNoticeRepository;
+import uk.gegc.quizmaker.features.attempt.domain.repository.StructuredFormRepository;
 import uk.gegc.quizmaker.features.attempt.infra.receipt.CanonicalCommandInput;
 import uk.gegc.quizmaker.features.attempt.infra.receipt.ReceiptDatabaseFailure;
 import uk.gegc.quizmaker.features.question.application.QuestionRevisionContractService;
@@ -92,7 +93,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
     private final AttemptPolicyResolver policies;
     private final PolicySnapshotService snapshots;
     private final QuestionRevisionContractService contracts;
-    private final QuestionSelectionService selection;
+    private final StartFormSelection selection;
     private final FixedFormMaterializer forms;
     private final AttemptSubjectService subjects;
     private final AttemptLifecycleService lifecycle;
@@ -130,7 +131,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         this.formalOpportunities = formalOpportunities;
         this.accommodations = accommodations;
         this.identity = identity; this.sources = sources; this.presets = presets; this.policies = policies;
-        this.snapshots = snapshots; this.contracts = contracts; this.selection = selection; this.forms = forms;
+        this.snapshots = snapshots; this.contracts = contracts; this.selection = new StartFormSelection(selection, metrics); this.forms = forms;
         this.subjects = subjects; this.lifecycle = lifecycle; this.trace = trace; this.receipts = receipts; this.metrics = metrics; this.navigation = navigation;
     }
 
@@ -704,8 +705,16 @@ public class AttemptStartServiceImpl implements AttemptStartService {
                         }
                         return create(command, subject, authorized.source, id, ungraded, language, publicPractice);
                     }, (authorized, receipt) -> {
-                        if (sectionStart != null) authorized.sectioned = sectionStart.wasSectioned(
-                                authorized.source.ownerId(), receipt.acknowledgement().resultId());
+                        var owner = authorized.source.ownerId();
+                        var ack = receipt.acknowledgement();
+                        boolean stratified = command.selection().strategy() == QuestionSelection.Strategy.STRATIFIED;
+                        if (sectionStart != null) {
+                            var mode = sectionStart.replayMode(owner, ack.attemptId(), ack.resultId());
+                            authorized.sectioned = mode != StructuredFormRepository.ReplayMode.FLAT;
+                            stratified |= mode == StructuredFormRepository.ReplayMode.STRATIFIED;
+                        }
+                        if (stratified) forms.verifyCapturedStratification(owner, ack.attemptId(), ack.resultId(),
+                                command.content().quizRevisionId());
                     });
             var result = execution.receipt();
             outcome = result.replayed() ? "replayed" : "start_returned";
@@ -793,7 +802,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         allowance.check(allowanceScope, resolution.policy().attempts());
         sectionStart.requireCaseContent(revision);
         var snapshot = snapshots.createOrReplaySection(access.ownerId(), new PolicySnapshot(UUID.randomUUID(), resolution));
-        var form = sectionStart.materialize(access.ownerId(), revision, resolution.policy(), commandId, this::selectForm);
+        var form = sectionStart.materialize(access.ownerId(), revision, resolution.policy(), commandId, selection::select);
         return persistFormStart(subject, snapshot, form, commandId, allowanceScope, null, null, null, false, sectionStart);
     }
 
@@ -888,7 +897,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         var context = config.strategy().random() ? retainedSelection == null ? new QuestionSelection.SelectionContext(1, commandId)
                 : retainedSelection.evidence().random().context() : null;
         var input = QuestionSelection.Input.fromRevision(policy.content(), revision, config, List.of(), context);
-        var selected = retainedSelection == null ? selectForm(input) : retainedSelection;
+        var selected = retainedSelection == null ? selection.select(input) : retainedSelection;
         require(selected != null && selected.evidence().configuration().equals(config)
                 && selected.evidence().quizRevisionId().equals(revision.id())
                 && selected.evidence().revisionSchemaVersion() == revision.schemaVersion()
@@ -908,37 +917,6 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         forms.materializeSelected(ownerId, new FixedFormMaterializer.Command(form, selected, ordered, policy.answerOrdering()));
         return persistFormStart(subject, snapshot, form, commandId, allowanceScope, ungraded, languages, language,
                 publicPractice, null, anchor, recheckTiming);
-    }
-
-    private QuestionSelection.Result selectForm(QuestionSelection.Input input) {
-        var config = input.configuration();
-        if (config.strategy() != QuestionSelection.Strategy.STRATIFIED) return selection.select(input);
-        String outcome = "unavailable";
-        try {
-            var result = selection.select(input);
-            var evidence = result == null ? null : result.evidence();
-            if (evidence == null || !evidence.configuration().equals(config)
-                    || !evidence.quizRevisionId().equals(input.quizRevisionId())
-                    || evidence.revisionSchemaVersion() != input.revisionSchemaVersion()
-                    || !evidence.random().context().equals(input.context())
-                    || evidence.random().candidateCount() != input.eligibleItems().size()
-                    || !evidence.matchesAllocation(input.eligibleItems()))
-                throw new QuestionSelectionException(QuestionSelectionException.Reason.INVALID_RESULT);
-            outcome = "allocated";
-            return result;
-        } catch (QuestionSelectionException failure) {
-            outcome = failure.reason().name().toLowerCase(Locale.ROOT);
-            throw failure;
-        } finally {
-            var bucket = config.quotas().shares().get(0).bucket();
-            String dimension = bucket.topicId() == null ? "difficulty"
-                    : bucket.difficulty() == null ? "topic" : "topic_and_difficulty";
-            try {
-                metrics.counter("quizmaker.attempt.selection", "strategy", config.strategy().name(),
-                        "version", Integer.toString(config.algorithmVersion()), "quota", dimension, "outcome", outcome)
-                        .increment();
-            } catch (RuntimeException ignored) { /* Allocation telemetry cannot change the start outcome. */ }
-        }
     }
 
     private CommandReceipt.Acknowledgement persistFormStart(AttemptSubject subject, PolicySnapshot snapshot, FixedForm form,
@@ -1139,7 +1117,7 @@ public class AttemptStartServiceImpl implements AttemptStartService {
         });
         if (failure instanceof QuestionSelectionException selected)
             return new AttemptStartException(switch (selected.reason()) {
-                case SEED_UNAVAILABLE -> SELECTION_UNAVAILABLE;
+                case SEED_UNAVAILABLE, SEARCH_LIMIT -> SELECTION_UNAVAILABLE;
                 case UNSUPPORTED_VERSION, UNSUPPORTED_REVISION_VERSION, UNSUPPORTED_STRATEGY_VERSION -> UNSUPPORTED_VERSION;
                 default -> SELECTION_REJECTED;
             });

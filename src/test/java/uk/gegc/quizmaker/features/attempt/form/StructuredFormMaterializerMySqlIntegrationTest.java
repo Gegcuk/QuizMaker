@@ -103,6 +103,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.resolution.PolicyResoluti
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution;
 import uk.gegc.quizmaker.features.attempt.domain.model.resolution.SectionPolicyResolution.TimeoutScope;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicy;
+import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionExecutionPolicyException;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionCommandException;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionProgress.Phase;
 import uk.gegc.quizmaker.features.attempt.domain.model.section.SectionProgress.Transition;
@@ -116,6 +117,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.trace.ExecutionTrace;
 import uk.gegc.quizmaker.features.attempt.infra.policy.CanonicalPolicyFormat;
 import uk.gegc.quizmaker.features.attempt.infra.receipt.CanonicalCommandInput;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelection;
+import uk.gegc.quizmaker.features.attempt.domain.model.selection.StratifiedQuestionSelection.Allocation;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.StratifiedQuotas;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.StratifiedQuotas.Bucket;
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.StratifiedQuotas.Share;
@@ -949,6 +951,49 @@ class StructuredFormMaterializerMySqlIntegrationTest {
                 launch, "stratified-case", body, true);
         assertThat(replay.path("formId")).isEqualTo(ack.path("formId"));
         assertThat(launchRows(launch, "attempt_form_structure")).isOne();
+    }
+
+    @Test void publicationRejectsAnOddCountForARevisionWithOnlyAtomicPairs() {
+        var quotas = new StratifiedQuotas(1, UUID.randomUUID(),
+                List.of(new Share(new Bucket(null, 2), 1_000), new Share(new Bucket(null, 4), 9_000)));
+        var selection = SelectionPolicy.from(QuestionSelection.Configuration.stratified(21, quotas));
+        int before = sql.queryForObject("SELECT COUNT(*) FROM section_execution_policies", Integer.class);
+        assertThatThrownBy(() -> publishLaunch(22, false, null, QuestionType.MCQ_SINGLE, selection))
+                .isInstanceOfSatisfying(SectionExecutionPolicyException.class,
+                        failure -> assertThat(failure.reason()).isEqualTo(SectionExecutionPolicyException.Reason.INVALID_POLICY));
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM section_execution_policies", Integer.class)).isEqualTo(before);
+    }
+
+    @Test void sectionMaterializationRejectsAWholeCaseFromTheWrongDifficulty() {
+        var selection = onlyEasy(2);
+        var launch = publishLaunch(2, false, null, QuestionType.MCQ_SINGLE, selection);
+        var revision = launch.revision();
+        var wrongCase = revision.caseBlocks().get(1).itemIds();
+        var draft = command(revision, launch.policy(), wrongCase);
+        var evidence = new QuestionSelection.Evidence(1, 1, revision.id(), revision.schemaVersion(), selection.configuration(),
+                new QuestionSelection.RandomEvidence(1, new QuestionSelection.SelectionContext(1, UUID.randomUUID()),
+                        1, "0".repeat(64), revision.items().size(), 2),
+                wrongCase.stream().map(id -> new Allocation(id, selection.quotas().shares().get(0).bucket())).toList());
+        assertSelectionRejectedBeforeWrite(new Command(draft.form(), draft.policyId(), draft.candidates(),
+                draft.selection(), draft.constraints(), evidence));
+    }
+
+    @Test void sectionedReplayRejectsMissingQuotaEvidence() throws Exception {
+        var launch = publishLaunch(2, false, null, QuestionType.MCQ_SINGLE, onlyEasy(2));
+        var body = startBody(launch.revision().id(), launch.flat().version());
+        var mvc = startMvc(launch.settings(true), at(NOW), true);
+        var ack = startAcknowledgement(mvc, launch, "missing-quota-proof", body, false);
+        assertThat(sql.update("DELETE FROM attempt_form_selection WHERE form_id=UUID_TO_BIN(?)",
+                ack.path("formId").asText())).isOne();
+        mvc.perform(startRequest(launch, "missing-quota-proof", body))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.code").value("START_MATERIAL_UNAVAILABLE"));
+        assertThat(launchRows(launch, "attempt_form_structure")).isOne();
+    }
+
+    private static SelectionPolicy onlyEasy(int count) {
+        var quotas = new StratifiedQuotas(1, UUID.randomUUID(), List.of(new Share(new Bucket(null, 2), 10_000)));
+        return SelectionPolicy.from(QuestionSelection.Configuration.stratified(count, quotas));
     }
 
     private static com.fasterxml.jackson.databind.JsonNode startAcknowledgement(

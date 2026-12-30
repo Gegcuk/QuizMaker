@@ -7,6 +7,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.*;
 import uk.gegc.quizmaker.features.attempt.application.*;
 import uk.gegc.quizmaker.features.attempt.application.AttemptExpiryService.Failure;
+import uk.gegc.quizmaker.features.attempt.domain.model.form.FixedFormException;
 import uk.gegc.quizmaker.features.attempt.domain.model.navigation.FlatNavigation;
 import uk.gegc.quizmaker.features.attempt.domain.repository.*;
 import uk.gegc.quizmaker.features.question.application.QuestionRevisionContractService;
@@ -53,6 +54,11 @@ public class AttemptExpiryFactsServiceImpl implements AttemptExpiryFactsService 
             var order=orders.findByIds(owner,List.of(captured.formId()));
             check(form.size()==1 && order.size()==1 && order.get(0).policy().equals(policy.answerOrdering()),Failure.Reason.CORRUPT);
             var revision=revisions.findById(owner,captured.quizRevisionId()).orElseThrow(() -> new Failure(Failure.Reason.CORRUPT));
+            if (policy.questionSelection().mode() == SelectionMode.STRATIFIED) {
+                var evidence = forms.readSelection(form.get(0)).orElseThrow(() -> new Failure(Failure.Reason.CORRUPT));
+                check(evidence.configuration().equals(policy.questionSelection().configuration())
+                        && evidence.matchesRevision(revision), Failure.Reason.CORRUPT);
+            }
             var resolved=contracts.resolve(owner,revision.id());
             var cursor=policy.navigation().mode()==NavigationMode.SEQUENTIAL
                     ? navigation.read(captured.attemptId()).orElseThrow(() -> new Failure(Failure.Reason.CORRUPT)) : null;
@@ -65,6 +71,8 @@ public class AttemptExpiryFactsServiceImpl implements AttemptExpiryFactsService 
         } catch (RuntimeException failure) {
             // Sanitize before the transaction interceptor can log driver/content diagnostics.
             if(failure instanceof Failure safe) throw new Failure(safe.reason());
+            if (failure instanceof FixedFormException form && form.reason() == FixedFormException.Reason.INVALID_STORED_FORM)
+                throw new Failure(Failure.Reason.CORRUPT);
             if(failure instanceof uk.gegc.quizmaker.features.attempt.domain.model.snapshot.PolicySnapshotException snapshot)
                 throw new Failure(switch(snapshot.reason()) {
                     case UNSUPPORTED_VERSION, UNSUPPORTED_HASH_ALGORITHM -> Failure.Reason.UNSUPPORTED;

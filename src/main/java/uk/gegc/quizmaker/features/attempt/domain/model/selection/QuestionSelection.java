@@ -8,6 +8,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
@@ -282,6 +283,31 @@ public final class QuestionSelection {
             return allocation.stream().allMatch(place -> {
                 var candidate = byId.get(place.itemId());
                 return candidate != null && place.bucket().accepts(candidate.difficulty(), candidate.topics());
+            });
+        }
+
+        /** The persisted strategy currently admits only recorded difficulty, never draft or legacy grades. */
+        public boolean matchesRecordedGrades(Map<UUID, Integer> selected) {
+            return allocation != null && selected.size() == allocation.size() && allocation.stream().allMatch(place ->
+                    selected.containsKey(place.itemId()) && place.bucket().accepts(selected.get(place.itemId()), Set.of()));
+        }
+
+        public boolean matchesRevision(QuizRevision revision) {
+            if (!quizRevisionId.equals(revision.id()) || revisionSchemaVersion != revision.schemaVersion()) return false;
+            if (allocation == null) return true;
+            var ids = new HashSet<UUID>();
+            allocation.forEach(place -> ids.add(place.itemId()));
+            var grades = new HashMap<UUID, Integer>();
+            for (var item : revision.items()) {
+                if (ids.contains(item.id())) {
+                    var difficulty = item.question().difficultyLevel();
+                    grades.put(item.id(), difficulty == null ? null : difficulty.grade());
+                }
+            }
+            if (!matchesRecordedGrades(grades)) return false;
+            return revision.caseBlocks().stream().filter(block -> block.atomic()).allMatch(block -> {
+                long included = block.itemIds().stream().filter(ids::contains).count();
+                return included == 0 || included == block.itemIds().size();
             });
         }
     }

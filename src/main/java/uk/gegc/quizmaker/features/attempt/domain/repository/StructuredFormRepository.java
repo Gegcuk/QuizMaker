@@ -12,5 +12,7 @@ public interface StructuredFormRepository {
 
     Optional<StructuredFormLayout> find(UUID ownerId, UUID formId);
 
-    boolean hasStructure(UUID ownerId, UUID formId);
+    enum ReplayMode { FLAT, SECTIONED, STRATIFIED }
+
+    ReplayMode replayMode(UUID ownerId, UUID attemptId, UUID formId);
 }
