@@ -596,11 +596,19 @@ OpenAPI check covers the full specification and both operation groups.
 
 Use the isolated MySQL test environment and Java 17. The focused selectors are
 `TopicTagTest`, `QuizPublicationHttpMySqlIntegrationTest#topic*`,
-`AttemptStartMySqlIntegrationTest#topic*+stratifiedStart*` and
-`QuizPublicationMySqlIntegrationTest#bulkQuestionUpdatesCommit*`.
+`AttemptStartMySqlIntegrationTest#topic*+stratifiedStart*`,
+`QuizPublicationMySqlIntegrationTest#bulkQuestionUpdatesCommit*`,
+`BranchingAttemptMySqlIntegrationTest#topic*` and `ScenarioGraphMySqlIntegrationTest`.
 The publication fixture seeds a global tag before V236 and verifies the aggregate
 unknown-owner inventory and zero inferred topics. The HTTP tests exercise the real
-security filter, both grouped OpenAPI documents and discovery.
+security filter, both grouped OpenAPI documents and discovery. Each write rejects
+duplicate JSON fields and trailing input before changing state. Check a corrected
+create with its original command ID and a Greek prefix ending in capital sigma.
+
+The V237 scenario tests write new questions with topics, difficulty or both, reload
+and replay the graph and reject mismatched metadata in either direction. Test a
+competing tagged revision committed after a repeatable-read snapshot. Verify rollback,
+corrected retry and restart while retaining the original batching and lock checks.
 
 - **TAGS-01** checks retirement, retained and removed bindings, version conflicts,
   immutable IDs and publication rollback. A failing insert after removal must leave
@@ -618,6 +626,7 @@ security filter, both grouped OpenAPI documents and discovery.
 
 Run the local collection folders 21, 22, 36 and 61 against the candidate build for
 compatibility with publication, ownership, bulk updates and versioned difficulty.
+Folders 53, 55 and 58 cover scenario publication, assigned starts and versioned rules.
 
 ## Stratified question selection (#604)
 

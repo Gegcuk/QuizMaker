@@ -86,7 +86,7 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
     private static final String SCENARIO_QUESTION_ROW = """
             JSON_ARRAY(HEX(:id%1$d), HEX(:questionId%1$d), :version%1$d, :type%1$d, :difficulty%1$d,
                 :text%1$d, :content%1$d, :hint%1$d, :explanation%1$d, :url%1$d, HEX(:assetId%1$d), :created%1$d,
-                :difficultyScale%1$d, :difficultyGrade%1$d)
+                :difficultyScale%1$d, :difficultyGrade%1$d, :topics%1$d)
             """;
     private static final String INSERT_SCENARIO_ITEM = """
             INSERT INTO quiz_revision_items
@@ -301,28 +301,34 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
         for (int start = 0; start < ordered.size(); start += SQL_BATCH) {
             var part = ordered.subList(start, Math.min(start + SQL_BATCH, ordered.size()));
             var ids = part.stream().map(QuestionRevision::id).toList();
-            // The snapshot is only an insert filter. Item insertion later verifies current content.
+            // Also verify a stored extension when the caller supplied a plain question.
+            // A conflicting insert after this snapshot is observed by the batch's current read.
+            var metadata = new HashSet<UUID>();
             var visible = new HashSet<UUID>();
             jdbc.query("""
-                    SELECT q.id,k.evidence_ready FROM question_revisions q
+                    SELECT q.id,k.evidence_ready,
+                           (q.topic_ids_v1 IS NOT NULL OR q.difficulty_grade IS NOT NULL) AS has_metadata
+                    FROM question_revisions q
                     LEFT JOIN quiz_scenario_question_keys k ON k.question_revision_id=q.id
                     WHERE q.id IN (:ids)
                     """, Map.of("ids", binaryIds(ids)), row -> {
                 var id = uuid(row, "id");
                 visible.add(id);
+                if (row.getBoolean("has_metadata")) metadata.add(id);
                 if (Boolean.FALSE.equals(row.getObject("evidence_ready", Boolean.class))) pendingEvidence.add(id);
             });
             var candidates = part.stream().filter(question -> !visible.contains(question.id())).toList();
-            insertScenarioQuestionBatches(revisionId, candidates, inserted);
-            verifyScenarioMetadata(part);
+            insertScenarioQuestionBatches(revisionId, candidates, inserted, metadata);
+            verifyScenarioMetadata(part, metadata);
         }
         pendingEvidence.addAll(inserted);
         return new ScenarioQuestionWrites(inserted, pendingEvidence);
     }
 
-    private void verifyScenarioMetadata(List<QuestionRevision> candidates) {
+    private void verifyScenarioMetadata(List<QuestionRevision> candidates, Set<UUID> stored) {
         var versioned = candidates.stream()
-                .filter(question -> question.difficultyLevel() != null || !question.topicIds().isEmpty())
+                .filter(question -> stored.contains(question.id()) || question.difficultyLevel() != null
+                        || !question.topicIds().isEmpty())
                 .collect(java.util.stream.Collectors.toMap(QuestionRevision::id, question -> question));
         if (versioned.isEmpty()) return;
         var checked = jdbc.query("""
@@ -337,29 +343,30 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
         requireIdentical(checked.size() == versioned.size() && checked.stream().allMatch(Boolean::booleanValue));
     }
 
-    private void insertScenarioQuestionBatches(UUID revisionId, List<QuestionRevision> candidates, Set<UUID> inserted) {
+    private void insertScenarioQuestionBatches(UUID revisionId, List<QuestionRevision> candidates,
+                                               Set<UUID> inserted, Set<UUID> metadata) {
         int start = 0;
         long bytesInBatch = 0;
         for (int index = 0; index < candidates.size(); index++) {
             var question = candidates.get(index);
-            long rowBytes = 512 + 4 * Stream.of(question.questionText(), question.content(), question.hint(),
+            long rowBytes = 512 + 80L * question.topicIds().size()
+                    + 4 * Stream.of(question.questionText(), question.content(), question.hint(),
                     question.explanation(), question.attachmentUrl()).filter(Objects::nonNull).mapToLong(String::length).sum();
             if (index > start && bytesInBatch + rowBytes > SCENARIO_QUESTION_BATCH_BYTES) {
-                inserted.addAll(insertScenarioQuestionBatch(revisionId, candidates.subList(start, index)));
+                insertScenarioQuestionBatch(revisionId, candidates.subList(start, index), inserted, metadata);
                 start = index;
                 bytesInBatch = 0;
             }
             bytesInBatch += rowBytes;
         }
         if (start < candidates.size()) {
-            inserted.addAll(insertScenarioQuestionBatch(revisionId, candidates.subList(start, candidates.size())));
+            insertScenarioQuestionBatch(revisionId, candidates.subList(start, candidates.size()), inserted, metadata);
         }
     }
 
-    private List<UUID> insertScenarioQuestionBatch(UUID revisionId, List<QuestionRevision> candidates) {
-        var routine = candidates.stream().anyMatch(question -> question.difficultyLevel() != null)
-                ? "scenario_insert_questions_with_difficulty" : "scenario_insert_questions";
-        var statement = new StringJoiner(", ", "CALL " + routine + "(:scenario, JSON_ARRAY(", "))");
+    private void insertScenarioQuestionBatch(UUID revisionId, List<QuestionRevision> candidates,
+                                              Set<UUID> inserted, Set<UUID> metadata) {
+        var statement = new StringJoiner(", ", "CALL scenario_insert_questions_with_topics(:scenario, JSON_ARRAY(", "))");
         var parameters = new MapSqlParameterSource("scenario", bytes(revisionId));
         // Keep the normal bindings for timestamps and private text. MySQL packages
         // the rows and reports which inserts it actually made in this transaction.
@@ -369,7 +376,13 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
             questionParameters(candidates.get(index)).getValues()
                     .forEach((name, value) -> parameters.addValue(name + suffix, value));
         }
-        return jdbc.query(statement.toString(), parameters, (row, index) -> uuid(row, "id"));
+        var checked = jdbc.query(statement.toString(), parameters, (row, index) -> {
+            var id = uuid(row, "id");
+            if (row.getBoolean("was_inserted")) inserted.add(id);
+            if (row.getBoolean("has_metadata")) metadata.add(id);
+            return id;
+        });
+        requireIdentical(checked.size() == candidates.size());
     }
 
     private void insertScenarioItems(QuizRevision revision) {

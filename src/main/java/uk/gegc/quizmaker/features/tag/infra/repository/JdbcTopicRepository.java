@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.StringJoiner;
 import java.util.UUID;
 
 @Repository
@@ -54,16 +55,16 @@ public class JdbcTopicRepository implements TopicRepository {
                 Map.of("id", bytes(id)), JdbcTopicRepository::tag).stream().findFirst();
     }
 
-    @Override public List<TopicTag> page(Scope scope, String prefix, int offset, int limit) {
+    @Override public List<TopicTag> page(Scope scope, List<String> prefixes, int offset, int limit) {
         var params = new MapSqlParameterSource("scope", bytes(scope.id())).addValue("kind", scope.kind().name())
                 .addValue("limit", limit).addValue("offset", offset);
-        String filter = "";
-        if (!prefix.isEmpty()) {
-            byte[] key = prefix.getBytes(StandardCharsets.UTF_8);
+        var filter = new StringJoiner(" OR ", " AND (", ")").setEmptyValue("");
+        for (int i = 0; i < prefixes.size(); i++) {
+            byte[] key = prefixes.get(i).getBytes(StandardCharsets.UTF_8);
             byte[] upper = key.clone();
             upper[upper.length - 1]++; // UTF-8 never ends in 0xff. Compare the binary prefix interval.
-            params.addValue("lower", key).addValue("upper", upper);
-            filter = " AND t.name_key >= :lower AND t.name_key < :upper";
+            params.addValue("lower" + i, key).addValue("upper" + i, upper);
+            filter.add("(t.name_key >= :lower%d AND t.name_key < :upper%d)".formatted(i, i));
         }
         return sql.query(SELECT + " WHERE t.scope_kind=:kind AND t.scope_id=:scope AND t.retired=FALSE"
                 + filter + " ORDER BY t.name_key,t.id LIMIT :limit OFFSET :offset", params, JdbcTopicRepository::tag);

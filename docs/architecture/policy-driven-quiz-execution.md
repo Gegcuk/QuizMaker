@@ -8061,15 +8061,22 @@ Catalogue paths below are relative to `/api/v1/quizzes/topics`.
 from the caller. Omit `scopeId` for `PERSONAL_AUTHOR`. For `ORGANIZATION` and `GROUP`
 the ID selects a catalogue. Exactly one installed `TopicScopeAuthority` must verify
 current membership and the specific use or management grant for each shared scope
-through commit. The default installation denies shared operations. After group exit
-the caller loses access to those topics, including new publication of that draft.
+through commit. The default installation denies shared operations pending the
+[shared membership integration](open-questions.md#shared-topic-membership).
+After group exit the caller loses access to those topics, including new publication of that draft.
 An existing publication acknowledgement and committed participant evidence stay intact.
 
 Names use 1–50 UTF-16 units before stripping surrounding whitespace. Blank names,
 control characters and malformed UTF-16 are invalid. The comparison key uses Java 17
 `Locale.ROOT` lowercase and binary UTF-8 equality. For example, ÉCOLE and école
 collide in one catalogue while ecole remains distinct. Retired names stay reserved.
-The catalogue never interprets slashes or percent signs as hierarchy or wildcards.
+The catalogue treats slashes and percent signs literally. When lowercase conversion
+depends on the end of a word, prefix search covers both the complete and continuing
+forms with indexed ranges. For example, typing Ο, ΟΣ and ΟΣΑ keeps ΟΣΑ visible.
+
+Each write accepts a single JSON object. Duplicate fields, unknown fields, malformed
+suffixes and additional documents return 400 before any write. A corrected create
+can reuse the same command ID.
 
 Success returns 200 except for creation. ProblemDetail uses 400 for malformed input,
 401 for missing authentication, 404 for missing or inaccessible resources, 409 for a
@@ -8088,6 +8095,11 @@ imports and legacy links remain independent and can still change. Refresh those
 counts and reconcile ownership and normalized-name collisions explicitly before
 activating public topic selection. Resolve ambiguous records in a forward migration.
 A creator of a linked resource cannot establish catalogue ownership by itself.
+
+V237 adds a scenario batch procedure that persists topic IDs alongside optional
+difficulty. Apply the migration before updating the application. The earlier procedures
+remain available for older writers. When reusing a question revision, missing, added
+or changed metadata conflicts with its stored identity and rolls back the graph.
 
 Untagged and older revisions retain SQL NULL and the original publication hash.
 A changed set produces a distinct content fingerprint. Renames and retirement leave

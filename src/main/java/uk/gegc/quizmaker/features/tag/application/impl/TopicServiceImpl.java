@@ -74,11 +74,11 @@ public class TopicServiceImpl implements TopicService {
 
     @Override public List<TopicTag> list(Kind kind, UUID scopeId, String prefix, int page, int size) {
         if (page < 0 || size < 1 || size > 100 || page > Integer.MAX_VALUE / size) throw new Failure(INVALID);
-        String key = prefix == null || prefix.isEmpty() ? "" : TopicTag.key(prefix);
+        var keys = TopicTag.prefixKeys(prefix);
         return run("list", kind, actor -> {
             var scope = Scope.requested(kind, scopeId, actor.id());
             authorize(actor, Set.of(scope), Action.USE);
-            return topics.page(scope, key, page * size, size);
+            return topics.page(scope, keys, page * size, size);
         });
     }
 

@@ -32,6 +32,15 @@ class TopicTagTest {
         assertThatThrownBy(() -> TopicTag.key(value)).isInstanceOf(TopicTag.Failure.class);
     }
 
+    @Test void prefixKeysAccountForWordFinalSigmaWithoutChangingIdentityOrExpandingOrdinaryPrefixes() {
+        assertThat(TopicTag.key("ΟΣ")).isEqualTo("ος");
+        assertThat(TopicTag.key("ΟΣΑ")).isEqualTo("οσα");
+        assertThat(TopicTag.prefixKeys(" ΟΣ ")).containsExactly("ος", "οσ");
+        assertThat(TopicTag.prefixKeys("ΟΣΑ")).containsExactly("οσα");
+        assertThat(TopicTag.prefixKeys("İ")).containsExactly("i\u0307");
+        assertThat(TopicTag.prefixKeys("")).isEmpty();
+    }
+
     @Test void sharedScopesRequireExactlyOneAuthoritativeResolverAndTheCorrectOperation() {
         var actor = new Actor(UUID.randomUUID(), Set.of("TAG_ADMIN"));
         var group = new Scope(Kind.GROUP, UUID.randomUUID());

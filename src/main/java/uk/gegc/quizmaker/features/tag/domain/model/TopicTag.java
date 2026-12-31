@@ -38,6 +38,17 @@ public record TopicTag(UUID id, Scope scope, String name, long version, boolean 
 
     public static String key(String name) { return displayName(name).toLowerCase(Locale.ROOT); }
 
+    public static List<String> prefixKeys(String prefix) {
+        if (prefix == null || prefix.isEmpty()) return List.of();
+        var display = displayName(prefix);
+        var complete = display.toLowerCase(Locale.ROOT);
+        // ROOT lowercases Greek capital sigma differently at a word boundary (ΟΣ vs ΟΣΑ).
+        // Preserve existing identity keys and search both possible continuations of the prefix.
+        var continued = (display + "a").toLowerCase(Locale.ROOT);
+        var inside = continued.substring(0, continued.length() - 1);
+        return complete.equals(inside) ? List.of(complete) : List.of(complete, inside);
+    }
+
     public static Set<UUID> ids(List<UUID> input) {
         if (input == null || input.size() > MAX_TOPICS || input.stream().anyMatch(Objects::isNull)
                 || Set.copyOf(input).size() != input.size()) throw new Failure(Error.INVALID);

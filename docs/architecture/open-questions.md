@@ -647,6 +647,64 @@ The [implementation owners](retention-and-erasure.md#implementation-owners) dist
 
 Flat stable scoped tags, multiple tags per revision, private/shared scope and separate numeric difficulty are decided. [Q14/Q15](decision-register.md#quiz-certificate-batch-approved) approve one author-provided name initially and separate group-catalog management authority; group exit removes corresponding current rights without rewriting history. [Q13 archives a tag without detaching existing bindings](#oq-tag-retirement); it disappears from new selection while published quizzes and historical evidence remain intact. Prepare locale-independent normalization/collision handling and exact permission integration; no translation feature, published-meaning rewrite or automatic bulk relabeling is selected.
 
+<a id="shared-topic-membership"></a>
+#### Follow-up task — Shared membership and topic catalogue access
+
+This integration follows [#799](https://github.com/Gegcuk/QuizMaker/issues/799).
+Personal topics work independently. Keep organization and group operations closed until
+the installation can prove current membership and grants. The test fixture models
+authorized outcomes only. It provides no production membership or locking guarantee.
+
+**Ownership**
+
+A teacher may use a group topic while belonging to the
+group, lose that right on exit and still own the quiz. The shared identity and
+membership component owns one authoritative source of current membership across
+features, keyed by installation, scope kind, scope ID and account. The topics
+component owns catalogue permissions and a production implementation of
+[`TopicScopeAuthority`](../../src/main/java/uk/gegc/quizmaker/features/tag/application/TopicScopeAuthority.java).
+Other features can consume the same membership checks under their own permissions.
+Keep membership out of feature-specific copies. `quiz_group_memberships` places
+quizzes in collections. It cannot establish a user's membership.
+
+**Scope and readiness**
+
+Identify the authoritative membership writer, installation
+binding, grant issuer and revocation path before enabling shared access. Document
+how existing memberships are reconciled, how stale evidence is detected and which
+retention rules apply. Use additive storage changes if needed. Never infer grants
+from a legacy tag, quiz ownership, a request parameter or a global role. Reuse
+the existing [online API](policy-driven-quiz-execution.md#scoped-question-topics-799).
+Invitations, a new administration UI, offline grants and downstream reporting
+are separate work.
+
+**Acceptance and verification**
+
+- [ ] Resolve all distinct requested scopes in bounded batches through a server-side
+  interface. Prove bounded SQL with multiple groups, organizations and questions.
+  Deny absent, ambiguous, revoked and cross-installation authority. A provider
+  outage must fail without partial writes, cached fallback or private data in errors.
+- [ ] Exercise the production adapter through authenticated HTTP for both scope kinds.
+  A member with use permission can attach and publish an active topic. Create, rename
+  and retire each require the corresponding separate management grant. Neither a
+  matching ID in another scope nor a management grant alone establishes membership.
+- [ ] Use two MySQL connections and explicit synchronization points to race attachment and
+  publication against membership exit and grant revocation. A revocation committed
+  first denies the pending operation. If authorized work holds the grant, revocation
+  waits until commit or rollback. An unrelated scope remains writable. The next
+  command checks current rights even with an existing authenticated session.
+- [ ] After group exit deny further catalogue reads and edits, attachment and new
+  publication using that group. Preserve other authors' rights, existing draft
+  links, immutable revisions, committed forms and authorized historical replay.
+  Verify denied requests leave those records unchanged.
+- [ ] Document installation prerequisites, recovery from interrupted synchronization
+  and revocation evidence. Measure outcomes and latency by operation and scope kind
+  without account, installation, resource or topic identifiers.
+
+Dependencies include [Q13–Q15](decision-register.md#quiz-certificate-batch-approved)
+and [#673](https://github.com/Gegcuk/QuizMaker/issues/673). The integration owner
+must demonstrate these checks against the actual membership source before activation.
+
 <a id="oq-r05"></a>
 ### R05 — Release and first-stage notifications — DECIDED, PREPARATION
 

@@ -88,6 +88,7 @@ import uk.gegc.quizmaker.features.quiz.application.impl.QuizScenarioRevisionServ
 import uk.gegc.quizmaker.features.quiz.domain.model.*;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.*;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRepository;
+import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRevisionRepository;
 import uk.gegc.quizmaker.features.user.domain.model.User;
 import uk.gegc.quizmaker.features.user.domain.repository.UserRepository;
 import uk.gegc.quizmaker.features.result.application.AutomaticResultService;
@@ -225,6 +226,13 @@ class BranchingAttemptMySqlIntegrationTest {
     }
 
     private QuizRevision publishGraph(List<QuestionRevision> questions, int entrySteps) {
+        var revision = publisher.publish(ownerId, buildGraph(questions, entrySteps));
+        contracts.bind(ownerId, revision.id(), revision.items().stream()
+                .map(i -> SupportedQuestionContracts.binding(i.question())).toList());
+        return revision;
+    }
+
+    private QuizRevision buildGraph(List<QuestionRevision> questions, int entrySteps) {
         var nodes = new ArrayList<ScenarioGraph.Node>();
         var items = new ArrayList<QuizRevision.Item>();
         for (var question : questions) {
@@ -249,10 +257,56 @@ class BranchingAttemptMySqlIntegrationTest {
         edges.add(edge(nodes.get(1).id(), terminal));
         edges.add(edge(nodes.get(2).id(), terminal));
         var graph = new ScenarioGraph(1, entry, nodes, edges);
-        var revision = publisher.publish(ownerId, new QuizRevision(UUID.randomUUID(), quizId, ownerId, 4,
-                "Scenario", null, clock.instant(), items, List.of(), List.of(), graph));
-        contracts.bind(ownerId, revision.id(), items.stream().map(i -> SupportedQuestionContracts.binding(i.question())).toList());
-        return revision;
+        return new QuizRevision(UUID.randomUUID(), quizId, ownerId, 4,
+                "Scenario", null, clock.instant(), items, List.of(), List.of(), graph);
+    }
+
+    private static QuestionRevision withMetadata(QuestionRevision question, DifficultyLevel level, Set<UUID> topics) {
+        return new QuestionRevision(question.id(), question.questionId(), question.schemaVersion(), question.type(),
+                question.difficulty(), question.questionText(), question.content(), question.hint(), question.explanation(),
+                question.attachmentUrl(), question.attachmentAssetId(), question.createdAt(), question.options(), level, topics);
+    }
+
+    @Test void topicScenarioFirstPublicationPreservesMixedMetadataOnReloadAndReplay() {
+        var topics = Set.of(UUID.randomUUID(), UUID.randomUUID());
+        var level = new DifficultyLevel(DifficultyLevel.V1, 1);
+        var tagged = withMetadata(trueFalseQuestion("Fork", null), null, topics);
+        var both = withMetadata(trueFalseQuestion("Advanced", null), level, topics);
+        var graded = withMetadata(trueFalseQuestion("Practice", null), level, Set.of());
+        var revision = buildGraph(List.of(tagged, both, graded), 1);
+        var repository = context.getBean(QuizRevisionRepository.class);
+        assertThat(publisher.publish(ownerId, revision)).isEqualTo(revision);
+        assertThat(repository.findById(ownerId, revision.id())).contains(revision);
+        assertThat(publisher.publish(ownerId, revision)).isEqualTo(revision);
+        var reused = buildGraph(List.of(tagged, both, graded), 1);
+        assertThat(publisher.publish(ownerId, reused)).isEqualTo(reused);
+        assertThat(repository.findById(ownerId, reused.id())).contains(reused);
+    }
+
+    @Test void topicScenarioRejectsAddedRemovedOrChangedTopicsAndRollsBackNewRows() {
+        var plain = trueFalseQuestion("Fork", null);
+        var tagged = withMetadata(plain, null, Set.of(UUID.randomUUID()));
+        var other = trueFalseQuestion("Other", null);
+        var repository = context.getBean(QuizRevisionRepository.class);
+        repository.insert(new QuizRevision(UUID.randomUUID(), quizId, ownerId, 1, "Source", null, clock.instant(),
+                List.of(new QuizRevision.Item(UUID.randomUUID(), 0, tagged),
+                        new QuizRevision.Item(UUID.randomUUID(), 1, other)), List.of(), List.of(), null));
+        for (var mismatch : List.of(plain, withMetadata(tagged, null, Set.of(UUID.randomUUID())),
+                withMetadata(other, null, tagged.topicIds()))) {
+            var second = trueFalseQuestion("Advanced", null);
+            var third = trueFalseQuestion("Practice", null);
+            var requested = buildGraph(List.of(mismatch, second, third), 1);
+            assertThatThrownBy(() -> publisher.publish(ownerId, requested))
+                    .isInstanceOfSatisfying(RevisionIntegrityException.class, failure ->
+                            assertThat(failure.reason()).isEqualTo(RevisionIntegrityException.Reason.IDENTITY_CONFLICT));
+            assertThat(repository.findById(ownerId, requested.id())).isEmpty();
+            assertThat(sql.queryForObject("""
+                    SELECT COUNT(*) FROM question_revisions WHERE id IN (UUID_TO_BIN(?), UUID_TO_BIN(?))
+                    """, Integer.class, second.id().toString(), third.id().toString())).isZero();
+            var corrected = buildGraph(List.of(mismatch.id().equals(tagged.id()) ? tagged : other, second, third), 1);
+            assertThat(publisher.publish(ownerId, corrected)).isEqualTo(corrected);
+            assertThat(repository.findById(ownerId, corrected.id())).contains(corrected);
+        }
     }
     private static ScenarioGraph.Edge edge(UUID from, UUID to) {
         return new ScenarioGraph.Edge(UUID.randomUUID(), from, to, 0, ScenarioGraph.EdgeType.DEFAULT, null, null);

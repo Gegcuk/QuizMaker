@@ -17,7 +17,7 @@ public interface TopicRepository {
     /** False on a unique-key race. Reconcile the receipt in the same READ COMMITTED transaction. */
     boolean insert(UUID actor, UUID command, TopicTag tag);
     Optional<TopicTag> find(UUID id, boolean edit);
-    List<TopicTag> page(Scope scope, String prefix, int offset, int limit);
+    List<TopicTag> page(Scope scope, List<String> prefixes, int offset, int limit);
     void update(TopicTag tag);
     List<TopicTag> bindings(UUID question);
     List<TopicTag> lockTags(Set<UUID> ids);

@@ -3982,6 +3982,60 @@ class QuizPublicationHttpMySqlIntegrationTest {
         return change;
     }
 
+    private void rejectTopicJson(Persona owner, MockHttpServletRequestBuilder builder, String input) throws Exception {
+        var rejected = request(owner, builder.contentType("application/json").content(input), null);
+        var problem = body(rejected, 400);
+        assertThat(rejected.getResponse().getContentType()).startsWith("application/problem+json");
+        assertThat(problem.path("code").asText()).isEqualTo("TOPIC_INVALID");
+        assertThat(problem.toString()).doesNotContain("Synthetic name", "JsonParseException", "Duplicate field");
+    }
+
+    @Test void topicCommandsRejectDuplicateFieldsAndTrailingInputBeforeAnyWrite() throws Exception {
+        var author = author("QUESTION_UPDATE", "TAG_ADMIN");
+        var question = draft(author, 1).questions().get(0);
+        var command = newTopic("Synthetic name");
+        String create = command.toString();
+        for (var input : List.of(create + " {}", create + " {", create.replaceFirst("[{]", "{\"name\":\"extra\","),
+                create.replaceFirst("[{]", "{\"unrecognized\":1,"))) {
+            rejectTopicJson(author, post(TOPICS), input);
+            assertThat(sql.queryForObject("SELECT COUNT(*) FROM topic_tags WHERE created_by=UUID_TO_BIN(?)",
+                    Integer.class, author.id().toString())).isZero();
+        }
+        var topic = createTopic(author, command);
+        var original = body(request(author, get(TOPIC, topic), null), 200);
+        var rename = json.createObjectNode().put("name", "Updated").put("expectedVersion", 1).toString();
+        var retire = json.createObjectNode().put("expectedVersion", 1).toString();
+        var attach = topicSet(List.of(), topic).toString();
+        for (String suffix : List.of(" {}", " {")) {
+            rejectTopicJson(author, patch(TOPIC, topic), rename + suffix);
+            rejectTopicJson(author, post(TOPIC + "/retire", topic), retire + suffix);
+            rejectTopicJson(author, put(QUESTION_TOPICS, question), attach + suffix);
+        }
+        rejectTopicJson(author, patch(TOPIC, topic), rename.replaceFirst("[{]", "{\"name\":\"extra\","));
+        rejectTopicJson(author, post(TOPIC + "/retire", topic), retire.replaceFirst("[{]", "{\"expectedVersion\":2,"));
+        rejectTopicJson(author, put(QUESTION_TOPICS, question), attach.replaceFirst("[{]", "{\"topicIds\":[],"));
+        assertThat(body(request(author, get(TOPIC, topic), null), 200)).isEqualTo(original);
+        assertThat(body(request(author, get(QUESTION_TOPICS, question), null), 200).path("items")).isEmpty();
+        assertThat(createTopic(author, command)).isEqualTo(topic);
+    }
+
+    @Test void topicPrefixKeepsGreekResultsWhileTypingAcrossAContextualSigma() throws Exception {
+        var owner = author("TAG_CREATE", "TAG_READ");
+        var topic = createTopic(owner, newTopic("ΟΣΑ"));
+        for (String prefix : List.of("Ο", "ΟΣ", "οσ", "ΟΣΑ")) {
+            var page = body(request(owner, get(TOPICS).param("scope", "PERSONAL_AUTHOR")
+                    .param("prefix", prefix), null), 200);
+            assertThat(page.path("items")).as(prefix).hasSize(1);
+            assertThat(uuid(page.at("/items/0"), "topicId")).isEqualTo(topic);
+        }
+        var exact = createTopic(owner, newTopic("ΟΣ"));
+        var result = body(request(owner, get(TOPICS).param("scope", "PERSONAL_AUTHOR")
+                .param("prefix", "ΟΣ"), null), 200);
+        assertThat(result.path("items")).hasSize(2);
+        assertThat(uuid(result.at("/items/0"), "topicId")).isEqualTo(exact);
+        assertThat(uuid(result.at("/items/1"), "topicId")).isEqualTo(topic);
+    }
+
     @Test void topicRetirementPreservesBindingsPublicationAndCreationReceipt() throws Exception {
         var author = author("QUIZ_UPDATE", "QUESTION_UPDATE", "TAG_READ", "TAG_CREATE", "TAG_UPDATE", "TAG_DELETE");
         var quiz = draft(author, 2);

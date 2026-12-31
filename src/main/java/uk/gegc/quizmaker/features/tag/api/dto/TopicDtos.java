@@ -20,7 +20,7 @@ import java.util.UUID;
 public final class TopicDtos {
     private TopicDtos() { }
 
-    @Schema(example = """
+    @Schema(additionalProperties = Schema.AdditionalPropertiesValue.FALSE, example = """
             {"scope":"PERSONAL_AUTHOR","name":"Java","commandId":"0f132874-5ab3-4c32-93a5-9c4f2290ee74"}
             """)
     public record CreateTopicRequest(@NotNull @JsonDeserialize(using = ScopeKind.class) Kind scope,
@@ -28,20 +28,20 @@ public final class TopicDtos {
             @NotBlank @Size(max = 50) @JsonDeserialize(using = Name.class) @Schema(example = "Java") String name, @NotNull UUID commandId) {
         @Override public String toString() { return "CreateTopicRequest[redacted]"; }
     }
-    @Schema(example = """
+    @Schema(additionalProperties = Schema.AdditionalPropertiesValue.FALSE, example = """
             {"expectedVersion":1,"name":"Java basics"}
             """)
     public record RenameTopicRequest(@NotNull @Positive @JsonDeserialize(using = Version.class) Long expectedVersion,
                                      @NotBlank @Size(max = 50) @JsonDeserialize(using = Name.class) @Schema(example = "Java basics") String name) {
         @Override public String toString() { return "RenameTopicRequest[redacted]"; }
     }
-    @Schema(example = """
+    @Schema(additionalProperties = Schema.AdditionalPropertiesValue.FALSE, example = """
             {"expectedVersion":2}
             """)
     public record RetireTopicRequest(@NotNull @Positive @JsonDeserialize(using = Version.class) Long expectedVersion) {
         @Override public String toString() { return "RetireTopicRequest[redacted]"; }
     }
-    @Schema(example = """
+    @Schema(additionalProperties = Schema.AdditionalPropertiesValue.FALSE, example = """
             {"expectedTopicIds":[],"topicIds":["544e5bf2-c4c4-4c71-85ee-baa40c263b70"]}
             """)
     public record ReplaceQuestionTopicsRequest(@NotNull @Size(max = 50) List<@NotNull UUID> expectedTopicIds,
