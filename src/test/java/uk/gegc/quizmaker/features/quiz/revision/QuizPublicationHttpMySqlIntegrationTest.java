@@ -111,6 +111,8 @@ import uk.gegc.quizmaker.features.quiz.application.impl.QuizScenarioAuthoringSer
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizPublication.Command;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizPublicationRepository;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRevisionRepository;
+import uk.gegc.quizmaker.features.tag.application.TopicScopeAuthority;
+import uk.gegc.quizmaker.features.tag.domain.model.TopicTag;
 import uk.gegc.quizmaker.features.user.domain.model.User;
 import uk.gegc.quizmaker.features.user.domain.repository.UserRepository;
 import uk.gegc.quizmaker.shared.exception.DatabaseConflictException;
@@ -212,6 +214,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
     private static final String ADMIN_PASSWORD = System.getenv().getOrDefault("TEST_MYSQL_ADMIN_PASSWORD", "root");
     private static final String OPTIONS = "?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC";
 
+    @Autowired TopicGrants topicGrants;
     @Autowired AccommodationRetentionService retention;
     @Autowired AccommodationRetentionFixture installation;
     @Autowired MockMvc mvc;
@@ -260,6 +263,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
     @AfterEach
     void clearRequestAndFaultState() {
         installation.reset();
+        topicGrants.allowed.clear();
         SecurityContextHolder.clearContext();
         faults.mode = null;
         faults.contenders = null;
@@ -3948,6 +3952,272 @@ class QuizPublicationHttpMySqlIntegrationTest {
                         '{"answer":true}', UUID_TO_BIN(?))
                 """, unconfirmed.toString(), teacher.id().toString());
         expect(request(teacher, get("/api/v1/questions/{id}", unconfirmed), null), 403);
+    }
+
+    private static final String TOPICS = API + "/topics";
+    private static final String TOPIC = TOPICS + "/{topicId}";
+    private static final String QUESTION_TOPICS = "/api/v1/questions/{questionId}/topics";
+
+    private record TopicGrant(UUID actor, TopicTag.Scope scope, TopicTag.Action action) { }
+    static class TopicGrants implements TopicScopeAuthority {
+        private final Set<TopicGrant> allowed = ConcurrentHashMap.newKeySet();
+        public boolean allows(UUID actor, Set<TopicTag.Scope> scopes, TopicTag.Action action) {
+            return scopes.stream().allMatch(scope -> allowed.contains(new TopicGrant(actor, scope, action)));
+        }
+    }
+
+    private ObjectNode newTopic(String name) {
+        return json.createObjectNode().put("scope", "PERSONAL_AUTHOR").put("name", name)
+                .put("commandId", UUID.randomUUID().toString());
+    }
+
+    private UUID createTopic(Persona author, ObjectNode input) throws Exception {
+        return uuid(body(request(author, post(TOPICS), input), 201), "topicId");
+    }
+
+    private ObjectNode topicSet(List<UUID> expected, UUID... topics) {
+        var change = json.createObjectNode();
+        change.set("expectedTopicIds", json.valueToTree(expected));
+        change.set("topicIds", json.valueToTree(topics));
+        return change;
+    }
+
+    @Test void topicRetirementPreservesBindingsPublicationAndCreationReceipt() throws Exception {
+        var author = author("QUIZ_UPDATE", "QUESTION_UPDATE", "TAG_READ", "TAG_CREATE", "TAG_UPDATE", "TAG_DELETE");
+        var quiz = draft(author, 2);
+        var first = quiz.questions().get(0);
+        var second = quiz.questions().get(1);
+        var command = newTopic("  Java ");
+        var javaId = createTopic(author, command);
+        var springId = createTopic(author, newTopic("Spring"));
+        var change = topicSet(List.of(), javaId, springId);
+        expect(request(author, patch(TOPIC, springId), json.createObjectNode()
+                .put("expectedVersion", 1.5).put("name", "Rounded")), 400);
+        var attached = body(request(author, put(QUESTION_TOPICS, first), change), 200);
+        assertThat(attached.path("items").size()).isEqualTo(2);
+        assertThat(body(request(author, put(QUESTION_TOPICS, first), change), 200)).isEqualTo(attached);
+        expect(request(author, put(QUESTION_TOPICS, first), topicSet(List.of(), springId)), 409);
+        expect(request(author, put(QUESTION_TOPICS, second), topicSet(List.of(), springId, springId)), 400);
+        var id = UUID.randomUUID();
+        faults.mode = FaultMode.ROLLBACK;
+        problem(publish(author, quiz.id(), id, 0, quiz.questions()), 503, "PERSISTENCE_UNAVAILABLE");
+        assertThat(faults.reached).isTrue();
+        assertThat(rubricQuestionRevisions(first)).isZero();
+        faults.mode = null;
+        var published = publishBody(author, quiz.id(), id, 0, quiz.questions());
+        var revision = published.at("/questionRevisionIds/0").asText();
+        var edit = json.createObjectNode().put("expectedVersion", 1).put("name", "SPRING");
+        expect(request(author, patch(TOPIC, javaId), edit), 409);
+        edit.put("name", "Java basics");
+        assertThat(uuid(body(request(author, patch(TOPIC, javaId), edit), 200), "topicId")).isEqualTo(javaId);
+        expect(request(author, patch(TOPIC, javaId), edit), 409);
+        var retire = json.createObjectNode().put("expectedVersion", 2);
+        assertThat(body(request(author, post(TOPIC + "/retire", javaId), retire), 200).path("retired").asBoolean()).isTrue();
+        assertThat(createTopic(author, command)).isEqualTo(javaId);
+        expect(request(author, post(TOPICS), command.deepCopy().put("name", "Another")), 409);
+        expect(request(author, post(TOPICS), newTopic("JAVA BASICS")), 409);
+        assertThat(body(request(author, get(TOPICS).param("scope", "PERSONAL_AUTHOR"), null), 200)
+                .path("items")).hasSize(1);
+        assertThat(body(request(author, get(QUESTION_TOPICS, first), null), 200).toString()).contains(javaId.toString());
+        expect(request(author, put(QUESTION_TOPICS, second), topicSet(List.of(), javaId)), 409);
+        assertThat(body(request(author, get(QUESTION_TOPICS, second), null), 200).path("items")).isEmpty();
+        expect(request(author, put(QUESTION_TOPICS, first), topicSet(List.of(javaId, springId), javaId)), 200);
+        expect(request(author, put(QUESTION_TOPICS, first), topicSet(List.of(javaId), javaId, springId)), 200);
+        assertThat(publishBody(author, quiz.id(), UUID.randomUUID(), 1, quiz.questions())).isEqualTo(published);
+        expect(request(author, put(QUESTION_TOPICS, first), topicSet(List.of(javaId, springId), springId)), 200);
+        expect(request(author, put(QUESTION_TOPICS, first), topicSet(List.of(springId), javaId, springId)), 409);
+        assertThat(publishBody(author, quiz.id(), UUID.randomUUID(), 1, quiz.questions())
+                .path("publicationVersion").asInt()).isEqualTo(2);
+        assertThat(publishBody(author, quiz.id(), id, 0, quiz.questions())).isEqualTo(published);
+        assertThat(sql.queryForObject("SELECT topic_ids_v1 FROM question_revisions WHERE id=UUID_TO_BIN(?)",
+                String.class, revision)).contains(javaId.toString(), springId.toString());
+        assertThatThrownBy(() -> sql.update("DELETE FROM topic_tags WHERE id=UUID_TO_BIN(?)", javaId.toString()))
+                .isInstanceOf(org.springframework.dao.DataAccessException.class);
+        assertThatThrownBy(() -> sql.update("UPDATE question_revisions SET topic_ids_v1=NULL WHERE id=UUID_TO_BIN(?)",
+                revision)).isInstanceOf(org.springframework.dao.DataAccessException.class);
+    }
+
+    @Test void topicMembershipAndUseAreIndependentOfCatalogueAuthority() throws Exception {
+        var manager = author("TAG_ADMIN", "QUESTION_UPDATE");
+        var teacher = author("TAG_READ", "QUESTION_UPDATE", "QUIZ_UPDATE");
+        var other = author("TAG_ADMIN", "QUESTION_UPDATE");
+        var quiz = draft(teacher, 2);
+        var question = quiz.questions().get(0);
+        var privateId = createTopic(manager, newTopic("Spring"));
+        assertThat(createTopic(other, newTopic("SPRING"))).isNotEqualTo(privateId);
+        var scope = new TopicTag.Scope(TopicTag.Kind.GROUP, UUID.randomUUID());
+        var input = newTopic("Spring").put("scope", "GROUP").put("scopeId", scope.id().toString());
+        expect(request(manager, post(TOPICS), input), 404);
+        topicGrants.allowed.add(new TopicGrant(manager.id(), scope, TopicTag.Action.CREATE));
+        var id = createTopic(manager, input);
+        expect(request(manager, get(TOPIC, id), null), 404);
+        topicGrants.allowed.add(new TopicGrant(teacher.id(), scope, TopicTag.Action.USE));
+        expect(request(teacher, get(TOPICS).param("scope", "ORGANIZATION").param("scopeId", scope.id().toString()), null), 404);
+        expect(request(teacher, post(TOPICS), input), 404);
+        var version = json.createObjectNode().put("expectedVersion", 1);
+        expect(request(teacher, patch(TOPIC, id), version.deepCopy().put("name", "Hidden")), 404);
+        expect(request(teacher, post(TOPIC + "/retire", id), version), 404);
+        expect(request(teacher, put(QUESTION_TOPICS, question), topicSet(List.of(), id)), 200);
+        expect(request(other, get(QUESTION_TOPICS, question), null), 404);
+        expect(request(other, put(QUESTION_TOPICS, question), topicSet(List.of(id))), 404);
+        for (var forbidden : List.of(privateId, UUID.randomUUID())) {
+            var denied = request(teacher, put(QUESTION_TOPICS, question), topicSet(List.of(id), forbidden));
+            assertThat(body(denied, 404).path("code").asText()).isEqualTo("TOPIC_UNAVAILABLE");
+            assertThat(denied.getResponse().getContentType()).startsWith("application/problem+json");
+            assertThat(body(request(other, get(TOPIC, forbidden), null), 404).toString()).doesNotContain("Spring");
+        }
+        assertThat(body(request(teacher, get(TOPIC, id), null), 200).path("version").asLong()).isOne();
+        var first = publishBody(teacher, quiz.id(), UUID.randomUUID(), 0, quiz.questions());
+        topicGrants.allowed.clear();
+        expect(request(teacher, get(QUESTION_TOPICS, question), null), 404);
+        expect(request(teacher, put(QUESTION_TOPICS, question), topicSet(List.of(id))), 404);
+        problem(publish(teacher, quiz.id(), UUID.randomUUID(), 1, quiz.questions()), 404, "UNAVAILABLE");
+        assertThat(sql.queryForObject("SELECT BIN_TO_UUID(topic_id) FROM question_topic_bindings WHERE question_id=UUID_TO_BIN(?)",
+                String.class, question.toString())).isEqualTo(id.toString());
+        assertAcknowledgement(first, quiz.id(), 1, quiz.questions());
+    }
+
+    @Test void topicReplaceRollsBackRemovalOnFailureAndReconcilesAnIdenticalRetry() throws Exception {
+        var owner = author("TAG_READ", "TAG_CREATE", "QUESTION_UPDATE");
+        var question = draft(owner, 1).questions().get(0);
+        var org = new TopicTag.Scope(TopicTag.Kind.ORGANIZATION, UUID.randomUUID());
+        for (var action : List.of(TopicTag.Action.CREATE, TopicTag.Action.USE))
+            topicGrants.allowed.add(new TopicGrant(owner.id(), org, action));
+        var first = createTopic(owner, newTopic("Data").put("scope", "ORGANIZATION").put("scopeId", org.id().toString()));
+        var next = createTopic(owner, newTopic("Data"));
+        expect(request(owner, put(QUESTION_TOPICS, question), topicSet(List.of(), first)), 200);
+        var command = topicSet(List.of(first), next);
+        sql.execute("""
+                CREATE TRIGGER interrupt_topic_change BEFORE INSERT ON question_topic_bindings
+                FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='topic fixture interrupt'
+                """);
+        try {
+            var result = body(request(owner, put(QUESTION_TOPICS, question), command), 503);
+            assertThat(result.path("code").asText()).isEqualTo("TOPIC_OFFLINE");
+            assertThat(result.toString()).doesNotContain("interrupt", "Data", next.toString());
+            var saved = body(request(owner, get(QUESTION_TOPICS, question), null), 200);
+            assertThat(uuid(saved.at("/items/0"), "topicId")).isEqualTo(first);
+        } finally {
+            sql.execute("DROP TRIGGER interrupt_topic_change");
+        }
+        for (int retry = 0; retry < 2; retry++) {
+            var result = body(request(owner, put(QUESTION_TOPICS, question), command), 200);
+            assertThat(result.path("items")).hasSize(1);
+            assertThat(uuid(result.at("/items/0"), "topicId")).isEqualTo(next);
+        }
+    }
+
+    @Test void topicConcurrentCreationReconcilesTheCommandAndRenameHasOneVersionWinner() throws Exception {
+        var owner = author("TAG_CREATE", "TAG_UPDATE", "TAG_READ");
+        var command = newTopic("One");
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var ready = new CyclicBarrier(2);
+            java.util.concurrent.Callable<UUID> create = () -> {
+                ready.await(10, TimeUnit.SECONDS);
+                return createTopic(owner, command);
+            };
+            var a = pool.submit(create);
+            var b = pool.submit(create);
+            var topic = a.get(15, TimeUnit.SECONDS);
+            assertThat(b.get(15, TimeUnit.SECONDS)).isEqualTo(topic);
+            var edits = new ArrayList<java.util.concurrent.Future<Integer>>();
+            for (var name : List.of("A", "B")) {
+                edits.add(pool.submit(() -> {
+                    ready.await(10, TimeUnit.SECONDS);
+                    return request(owner, patch(TOPIC, topic), json.createObjectNode()
+                            .put("expectedVersion", 1).put("name", name)).getResponse().getStatus();
+                }));
+            }
+            assertThat(List.of(edits.get(0).get(15, TimeUnit.SECONDS), edits.get(1).get(15, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder(200, 409);
+            assertThat(body(request(owner, get(TOPIC, topic), null), 200).path("version").asInt()).isEqualTo(2);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test void topicCaseCollisionIsAtomicAndPickerUsesLiteralBoundedPrefix() throws Exception {
+        var owner = author("TAG_READ", "TAG_CREATE", "TAG_UPDATE");
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var ready = new CyclicBarrier(2);
+            var tasks = new ArrayList<java.util.concurrent.Future<Integer>>();
+            for (var name : List.of("  ÉCOLE ", "école")) {
+                tasks.add(pool.submit(() -> {
+                    ready.await(10, TimeUnit.SECONDS);
+                    return request(owner, post(TOPICS), newTopic(name)).getResponse().getStatus();
+                }));
+            }
+            assertThat(List.of(tasks.get(0).get(15, TimeUnit.SECONDS), tasks.get(1).get(15, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder(201, 409);
+        } finally {
+            pool.shutdownNow();
+        }
+        createTopic(owner, newTopic("École_1"));
+        var last = createTopic(owner, newTopic("École_2"));
+        var page = body(request(owner, get(TOPICS).param("scope", "PERSONAL_AUTHOR")
+                .param("prefix", "éCOLe_").param("page", "1").param("size", "1"), null), 200);
+        assertThat(uuid(page.at("/items/0"), "topicId")).isEqualTo(last);
+        assertThat(page.toString()).doesNotContain(owner.id().toString());
+        expect(request(owner, get(TOPICS).param("scope", "PERSONAL_AUTHOR").param("size", "101"), null), 400);
+        expect(request(owner, get(TOPICS).param("scope", "PERSONAL_AUTHOR").param("scopeId", owner.id().toString()), null), 400);
+        expect(request(owner, get(TOPICS).param("scope", "GROUP"), null), 400);
+        expect(request(owner, post(TOPICS), newTopic("test").put("scope", 0)), 400);
+        expect(request(owner, post(TOPICS), newTopic("test").put("name", 1)), 400);
+        expect(request(null, get(TOPICS).param("scope", "PERSONAL_AUTHOR"), null), 401);
+    }
+
+    @Test void topicScenarioReusesFrozenQuestionWithoutDisclosingPrivateCatalogueMetadata() throws Exception {
+        var teacher = author("QUIZ_UPDATE", "QUESTION_UPDATE", "TAG_READ", "TAG_CREATE", "TAG_DELETE");
+        var draft = draft(teacher, 3, QuestionType.MCQ_SINGLE);
+        var topic = createTopic(teacher, newTopic("Private geography"));
+        expect(request(teacher, put(QUESTION_TOPICS, draft.questions().get(0)), topicSet(List.of(), topic)), 200);
+        var flat = publishBody(teacher, draft.id(), UUID.randomUUID(), 0, draft.questions());
+        var command = scenarioCommand(flat);
+        expect(request(teacher, post(TOPIC + "/retire", topic), json.createObjectNode().put("expectedVersion", 1)), 200);
+        var published = body(request(teacher, post(SCENARIOS, draft.id()), command), 200);
+        var revision = uuid(published, "revisionId");
+        var replay = body(request(teacher, post(SCENARIOS, draft.id()), command), 200);
+        assertThat(uuid(replay, "revisionId")).isEqualTo(revision);
+        assertThat(replay.path("replayed").asBoolean()).isTrue();
+        var start = json.createObjectNode();
+        start.putArray("steps");
+        assertThat(scenarioPreview(teacher, draft.id(), revision, start).toString())
+                .doesNotContain(topic.toString(), "Private geography");
+        assertThat(sql.queryForObject("""
+                SELECT q.topic_ids_v1 FROM question_revisions q JOIN quiz_revision_items i ON i.question_revision_id=q.id
+                WHERE i.quiz_revision_id=UUID_TO_BIN(?) AND q.id=UUID_TO_BIN(?)
+                """, String.class, revision.toString(), flat.at("/questionRevisionIds/0").asText())).contains(topic.toString());
+    }
+
+    @Test void topicContractsAreNamedAndDiscoverableInOnlyTheirOwningGroups() throws Exception {
+        var summary = body(request(null, get("/api/v1/api-summary"), null), 200);
+        assertThat(summary.toString()).contains("/v3/api-docs/quizzes", "/v3/api-docs/questions");
+        for (String group : List.of("", "/quizzes", "/questions")) {
+            var spec = body(request(null, get("/v3/api-docs" + group), null), 200);
+            var paths = spec.path("paths");
+            assertThat(paths.has(QUESTION_TOPICS)).isEqualTo(!group.equals("/quizzes"));
+            assertThat(paths.has(TOPICS)).isEqualTo(!group.equals("/questions"));
+            for (String path : List.of(TOPICS, TOPIC, TOPIC + "/retire", QUESTION_TOPICS)) {
+                if (!paths.has(path)) continue;
+                for (var operation : paths.path(path)) {
+                    assertThat(operation.path("security").toString()).contains("bearerAuth");
+                    for (String status : List.of("400", "401", "404", "409", "503"))
+                        assertThat(operation.at("/responses/" + status + "/content/application~1problem+json/schema/$ref")
+                                .asText()).endsWith("/ProblemDetail");
+                }
+            }
+            if (!group.equals("/questions")) {
+                assertThat(paths.path(TOPICS).path("post").toString()).contains("CreateTopicRequest", "CreatedTopic", "201");
+                assertThat(paths.path(TOPICS).path("get").toString()).contains("TopicPage", "prefix", "size", "page");
+                assertThat(paths.path(TOPIC).path("patch").toString()).contains("RenameTopicRequest", "TopicResponse");
+                assertThat(paths.path(TOPIC + "/retire").path("post").toString()).contains("RetireTopicRequest");
+            }
+            if (!group.equals("/quizzes"))
+                assertThat(paths.path(QUESTION_TOPICS).path("put").toString())
+                        .contains("ReplaceQuestionTopicsRequest", "QuestionTopicsResponse");
+        }
     }
 
     @Test
@@ -8235,6 +8505,8 @@ class QuizPublicationHttpMySqlIntegrationTest {
 
     @TestConfiguration(proxyBeanMethods = false)
     static class Config {
+        @Bean TopicGrants topicGrants() { return new TopicGrants(); }
+
         @Bean AccommodationRetentionFixture retentionInstallation(JdbcTemplate sql) {
             return new AccommodationRetentionFixture(SCENARIO_INSTALLATION, CLOCK, sql);
         }

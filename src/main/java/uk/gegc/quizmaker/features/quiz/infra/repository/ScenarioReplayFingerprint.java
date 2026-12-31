@@ -36,7 +36,8 @@ final class ScenarioReplayFingerprint {
     private static void write(QuizRevision revision, DataOutputStream out) throws IOException {
         // Graphs published before exact difficulty retain their original encoding.
         boolean versionedDifficulty = revision.items().stream().anyMatch(item -> item.question().difficultyLevel() != null);
-        out.writeInt(versionedDifficulty ? 2 : 1);
+        boolean topics = revision.items().stream().anyMatch(item -> !item.question().topicIds().isEmpty());
+        out.writeInt(topics ? 3 : versionedDifficulty ? 2 : 1);
         id(out, revision.id());
         id(out, revision.quizId());
         id(out, revision.ownerId());
@@ -51,7 +52,13 @@ final class ScenarioReplayFingerprint {
             out.writeInt(item.authoredPosition());
             var question = item.question();
             id(out, question.id());
-            if (questions.add(question.id())) question(out, question, versionedDifficulty);
+            if (questions.add(question.id())) {
+                question(out, question, topics || versionedDifficulty);
+                if (topics) {
+                    out.writeInt(question.topicIds().size());
+                    for (UUID topic : question.topicIds().stream().sorted().toList()) id(out, topic);
+                }
+            }
         }
 
         var graph = revision.scenarioGraph();

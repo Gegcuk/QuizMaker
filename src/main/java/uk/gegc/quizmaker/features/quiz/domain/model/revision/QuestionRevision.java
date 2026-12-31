@@ -8,6 +8,7 @@ import java.time.Instant;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 /** Immutable content, independent of the mutable authoring Question entity and grading registry. */
@@ -15,7 +16,7 @@ public record QuestionRevision(
         UUID id, UUID questionId, int schemaVersion, QuestionType type, Difficulty difficulty,
         String questionText, String content, String hint, String explanation,
         String attachmentUrl, UUID attachmentAssetId, Instant createdAt, List<Option> options,
-        DifficultyLevel difficultyLevel
+        DifficultyLevel difficultyLevel, Set<UUID> topicIds
 ) {
     public static final int ROUTING_CHOICE_FORMAT = 2;
 
@@ -26,7 +27,16 @@ public record QuestionRevision(
                 attachmentUrl, attachmentAssetId, createdAt, options, null);
     }
 
+    public QuestionRevision(UUID id, UUID questionId, int schemaVersion, QuestionType type, Difficulty difficulty,
+                            String questionText, String content, String hint, String explanation, String attachmentUrl,
+                            UUID attachmentAssetId, Instant createdAt, List<Option> options, DifficultyLevel difficultyLevel) {
+        this(id, questionId, schemaVersion, type, difficulty, questionText, content, hint, explanation, attachmentUrl,
+                attachmentAssetId, createdAt, options, difficultyLevel, Set.of());
+    }
+
     public QuestionRevision {
+        RevisionValues.require(topicIds != null && topicIds.size() <= 50 && topicIds.stream().noneMatch(java.util.Objects::isNull));
+        topicIds = Set.copyOf(topicIds);
         RevisionValues.require(id != null && questionId != null && type != null && difficulty != null);
         RevisionValues.require(difficultyLevel == null || difficultyLevel.legacyProjection() == difficulty);
         if (schemaVersion == ROUTING_CHOICE_FORMAT) {

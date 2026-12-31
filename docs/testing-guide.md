@@ -592,6 +592,33 @@ bounded when the quiz grows. The flag tests cover controller-compatible values a
 HTTP test verifies the same policy-version error for equivalent path spellings. The
 OpenAPI check covers the full specification and both operation groups.
 
+## Scoped question topics (#799)
+
+Use the isolated MySQL test environment and Java 17. The focused selectors are
+`TopicTagTest`, `QuizPublicationHttpMySqlIntegrationTest#topic*`,
+`AttemptStartMySqlIntegrationTest#topic*+stratifiedStart*` and
+`QuizPublicationMySqlIntegrationTest#bulkQuestionUpdatesCommit*`.
+The publication fixture seeds a global tag before V236 and verifies the aggregate
+unknown-owner inventory and zero inferred topics. The HTTP tests exercise the real
+security filter, both grouped OpenAPI documents and discovery.
+
+- **TAGS-01** checks retirement, retained and removed bindings, version conflicts,
+  immutable IDs and publication rollback. A failing insert after removal must leave
+  the previous bindings intact. A retry of a committed command has one effect.
+- **TAGS-02** checks personal ownership and separate use and management grants.
+  An installation fixture authorizes exact group or organization scopes. Losing
+  membership prevents further reads, writes and publication. Concurrent creates
+  collide on the normalized key or resolve the same receipt. Concurrent edits with
+  one expected version produce one winner.
+- **TAGS-03** publishes ten questions and eleven links through one relationship
+  query for the batch. A real stratified start fills two five-place quotas. Remove
+  draft bindings, rename and archive catalogue entries, reload the persisted form
+  and replay with a selector that fails if called. The original allocation remains
+  intact and participant output omits the topic IDs.
+
+Run the local collection folders 21, 22, 36 and 61 against the candidate build for
+compatibility with publication, ownership, bulk updates and versioned difficulty.
+
 ## Stratified question selection (#604)
 
 ```sh

@@ -20,6 +20,7 @@ import org.springframework.transaction.annotation.Transactional;
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
 import uk.gegc.quizmaker.features.question.domain.model.DifficultyLevel;
 import uk.gegc.quizmaker.features.question.infra.mapping.JdbcDifficultyLevel;
+import uk.gegc.quizmaker.features.question.infra.mapping.JdbcTopicIds;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizPublication.AuthorQuestion;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.CaseContent;
@@ -71,13 +72,15 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
             VALUES (:id, :questionId, :version, :type, :difficulty, :text, :content,
                     :hint, :explanation, :url, :assetId, :created)
             """;
-    private static final String INSERT_QUESTION = """
+    private static final String VERSIONED_QUESTION = """
             INSERT INTO question_revisions
             (id, question_id, schema_version, question_type, difficulty, difficulty_scale_version, difficulty_grade, question_text, content,
-             hint, explanation, attachment_url, attachment_asset_id, created_at)
+             hint, explanation, attachment_url, attachment_asset_id, created_at%s)
             VALUES (:id, :questionId, :version, :type, :difficulty, :difficultyScale, :difficultyGrade, :text, :content,
-                    :hint, :explanation, :url, :assetId, :created)
+                    :hint, :explanation, :url, :assetId, :created%s)
             """;
+    private static final String INSERT_QUESTION = VERSIONED_QUESTION.formatted("", "");
+    private static final String INSERT_TOPIC_QUESTION = VERSIONED_QUESTION.formatted(", topic_ids_v1", ", :topics");
     // Leave room for JDBC escaping and large question payloads in the wire packet.
     private static final long SCENARIO_QUESTION_BATCH_BYTES = 1024L * 1024;
     private static final String SCENARIO_QUESTION_ROW = """
@@ -196,6 +199,7 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
     }
 
     private static String questionInsert(List<QuestionRevision> questions) {
+        if (questions.stream().anyMatch(question -> !question.topicIds().isEmpty())) return INSERT_TOPIC_QUESTION;
         return questions.stream().anyMatch(question -> question.difficultyLevel() != null)
                 ? INSERT_QUESTION : INSERT_LEGACY_QUESTION;
     }
@@ -310,24 +314,25 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
             });
             var candidates = part.stream().filter(question -> !visible.contains(question.id())).toList();
             insertScenarioQuestionBatches(revisionId, candidates, inserted);
-            verifyScenarioDifficulty(part);
+            verifyScenarioMetadata(part);
         }
         pendingEvidence.addAll(inserted);
         return new ScenarioQuestionWrites(inserted, pendingEvidence);
     }
 
-    private void verifyScenarioDifficulty(List<QuestionRevision> candidates) {
-        var versioned = candidates.stream().filter(question -> question.difficultyLevel() != null)
+    private void verifyScenarioMetadata(List<QuestionRevision> candidates) {
+        var versioned = candidates.stream()
+                .filter(question -> question.difficultyLevel() != null || !question.topicIds().isEmpty())
                 .collect(java.util.stream.Collectors.toMap(QuestionRevision::id, question -> question));
         if (versioned.isEmpty()) return;
         var checked = jdbc.query("""
-                SELECT id,difficulty,difficulty_scale_version,difficulty_grade FROM question_revisions
+                SELECT id,difficulty,difficulty_scale_version,difficulty_grade,topic_ids_v1 FROM question_revisions
                 WHERE id IN (:ids) ORDER BY id FOR SHARE
                 """, Map.of("ids", binaryIds(List.copyOf(versioned.keySet()))), (row, index) -> {
             var question = versioned.get(uuid(row, "id"));
             var level = DifficultyLevel.stored(Difficulty.valueOf(row.getString("difficulty")),
                     row.getString("difficulty_scale_version"), row.getObject("difficulty_grade", Integer.class));
-            return question.difficultyLevel().equals(level);
+            return Objects.equals(question.difficultyLevel(), level) && question.topicIds().equals(JdbcTopicIds.read(row));
         });
         requireIdentical(checked.size() == versioned.size() && checked.stream().allMatch(Boolean::booleanValue));
     }
@@ -950,7 +955,7 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
                     QuestionType.valueOf(rs.getString("question_type")), difficulty,
                     rs.getString("question_text"), rs.getString("content"), rs.getString("hint"), rs.getString("explanation"),
                     rs.getString("attachment_url"), uuid(rs, "attachment_asset_id"), rs.getTimestamp("created_at").toInstant(), List.of(),
-                    JdbcDifficultyLevel.read(rs, difficulty));
+                    JdbcDifficultyLevel.read(rs, difficulty), JdbcTopicIds.read(rs));
         } catch (IllegalArgumentException exception) {
             throw new RevisionIntegrityException(RevisionIntegrityException.Reason.INVALID_STORED_REVISION);
         }
@@ -959,7 +964,7 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
     private static QuestionRevision withOptions(QuestionRevision question, List<QuestionRevision.Option> options) {
         return new QuestionRevision(question.id(), question.questionId(), question.schemaVersion(), question.type(),
                 question.difficulty(), question.questionText(), question.content(), question.hint(), question.explanation(),
-                question.attachmentUrl(), question.attachmentAssetId(), question.createdAt(), options, question.difficultyLevel());
+                question.attachmentUrl(), question.attachmentAssetId(), question.createdAt(), options, question.difficultyLevel(), question.topicIds());
     }
 
     private MapSqlParameterSource questionParameters(QuestionRevision question) {
@@ -968,6 +973,7 @@ public class JdbcQuizRevisionRepository implements QuizRevisionRepository, Learn
                 .addValue("type", question.type().name()).addValue("difficulty", question.difficulty().name())
                 .addValue("difficultyScale", question.difficultyLevel() == null ? null : question.difficultyLevel().scaleVersion())
                 .addValue("difficultyGrade", question.difficultyLevel() == null ? null : question.difficultyLevel().grade())
+                .addValue("topics", PrivateSqlText.of(JdbcTopicIds.encode(question.topicIds())))
                 .addValue("text", PrivateSqlText.of(question.questionText()))
                 .addValue("content", PrivateSqlText.of(question.content()))
                 .addValue("hint", PrivateSqlText.of(question.hint()))

@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.attempt.infra.repository;
 
 import uk.gegc.quizmaker.features.question.infra.mapping.JdbcDifficultyLevel;
+import uk.gegc.quizmaker.features.question.infra.mapping.JdbcTopicIds;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
@@ -169,7 +170,7 @@ public class JdbcAnswerDraftRepository implements AnswerDraftRepository, DraftCl
         var q = scope.question();
         return new Scope(new QuestionRevision(q.id(), q.questionId(), q.schemaVersion(), q.type(), q.difficulty(),
                 q.questionText(), q.content(), q.hint(), q.explanation(), q.attachmentUrl(), q.attachmentAssetId(),
-                q.createdAt(), options, q.difficultyLevel()), scope.binding());
+                q.createdAt(), options, q.difficultyLevel(), q.topicIds()), scope.binding());
     }
 
     @Override public Map<UUID, Long> draftVersions(UUID attemptId) {
@@ -340,7 +341,7 @@ public class JdbcAnswerDraftRepository implements AnswerDraftRepository, DraftCl
                 QuestionType.valueOf(r.getString("question_type")), difficulty,
                 r.getString("question_text"), r.getString("content"), r.getString("hint"), r.getString("explanation"),
                 r.getString("attachment_url"), uuid(r, "attachment_asset_id"), r.getTimestamp("created_at").toInstant(), options,
-                JdbcDifficultyLevel.read(r, difficulty));
+                JdbcDifficultyLevel.read(r, difficulty), JdbcTopicIds.read(r));
     }
     private static UUID uuid(ResultSet r, String name) throws SQLException {
         byte[] b = r.getBytes(name);

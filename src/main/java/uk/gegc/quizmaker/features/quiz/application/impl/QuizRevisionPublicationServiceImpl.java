@@ -18,6 +18,9 @@ import uk.gegc.quizmaker.features.quiz.domain.repository.QuizPublicationReposito
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRevisionRepository;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuestionSourceScopeRepository;
 import uk.gegc.quizmaker.features.quiz.infra.publication.PublicationContent;
+import uk.gegc.quizmaker.features.tag.application.TopicAccess;
+import uk.gegc.quizmaker.features.tag.application.TopicScopeAuthority;
+import uk.gegc.quizmaker.features.tag.domain.model.TopicTag;
 
 import java.time.Clock;
 import java.time.temporal.ChronoUnit;
@@ -38,6 +41,7 @@ public class QuizRevisionPublicationServiceImpl implements QuizRevisionPublicati
     private final QuestionSourceScopeRepository questionSources;
     private final RetainedImageService images;
     private final PublicationContent content;
+    private final List<TopicScopeAuthority> topicAuthorities;
     private final Clock clock;
     private final MeterRegistry metrics;
     private final TransactionTemplate transaction;
@@ -46,7 +50,9 @@ public class QuizRevisionPublicationServiceImpl implements QuizRevisionPublicati
     public QuizRevisionPublicationServiceImpl(QuizPublicationRepository repository, QuizRevisionRepository revisions,
                                              RetainedImageService images, PublicationContent content, Clock clock,
                                              MeterRegistry metrics, PlatformTransactionManager manager,
-                                             QuestionSourceScopeRepository questionSources) {
+                                             QuestionSourceScopeRepository questionSources,
+                                             List<TopicScopeAuthority> topicAuthorities) {
+        this.topicAuthorities = List.copyOf(topicAuthorities);
         this.repository = repository; this.revisions = revisions; this.images = images;
         this.content = content; this.clock = clock; this.metrics = metrics;
         this.questionSources = questionSources;
@@ -74,6 +80,9 @@ public class QuizRevisionPublicationServiceImpl implements QuizRevisionPublicati
             var byId = questions.stream().collect(Collectors.toMap(Question::id, q -> q));
             require(byId.size() == questions.size() && byId.keySet().equals(new HashSet<>(command.questionOrder())), INVALID_CONTENT);
             requireQuestionSources(questionSources, actor, command.questionOrder());
+            var topicScopes = questions.stream().flatMap(q -> q.topics().stream())
+                    .map(TopicTag.Reference::scope).collect(Collectors.toSet());
+            require(TopicAccess.allowed(actor, topicScopes, TopicTag.Action.USE, topicAuthorities), UNAVAILABLE);
             var ordered = command.questionOrder().stream().map(byId::get).toList();
             var requested = content.references(ordered);
             Map<UUID, Map<UUID, RetainedImageService.ImageReference>> retained;

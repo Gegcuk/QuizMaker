@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.quiz.domain.model.revision;
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
 import uk.gegc.quizmaker.features.question.domain.model.DifficultyLevel;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
+import uk.gegc.quizmaker.features.tag.domain.model.TopicTag;
 import java.time.Instant;
 import java.util.*;
 import static uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationException.Reason.*;
@@ -61,7 +62,12 @@ public final class QuizPublication {
     public record Draft(UUID id, UUID ownerId, String title, String description, String visibility, int estimatedMinutes) { }
     public record Question(UUID id, QuestionType type, Difficulty difficulty, String text, String content,
                            String hint, String explanation, String attachmentUrl, UUID attachmentAssetId,
-                           DifficultyLevel difficultyLevel) {
+                           DifficultyLevel difficultyLevel, List<TopicTag.Reference> topics) {
+        public Question { topics = List.copyOf(topics); }
+        public Question(UUID id, QuestionType type, Difficulty difficulty, String text, String content, String hint,
+                        String explanation, String attachmentUrl, UUID attachmentAssetId, DifficultyLevel difficultyLevel) {
+            this(id, type, difficulty, text, content, hint, explanation, attachmentUrl, attachmentAssetId, difficultyLevel, List.of());
+        }
         public Question(UUID id, QuestionType type, Difficulty difficulty, String text, String content, String hint,
                         String explanation, String attachmentUrl, UUID attachmentAssetId) {
             this(id, type, difficulty, text, content, hint, explanation, attachmentUrl, attachmentAssetId, null);

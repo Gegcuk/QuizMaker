@@ -353,6 +353,17 @@ class QuizPublicationMySqlIntegrationTest {
         org.flywaydb.core.Flyway.configure().dataSource(source).table("flyway_live_audit_fixture")
                 .baselineOnMigrate(true).baselineVersion("176").target("177").load().migrate();
         installLiveRecoveryStorage(source);
+        var legacy = new JdbcTemplate(source);
+        legacy.update("INSERT INTO tags(tag_id,tag_name) VALUES(UUID_TO_BIN(UUID()),'Legacy global')");
+        long count = legacy.queryForObject("SELECT COUNT(*) FROM tags", Long.class);
+        org.flywaydb.core.Flyway.configure().dataSource(source).table("flyway_question_topics_fixture")
+                .baselineOnMigrate(true).baselineVersion("235").target("236").load().migrate();
+        assertThat(legacy.queryForObject("""
+                SELECT tag_count FROM topic_legacy_inventory
+                WHERE classification='LEGACY_GLOBAL_UNKNOWN_OWNER' AND backfilled_count=0
+                """, Long.class)).isEqualTo(count);
+        assertThat(legacy.queryForObject("SELECT COUNT(*) FROM tags", Long.class)).isEqualTo(count);
+        assertThat(legacy.queryForObject("SELECT COUNT(*) FROM topic_tags", Long.class)).isZero();
         // Apply the current question and form migrations without altering the historical Live migration track.
         org.flywaydb.core.Flyway.configure().dataSource(source).table("flyway_question_difficulty_fixture")
                 .baselineOnMigrate(true).baselineVersion("204").target("209").load().migrate();
@@ -10773,7 +10784,7 @@ class QuizPublicationMySqlIntegrationTest {
     private QuizRevisionPublicationService restarted() {
         var named = new NamedParameterJdbcTemplate(dataSource);
         return new QuizRevisionPublicationServiceImpl(new JdbcQuizPublicationRepository(named), new JdbcQuizRevisionRepository(named),
-                images, content, clock, metrics, transactions, new JdbcQuestionSourceScopeRepository(named));
+                images, content, clock, metrics, transactions, new JdbcQuestionSourceScopeRepository(named), List.of());
     }
     private List<Object> race(Command a, Command b) throws Exception {
         faults.contenders = new CyclicBarrier(2); var pool = Executors.newFixedThreadPool(2);
