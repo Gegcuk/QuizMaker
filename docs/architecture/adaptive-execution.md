@@ -1,4 +1,4 @@
-# Adaptive execution v1
+# Adaptive execution
 
 Anna has 20 mathematics questions. One permitted route can use only six of them.
 Ivan could finish after five answers with four correct. With three correct he
@@ -10,7 +10,9 @@ allowance until a valid start commits.
 This is the [#685 decision contract](https://github.com/Gegcuk/QuizMaker/issues/685)
 for [Adaptive delivery](https://github.com/Gegcuk/QuizMaker/issues/484) under
 [#472](https://github.com/Gegcuk/QuizMaker/issues/472). The [executable examples](#executable-examples)
-describe the expected outcomes. They leave the application, public API and data unchanged.
+describe the expected outcomes. [#693](https://github.com/Gegcuk/QuizMaker/issues/693)
+adds the author operations and exact form binding described below. Participant
+delivery, award of points and result disclosure remain disabled.
 
 ## Decision record
 
@@ -56,6 +58,96 @@ history, Learning schedules and external models. Unknown versions, missing
 facts, invalid combinations and inconsistent identities block the operation.
 Never substitute the latest revision or an implicit reserve.
 
+### Author configurations (#693)
+
+Both strategies use the exact published flat quiz revision. Supply a
+`configuration` with its integer `version` and `excludedQuestionRevisionIds`
+(an array of distinct question revision UUIDs, empty when none). One requirement
+contains a `topicId`, a numeric `difficulty` on `difficulty-scale/v1`, or both.
+Give `reserves` in priority order, using an empty array for no fallback. Each
+grade must be distinct from the requested grade and every other reserve.
+A topic-only requirement has no grade preference and accepts no reserves.
+
+**Version 1** requires `first`, `afterCorrect` and `afterIncorrect`, each with
+a topic and grade. The first applies to the initial question. The last accepted
+answer determines the next requirement. D25 applies unchanged.
+
+**Version 2** requires `staircase` instead. The teacher chooses an ordered list
+of 1–20 stages. Here is an example with a ten-answer limit on the first stage.
+
+```json
+{
+  "version": 2,
+  "excludedQuestionRevisionIds": [],
+  "staircase": {
+    "passingPoints": 30,
+    "stages": [
+      {"requirement":{"difficulty":2,"reserves":[]},"correctToAdvance":4,"answerLimit":10,"points":2},
+      {"requirement":{"difficulty":3,"reserves":[]},"correctToAdvance":4,"points":3},
+      {"requirement":{"difficulty":4,"reserves":[]},"points":5}
+    ]
+  }
+}
+```
+
+Each correct answer earns the stage's positive whole number of points,
+including on a reserve. A miss earns zero and leaves earlier successes intact.
+A stage may use a different topic, grade or both. Count all accepted answers
+on the current stage. Its optional `answerLimit` ranges from 1 to 20. Reaching
+`correctToAdvance` on the last allowed answer still promotes the learner.
+Start the next stage with zero local answers and hits. Otherwise exhausting
+the stage limit ends the test. Omit `correctToAdvance` on the final stage only.
+Its questions continue until a stop. No stage can require more successes
+than its limit and the earliest arrival at the last stage must fit within 20.
+
+The overall limit is **20 accepted answers**. After any answer the optional
+`stopAtPoints` ends the path at or above that total. Omitting it disables the
+score stop. Version 1's minimum and percentage do not apply to version 2.
+The optional `passingPoints` is independent. At any normal end, a total at or
+above the mark qualifies even on an intermediate stage. Omit the mark for
+points only, without pass/fail. Both thresholds use positive integer points.
+Reject an impossible pass mark, accounting for actual stop order and points
+earned on the crossing answer. Each attainable score is a prefix of the
+all-correct sequence because misses add no points and consume slots.
+
+In this example, three correct in ten ends the test with six points. A fourth
+success on question ten unlocks medium questions at eleven. Four easy and
+four medium successes earn 20 points. Two more successes earn 30. The test
+continues unless the teacher also sets a score stop or another limit applies.
+The best total is 80. With disjoint grades the bank needs 10 easy, 16 medium
+and 12 hard questions. Omitting the first limit increases easy supply to 20.
+
+### Coverage and binding
+
+The proof groups distinct source questions by the complete set of requested
+and reserve pools they can supply. An item in two pools counts once overall.
+Each branch consumes one unit shared by all its pools. Explore both outcomes
+and every tied membership class at the first nonempty grade. This covers
+any deterministic tie break within that grade without choosing item IDs.
+Memoize by progress and consumed classes still relevant to future requirements.
+A failed route reports its one-based position and requirement. If 100,000
+memoized states are reached before the proof can finish, report an unavailable
+check (503) and keep the previous publication. Neither outcome grants admission.
+
+V238 stores the canonical definition and publisher in `quiz_adaptive_configurations`,
+a per-quiz, per-author command receipt in `quiz_adaptive_receipts` and the exact
+revision and configuration of a new form in `attempt_adaptive_configurations`.
+The SHA-256 fingerprint binds revision identity, versioned evidence, strategy
+ties, ordered fallback, thresholds, stage order and sorted exclusions. Identical
+definitions converge under the quiz lock. No active pointer, automatic upgrade
+or backfill is inferred. Existing forms have no binding. Wrong scope, changed
+hash, missing required evidence and unknown versions fail closed.
+
+`AdaptiveFormService.create` joins the admission owner's writable
+`READ_COMMITTED` transaction. The owner authorizes the subject and locks the
+applicable allowance and eligibility evidence. The service checks the current
+quiz publication and exact question contracts, reruns coverage with the locked
+exclusions, then writes an empty progressive form and its binding atomically.
+Missing dynamic evidence is an error. Propagate failure to roll back the whole
+start. For replay or historical reads use the committed form's binding, even after
+republishing. A participant start, first append, grading and technical cancellation
+still require the consumers in the delivery table.
+
 ### One decision, one delivery
 
 The [current selection strategies](../../src/main/java/uk/gegc/quizmaker/features/attempt/domain/model/selection/QuestionSelection.java)
@@ -64,7 +156,7 @@ validates a proposed suffix and replay metadata. Its
 [branching consumer](../../src/main/java/uk/gegc/quizmaker/features/attempt/application/impl/BranchingAttemptServiceImpl.java)
 follows authored edges. Neither chooses the next Adaptive question.
 
-- Count each accepted answer once. From answer five onward, stop when
+- Count each accepted answer once. In version 1, from answer five onward, stop when
   normalized correctness reaches **80% or higher**. Stop at item 20
   even below mastery. The first stop ends the path. Reject any history
   with a later answer, even if that answer lowers the running percentage.
@@ -122,14 +214,31 @@ events per page. A missing scope, ambiguous grant or unavailable mandatory audit
 prevents disclosure. [#627](https://github.com/Gegcuk/QuizMaker/issues/627)
 owns the operator HTTP boundary. A trace read grants no recovery command.
 
-## Future HTTP contracts
+## HTTP contracts
 
-These are candidate operation and schema names for the responsible implementation
-issues. Follow the existing [OpenAPI groups](../../src/main/java/uk/gegc/quizmaker/shared/config/OpenApiGroupConfig.java).
-Keep each operation in one group and verify the full schema and `/api/v1/api-summary`
-when exposed.
+Discover the two author operations through `/api/v1/api-summary` and
+`/v3/api-docs/quizzes`. Both accept JSON with `quizRevisionId`,
+`quizPublicationVersion` and `configuration`. Responses are non-cacheable.
 
-| Group and operation | Proposed contract | Authority and limits |
+- `POST /api/v1/quizzes/{quizId}/publications/adaptive/preview` returns 200
+  even for insufficient coverage. Compare optional `previousFingerprint` with
+  the result. `stale` also flags a superseded revision or publication version.
+  `requiredMinimum` and `maximumItems` bound normal path lengths. Group counts
+  can overlap. A gap identifies one blocked continuation.
+- `POST /api/v1/quizzes/{quizId}/publications/adaptive` also requires
+  `commandId` and the preview's `expectedFingerprint`. A new command verifies
+  the current publication, coverage and contract bindings in one transaction.
+  An insufficient route returns 422 with `QUIZ_PUBLICATION_ADAPTIVE_INSUFFICIENT`
+  and `gap`. Exact replay rechecks current authority and returns 200 with the
+  same configuration ID and `replayed: true`. Reusing the key with different
+  inputs or publishing a stale preview returns 409.
+
+Topic use requires `TAG_READ` or `TAG_ADMIN` and personal ownership or a
+current grant for every shared scope. Retired topics cannot enter a fresh
+configuration. Existing web and iOS flows are unchanged. The participant
+operations below remain proposed.
+
+| Group and operation | Contract | Authority and limits |
 | --- | --- | --- |
 | `quizzes` · `previewAdaptiveCoverage` | `AdaptiveCoverageRequest` → `AdaptiveCoverage` | Read-only, one authorized revision and configuration. Only configured topic and difficulty groupings. No candidate list, arbitrary filters or pagination over questions. |
 | `quizzes` · `publishAdaptiveConfiguration` | `PublishAdaptiveConfigurationRequest` → `PublishedAdaptiveConfiguration` | Current publication and source authority. Validate draft revision, command identity, configuration version and full sufficiency together. |
@@ -253,6 +362,22 @@ versions and holds. Reconcile eligible erasure and restore before serving.
 [Trace and command receipts](retention-and-erasure.md#technical-evidence) have
 separate 90-day and 30-day windows after terminal state. Expiring a receipt
 cannot remove domain uniqueness or authorize a new item.
+
+Apply V238 with a migration account that can create triggers before enabling
+author traffic to these endpoints. Route both operations to compatible nodes
+together. On a partial rollout, stop new publications, preserve all three
+tables and deploy a compatible reader or forward migration. Never edit an
+existing definition to repair a failed publication. Reconcile an uncertain
+commit using the same actor, command and body. Missing support for a strategy
+version cannot fall back to a different one.
+
+The quiz publication operator can inspect `quiz.adaptive.configuration`
+by operation, version and outcome for request counts and latency. Investigate
+any invalid retained revision against the binding and deployment versions.
+A proof budget failure is distinct from inadequate stock. For repeated
+storage failures, check migration state and database availability before
+retrying. There is no asynchronous author queue or delivery lag in this
+boundary. Treat the command receipt as protected evidence.
 
 Keep Adaptive disabled until #694 proves the supported configuration across
 all readers and writers. Under partial deployment or rollback, stop new admissions

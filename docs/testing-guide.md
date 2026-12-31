@@ -592,6 +592,32 @@ bounded when the quiz grows. The flag tests cover controller-compatible values a
 HTTP test verifies the same policy-version error for equivalent path spellings. The
 OpenAPI check covers the full specification and both operation groups.
 
+## Adaptive publication and coverage (#693)
+
+Use `AdaptiveCoverageTest` and `QuizPublicationHttpMySqlIntegrationTest#adaptive*`
+with JDK 17 and the isolated MySQL fixture. Run the
+[executable examples](architecture/adaptive-execution.md#executable-examples)
+and the four-worker verification gate. Postman folders 21, 22 and 61 cover
+the underlying revision publication, access and difficulty contracts.
+
+The pure checks exercise every continuation through the first possible stop
+and the longest route. They cover multi-topic overlap, repeated sources,
+ordered reserves, the version 1 mastery boundary and the version 2 stage limits,
+points, optional result threshold and impossible passes. The HTTP fixture
+checks both OpenAPI documents, discovery, authorization after revocation,
+strict payloads, stale previews, concurrent publication, command conflicts,
+rollback and lost acknowledgements. It measures the revision read on the
+same JDBC connection for six and twenty questions using MySQL statement
+and row counters. Both fixtures require three SELECTs for the revision root,
+question rows and options. The configuration and receipt lookups use indexed keys.
+
+The populated V237 fixture copies the existing publication and form table
+definitions before applying V238. Confirm neither acquires an inferred binding.
+The admission test uses a transactional eligibility and allowance fixture,
+observes a real lock wait and verifies rollback and historical resolution.
+Participant delivery and technical cancellation require the integration
+tests listed in the [delivery matrix](architecture/adaptive-execution.md#delivery-and-verification).
+
 ## Scoped question topics (#799)
 
 Use the isolated MySQL test environment and Java 17. The focused selectors are
