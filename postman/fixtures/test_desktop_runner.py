@@ -19,7 +19,7 @@ class DesktopTests(unittest.TestCase):
         numbers, folders = suite.plan('regression', None)
         exported, version = collection.build(numbers, folders)
         self.assertEqual([f['name'][:2] for f in exported['item']], numbers)
-        self.assertEqual(len(numbers), 43)
+        self.assertEqual(len(numbers), 44)
         total = 0
         for n, folder in zip(numbers, exported['item'], strict=True):
             requests = list(suite.items(folder))
@@ -36,7 +36,7 @@ class DesktopTests(unittest.TestCase):
                 self.assertTrue(generated['protocolProfileBehavior']['disableCookies'])
                 self.assertFalse(generated['protocolProfileBehavior']['followRedirects'])
             total += len(source)
-        self.assertEqual(total, 975)
+        self.assertEqual(total, 1087)
         output = json.dumps(exported)
         self.assertNotIn('pm.iterationData.get(', output)
         self.assertNotIn('pm.environment.get(', output)

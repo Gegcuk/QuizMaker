@@ -592,6 +592,50 @@ bounded when the quiz grows. The flag tests cover controller-compatible values a
 HTTP test verifies the same policy-version error for equivalent path spellings. The
 OpenAPI check covers the full specification and both operation groups.
 
+## Adaptive publication and coverage (#693)
+
+Use `AdaptiveCoverageTest`, `PublishedFamilyContractsMySqlIntegrationTest` and
+`QuizPublicationHttpMySqlIntegrationTest#adaptive*` with JDK 17 and the isolated
+MySQL fixture. Run the
+[executable examples](architecture/adaptive-execution.md#executable-examples)
+and the four-worker verification gate. [Postman folder 70](../postman/README.md#adaptive-quiz-publication-693)
+checks both Adaptive author operations, including the three-stage banks,
+replay, stale previews, foreign authors and retirement. Run it with folder 11
+to include teacher role assignment and removal. Folders 21, 22 and 61 cover
+the underlying revision publication, access and difficulty contracts.
+
+The pure checks exercise every continuation through the first possible stop
+and the longest route. They cover multi-topic overlap, repeated sources,
+ordered reserves, the version 1 mastery boundary and the version 2 stage limits,
+points, optional result threshold and impossible passes. The HTTP fixture
+checks both OpenAPI documents, discovery, authorization after revocation,
+strict payloads, stale previews, concurrent publication, command conflicts,
+rollback and lost acknowledgements. It measures the revision read on the
+same JDBC connection for six and twenty questions using MySQL statement
+and row counters. Both fixtures require three SELECTs for the revision root,
+question rows and options. The configuration and receipt lookups use indexed keys.
+
+Measure contract binding separately on the first Adaptive publication through
+HTTP. For banks of six and twenty questions, MySQL Performance Schema must
+show equal SELECT counts and one multi-row INSERT per bank. A new command for
+the same configuration rechecks the exact bindings without inserting them
+again. Replaying the original command bypasses binding. The family tests
+inject failure after a batch write and force concurrent publishers to read
+the same missing bindings before either reserves the questions.
+
+Retire a topic on an excluded question and check that the five remaining
+questions are still eligible. A new requirement selecting that topic returns
+422. Revoking access blocks both preview and replay, even with the exclusion.
+Validate grade-only and topic-only counts and gaps against the full and
+`quizzes` OpenAPI 3.1 response schemas with the JSON Schema 2020-12 validator.
+
+The populated V237 fixture copies the existing publication and form table
+definitions before applying V238. Confirm neither acquires an inferred binding.
+The admission test uses a transactional eligibility and allowance fixture,
+observes a real lock wait and verifies rollback and historical resolution.
+Participant delivery and technical cancellation require the integration
+tests listed in the [delivery matrix](architecture/adaptive-execution.md#delivery-and-verification).
+
 ## Scoped question topics (#799)
 
 Use the isolated MySQL test environment and Java 17. The focused selectors are

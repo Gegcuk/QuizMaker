@@ -371,8 +371,6 @@ class PublishedFamilyContractsMySqlIntegrationTest {
         assertThat(multiple).isEqualTo(single).isLessThanOrEqualTo(5);
         report.publishEntry(Map.of("singleRevisionSelects", Integer.toString(single),
                 "fourRevisionSelects", Integer.toString(multiple)));
-        // The new binding operation reads through the same bulk snapshot repository. Its per-identity
-        // locks and inserts are deliberate persistence operations, not lazy relationship fetches.
     }
 
     @Test void partialExistingBindingCannotReplayAndReachedRepairRollsBack() {
@@ -790,8 +788,8 @@ class PublishedFamilyContractsMySqlIntegrationTest {
         volatile Runnable afterHint;
         Faults(JdbcTemplate sql) { this.sql = sql; }
         void reset() { failAfterInsert = false; reached.set(false); beforeScope = null; afterHint = null; }
-        @org.aspectj.lang.annotation.Around("execution(* uk.gegc.quizmaker.features.question.domain.repository.QuestionContractBindingRepository.insert(..))")
-        Object insert(org.aspectj.lang.ProceedingJoinPoint call) throws Throwable {
+        @org.aspectj.lang.annotation.Around("execution(* uk.gegc.quizmaker.features.question.domain.repository.QuestionContractBindingRepository.insertAll(..))")
+        Object insertAll(org.aspectj.lang.ProceedingJoinPoint call) throws Throwable {
             Object result = call.proceed();
             if (failAfterInsert) {
                 assertThat(sql.queryForObject("SELECT COUNT(*) FROM question_revision_contract_bindings", Integer.class)).isPositive();
@@ -802,11 +800,11 @@ class PublishedFamilyContractsMySqlIntegrationTest {
         @org.aspectj.lang.annotation.Around("execution(* uk.gegc.quizmaker.features.question.domain.repository.QuestionContractBindingRepository.findSnapshotBindings(..))")
         Object hint(org.aspectj.lang.ProceedingJoinPoint call) throws Throwable {
             Object result = call.proceed();
+            // Force both publishers to observe the miss before either reserves the write scope.
+            if (beforeScope != null) beforeScope.await(10, TimeUnit.SECONDS);
             if (afterHint != null) { reached.set(true); afterHint.run(); }
             return result;
         }
-        @org.aspectj.lang.annotation.Before("execution(* uk.gegc.quizmaker.features.question.application.QuestionRevisionContractService.declareScope(..))")
-        void scope() throws Exception { if (beforeScope != null) beforeScope.await(10, TimeUnit.SECONDS); }
     }
     static class MeasuredSource extends DelegatingDataSource {
         static final AtomicInteger reads = new AtomicInteger(); static volatile boolean enabled;

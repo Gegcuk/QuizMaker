@@ -176,7 +176,7 @@ def build(numbers, folders):
     collection = read(folders['00'][1])
     collection['info'].update(name='QuizMaker — Desktop Regression',
                               _postman_id='f67d20cf-4e59-49ea-b26f-29883ec823bc',
-                              description='Local only. Run suite.py prepare, start all 43 folders once, then suite.py finish.')
+                              description=f'Local only. Run suite.py prepare, start all {len(numbers)} folders once, then suite.py finish.')
     collection['event'] = [script('prerequest', GUARD.replace('@origin', ORIGIN))]
     collection['item'] = []
     version = hashlib.sha256(folders['00'][1].read_bytes() + FIXTURES.joinpath('desktop_collection.py').read_bytes()

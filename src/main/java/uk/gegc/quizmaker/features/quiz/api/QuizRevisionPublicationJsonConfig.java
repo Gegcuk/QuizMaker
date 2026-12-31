@@ -64,6 +64,8 @@ public class QuizRevisionPublicationJsonConfig implements WebMvcConfigurer {
         converters.add(0, new PublicationRequestConverter(scenarioMapper, validator, QuizScenarioAuthoringController.PublishRequest.class));
         converters.add(0, new PublicationRequestConverter(rubricMapper, validator, QuizScenarioAuthoringController.PreviewRequest.class));
         converters.add(0, new PublicationRequestConverter(strict, validator, CompletionActivityPublicationController.PublishRequest.class));
+        converters.add(0, new PublicationRequestConverter(rubricMapper, validator, AdaptivePublicationController.PreviewRequest.class));
+        converters.add(0, new PublicationRequestConverter(rubricMapper, validator, AdaptivePublicationController.PublishRequest.class));
     }
 
     private static final class PublicationRequestConverter extends MappingJackson2HttpMessageConverter {
