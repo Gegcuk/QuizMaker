@@ -594,8 +594,9 @@ OpenAPI check covers the full specification and both operation groups.
 
 ## Adaptive publication and coverage (#693)
 
-Use `AdaptiveCoverageTest` and `QuizPublicationHttpMySqlIntegrationTest#adaptive*`
-with JDK 17 and the isolated MySQL fixture. Run the
+Use `AdaptiveCoverageTest`, `PublishedFamilyContractsMySqlIntegrationTest` and
+`QuizPublicationHttpMySqlIntegrationTest#adaptive*` with JDK 17 and the isolated
+MySQL fixture. Run the
 [executable examples](architecture/adaptive-execution.md#executable-examples)
 and the four-worker verification gate. Postman folders 21, 22 and 61 cover
 the underlying revision publication, access and difficulty contracts.
@@ -610,6 +611,20 @@ rollback and lost acknowledgements. It measures the revision read on the
 same JDBC connection for six and twenty questions using MySQL statement
 and row counters. Both fixtures require three SELECTs for the revision root,
 question rows and options. The configuration and receipt lookups use indexed keys.
+
+Measure contract binding separately on the first Adaptive publication through
+HTTP. For banks of six and twenty questions, MySQL Performance Schema must
+show equal SELECT counts and one multi-row INSERT per bank. A new command for
+the same configuration rechecks the exact bindings without inserting them
+again. Replaying the original command bypasses binding. The family tests
+inject failure after a batch write and force concurrent publishers to read
+the same missing bindings before either reserves the questions.
+
+Retire a topic on an excluded question and check that the five remaining
+questions are still eligible. A new requirement selecting that topic returns
+422. Revoking access blocks both preview and replay, even with the exclusion.
+Validate grade-only and topic-only counts and gaps against the full and
+`quizzes` OpenAPI 3.1 response schemas with the JSON Schema 2020-12 validator.
 
 The populated V237 fixture copies the existing publication and form table
 definitions before applying V238. Confirm neither acquires an inferred binding.

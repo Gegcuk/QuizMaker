@@ -281,6 +281,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
         faults.sectionLostAcknowledgement = false;
         faults.adaptiveMode = null;
         faults.adaptiveReads = null;
+        faults.adaptiveBindings = null;
         faults.adaptiveReached = false;
         faults.activityStartMode = null;
         faults.activityAttemptWritten = null;
@@ -4030,17 +4031,129 @@ class QuizPublicationHttpMySqlIntegrationTest {
             var saved = body(publication, 200);
             assertThat(saved.path("fingerprint")).isEqualTo(preview.path("fingerprint"));
             assertThat(body(request(teacher, post(ADAPTIVE, quiz.id()), command), 200).path("replayed").asBoolean()).isTrue();
-            assertThat(sql.update("""
-                    DELETE rp FROM role_permissions rp JOIN user_roles ur ON rp.role_id=ur.role_id
-                    JOIN permissions p ON p.permission_id=rp.permission_id
-                    WHERE ur.user_id=UUID_TO_BIN(?) AND p.permission_name='TAG_READ'
-                    """, teacher.id().toString())).isOne();
+            revokeTopicRead(teacher);
             problem(request(teacher, post(COVERAGE, quiz.id()), input), 404, "UNAVAILABLE");
             problem(request(teacher, post(ADAPTIVE, quiz.id()), command), 404, "UNAVAILABLE");
         }
         assertThat(reads).hasSize(2);
         assertThat(reads.get(0).statements()).isEqualTo(3L).isEqualTo(reads.get(1).statements());
         assertThat(reads.get(1).rows()).isGreaterThan(reads.get(0).rows());
+    }
+
+    @Test void adaptiveRetirementPreservesFrozenTopicsButBlocksNewSelectionAndStillRequiresAccess() throws Exception {
+        var teacher = author("QUIZ_UPDATE", "QUESTION_UPDATE", "TAG_READ", "TAG_CREATE", "TAG_DELETE");
+        var quiz = draft(teacher, 6);
+        var topic = createTopic(teacher, newTopic("Extra geometry"));
+        expect(request(teacher, put(QUESTION_TOPICS, quiz.questions().get(0)), topicSet(List.of(), topic)), 200);
+        var flat = publishBody(teacher, quiz.id(), UUID.randomUUID(), 0, quiz.questions());
+        var excluded = adaptiveStages(flat, 5);
+        ((ObjectNode) excluded.path("configuration")).putArray("excludedQuestionRevisionIds")
+                .add(flat.at("/questionRevisionIds/0").asText());
+        var command = adaptiveCommand(teacher, quiz.id(), excluded);
+        var selected = adaptiveStages(flat, 1);
+        ((ObjectNode) selected.at("/configuration/staircase")).put("passingPoints", 2);
+        ((ObjectNode) selected.at("/configuration/staircase/stages/0/requirement")).put("topicId", topic.toString());
+        var historical = adaptiveCommand(teacher, quiz.id(), selected);
+        var saved = body(request(teacher, post(ADAPTIVE, quiz.id()), historical), 200);
+
+        expect(request(teacher, post(TOPIC + "/retire", topic), json.createObjectNode().put("expectedVersion", 1)), 200);
+        var preview = body(request(teacher, post(COVERAGE, quiz.id()), excluded), 200);
+        assertThat(preview.path("sufficient").asBoolean()).isTrue();
+        assertThat(preview.path("eligibleTotal").asInt()).isEqualTo(5);
+        assertThat(preview.path("fingerprint")).isEqualTo(command.path("expectedFingerprint"));
+        expect(request(teacher, post(ADAPTIVE, quiz.id()), command), 200);
+        var retained = body(request(teacher, post(COVERAGE, quiz.id()), adaptiveStages(flat, 6)), 200);
+        assertThat(retained.path("eligibleTotal").asInt()).isEqualTo(6);
+        problem(request(teacher, post(COVERAGE, quiz.id()), selected), 422, "INVALID_CONTENT");
+        problem(request(teacher, post(ADAPTIVE, quiz.id()),
+                historical.deepCopy().put("commandId", UUID.randomUUID().toString())), 422, "INVALID_CONTENT");
+        var replay = body(request(teacher, post(ADAPTIVE, quiz.id()), historical), 200);
+        assertThat(replay.path("configurationId")).isEqualTo(saved.path("configurationId"));
+        assertThat(replay.path("replayed").asBoolean()).isTrue();
+        revokeTopicRead(teacher);
+        problem(request(teacher, post(COVERAGE, quiz.id()), excluded), 404, "UNAVAILABLE");
+        problem(request(teacher, post(ADAPTIVE, quiz.id()), command), 404, "UNAVAILABLE");
+        assertThat(fresh(() -> count("quiz_adaptive_receipts", quiz.id()))).isEqualTo(2);
+    }
+
+    private void revokeTopicRead(Persona teacher) {
+        assertThat(sql.update("""
+                DELETE rp FROM role_permissions rp JOIN user_roles ur ON rp.role_id=ur.role_id
+                JOIN permissions p ON p.permission_id=rp.permission_id
+                WHERE ur.user_id=UUID_TO_BIN(?) AND p.permission_name='TAG_READ'
+                """, teacher.id().toString())).isOne();
+    }
+
+    @Test void adaptiveFirstPublicationBatchesContractWritesAndReusesTheExactSet(org.junit.jupiter.api.TestReporter report)
+            throws Exception {
+        var teacher = author("QUIZ_UPDATE");
+        var first = new ArrayList<BindingQueries>();
+        var existing = new ArrayList<BindingQueries>();
+        for (int size : List.of(6, 20)) {
+            var quiz = draft(teacher, size);
+            var flat = publishBody(teacher, quiz.id(), UUID.randomUUID(), 0, quiz.questions());
+            var command = adaptiveCommand(teacher, quiz.id(), adaptiveStages(flat, size));
+            faults.adaptiveBindings = new ArrayList<>();
+            var saved = body(request(teacher, post(ADAPTIVE, quiz.id()), command), 200);
+            var replay = body(request(teacher, post(ADAPTIVE, quiz.id()), command), 200);
+            assertThat(replay.path("replayed").asBoolean()).isTrue();
+            assertThat(faults.adaptiveBindings).hasSize(1);
+            var again = body(request(teacher, post(ADAPTIVE, quiz.id()),
+                    command.deepCopy().put("commandId", UUID.randomUUID().toString())), 200);
+            assertThat(again.path("configurationId")).isEqualTo(saved.path("configurationId"));
+            assertThat(faults.adaptiveBindings).hasSize(2);
+            first.add(faults.adaptiveBindings.get(0));
+            existing.add(faults.adaptiveBindings.get(1));
+            report.publishEntry("contractSqlFor" + size, faults.adaptiveBindings.toString());
+            faults.adaptiveBindings = null;
+            assertThat(fresh(() -> sql.queryForObject("""
+                    SELECT COUNT(*) FROM quiz_revision_items i JOIN question_revision_contract_bindings b
+                    ON b.question_revision_id=i.question_revision_id WHERE i.quiz_revision_id=UUID_TO_BIN(?)
+                    """, Integer.class, flat.path("quizRevisionId").asText()))).isEqualTo(size);
+        }
+        assertThat(first.get(1)).isEqualTo(first.get(0));
+        assertThat(first.get(0).selects()).isBetween(1L, 24L);
+        assertThat(first.get(0).inserts()).isOne();
+        assertThat(existing.get(1)).isEqualTo(existing.get(0));
+        assertThat(existing.get(0).selects()).isBetween(1L, first.get(0).selects());
+        assertThat(existing.get(0).inserts()).isZero();
+    }
+
+    @Test void adaptiveOpenApiAcceptsActualSingleDimensionCountsAndGaps() throws Exception {
+        var teacher = author("QUIZ_UPDATE", "TAG_CREATE", "TAG_READ", "QUESTION_UPDATE");
+        var quiz = draft(teacher, 3);
+        var topic = createTopic(teacher, newTopic("Geometry"));
+        for (var id : quiz.questions())
+            expect(request(teacher, put(QUESTION_TOPICS, id), topicSet(List.of(), topic)), 200);
+        var flat = publishBody(teacher, quiz.id(), UUID.randomUUID(), 0, quiz.questions());
+        var gradeOnly = adaptiveStages(flat, 4);
+        var topicOnly = gradeOnly.deepCopy();
+        var requirement = (ObjectNode) topicOnly.at("/configuration/staircase/stages/0/requirement");
+        requirement.remove("difficulty");
+        requirement.put("topicId", topic.toString());
+        var gradeGap = body(request(teacher, post(COVERAGE, quiz.id()), gradeOnly), 200);
+        var topicGap = body(request(teacher, post(COVERAGE, quiz.id()), topicOnly), 200);
+        var complete = body(request(teacher, post(COVERAGE, quiz.id()), adaptiveStages(flat, 3)), 200);
+        for (var pointer : List.of("/counts/0", "/gap")) {
+            assertThat(gradeGap.at(pointer + "/topicId").isNull()).isTrue();
+            assertThat(gradeGap.at(pointer + "/difficulty").asInt()).isEqualTo(2);
+            assertThat(topicGap.at(pointer + "/difficulty").isNull()).isTrue();
+            assertThat(topicGap.at(pointer + "/topicId").asText()).isEqualTo(topic.toString());
+        }
+        var registry = com.networknt.schema.SchemaRegistry.withDefaultDialect(com.networknt.schema.SpecificationVersion.DRAFT_2020_12);
+        for (var group : List.of("", "/quizzes")) {
+            var spec = body(request(null, get("/v3/api-docs" + group), null), 200);
+            var response = spec.path("paths").path(COVERAGE).at("/post/responses/200/content/application~1json/schema");
+            assertThat(response.path("$ref").asText()).endsWith("/AdaptiveCoverage");
+            ObjectNode root = response.deepCopy();
+            root.set("components", spec.path("components"));
+            var schema = registry.getSchema(root);
+            for (var preview : List.of(gradeGap, topicGap, complete))
+                assertThat(schema.validate(preview)).as("Adaptive preview in %s", group).isEmpty();
+            var invalid = gradeGap.deepCopy();
+            ((ObjectNode) invalid.path("gap")).put("difficulty", "invalid");
+            assertThat(schema.validate(invalid)).isNotEmpty();
+        }
     }
 
     @Test void adaptiveCommandsValidateStrictlyAndNeverLeakOtherAuthorsBanks() throws Exception {
@@ -9079,6 +9192,12 @@ class QuizPublicationHttpMySqlIntegrationTest {
         FaultMode adaptiveMode;
         boolean adaptiveReached;
         List<Wire> adaptiveReads;
+        List<BindingQueries> adaptiveBindings;
+
+        @Around("execution(* uk.gegc.quizmaker.features.question.application.PublishedQuestionContractService.bind(..))")
+        Object measureAdaptiveBindings(ProceedingJoinPoint point) throws Throwable {
+            return measureBindings(point, adaptiveBindings);
+        }
 
         @Around("execution(* uk.gegc.quizmaker.features.quiz.infra.repository.JdbcQuizRevisionRepository.findById(..))")
         Object measureAdaptiveSource(ProceedingJoinPoint point) throws Throwable {
@@ -9348,12 +9467,16 @@ class QuizPublicationHttpMySqlIntegrationTest {
 
         @Around("execution(* uk.gegc.quizmaker.features.question.application.QuestionRevisionContractService.bindPublication(..))")
         Object measureScenarioPublicationBindings(ProceedingJoinPoint call) throws Throwable {
-            if (scenarioBindingQueries == null) return call.proceed();
+            return measureBindings(call, scenarioBindingQueries);
+        }
+
+        private Object measureBindings(ProceedingJoinPoint call, List<BindingQueries> measurements) throws Throwable {
+            if (measurements == null) return call.proceed();
             long connection = sql.queryForObject("SELECT CONNECTION_ID()", Long.class);
             var observer = admin();
             var before = bindingQueries(observer, connection);
             var result = call.proceed();
-            scenarioBindingQueries.add(bindingQueries(observer, connection).since(before));
+            measurements.add(bindingQueries(observer, connection).since(before));
             return result;
         }
 

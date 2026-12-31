@@ -150,11 +150,13 @@ public class AdaptivePublicationController {
     }
 
     @Schema(name = "AdaptiveCoverageCount")
-    public record Count(UUID topicId, Integer difficulty, int eligible) {
+    public record Count(@Schema(types = {"string", "null"}, format = "uuid") UUID topicId,
+            @Schema(types = {"integer", "null"}, format = "int32") Integer difficulty, int eligible) {
         static Count from(AdaptiveCoverage.Count c) { return new Count(c.topicId(), c.difficulty(), c.eligible()); }
     }
-    @Schema(name = "AdaptiveCoverageGap")
-    public record Gap(int position, UUID topicId, Integer difficulty, List<Integer> reserves) {
+    @Schema(name = "AdaptiveCoverageGap", types = {"object", "null"})
+    public record Gap(int position, @Schema(types = {"string", "null"}, format = "uuid") UUID topicId,
+            @Schema(types = {"integer", "null"}, format = "int32") Integer difficulty, List<Integer> reserves) {
         static Gap from(AdaptiveCoverage.Gap g) {
             return g == null ? null : new Gap(g.position(), g.topicId(), g.difficulty(), g.reserves());
         }

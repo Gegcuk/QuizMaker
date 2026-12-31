@@ -10,13 +10,14 @@ import org.springframework.transaction.support.TransactionTemplate;
 import uk.gegc.quizmaker.features.question.application.PublishedQuestionContractService;
 import uk.gegc.quizmaker.features.question.application.QuestionRevisionContractService;
 import uk.gegc.quizmaker.features.question.application.QuestionContractRegistry;
-import uk.gegc.quizmaker.features.question.application.contract.v1.*;
+import uk.gegc.quizmaker.features.question.application.contract.v1.SupportedQuestionContracts;
 import uk.gegc.quizmaker.features.question.domain.model.contract.QuestionContractBinding;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ContractResolutionException;
-import uk.gegc.quizmaker.features.question.domain.model.contract.ContractScopeIntent;
 import uk.gegc.quizmaker.features.quiz.application.QuizRevisionPublicationService;
 
-import java.util.*;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.UUID;
 
 @Service
 public class PublishedQuestionContractServiceImpl implements PublishedQuestionContractService {
@@ -70,9 +71,7 @@ public class PublishedQuestionContractServiceImpl implements PublishedQuestionCo
             bindings.putIfAbsent(question.id(), binding);
         }
         var result = List.copyOf(bindings.values());
-        if (contracts.replayIfExact(revision.ownerId(), revision.id(), result)) return result;
-        contracts.declareScope(revision.ownerId(), Set.of(revision.id()), ContractScopeIntent.WRITE);
-        contracts.bind(revision.ownerId(), revision.id(), result);
+        contracts.bindPublication(revision.ownerId(), revision.id(), result);
         return result;
     }
 }

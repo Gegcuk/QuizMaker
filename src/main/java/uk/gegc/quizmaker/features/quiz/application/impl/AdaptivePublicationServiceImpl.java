@@ -121,12 +121,14 @@ public class AdaptivePublicationServiceImpl implements AdaptivePublicationServic
                 .orElseThrow(() -> new PublicationException(UNAVAILABLE));
         requireQuestionSources(sources, actor, revision.items().stream()
                 .map(i -> i.question().questionId()).distinct().toList());
-        var requested = new HashSet<>(draft.configuration().topics());
-        revision.items().forEach(item -> requested.addAll(item.question().topicIds()));
-        var tags = topics.lockTags(requested);
-        require(tags.size() == requested.size() && TopicAccess.allowed(actor,
+        var selected = draft.configuration().topics();
+        var referenced = new HashSet<>(selected);
+        revision.items().forEach(item -> referenced.addAll(item.question().topicIds()));
+        var tags = topics.lockTags(referenced);
+        require(tags.size() == referenced.size() && TopicAccess.allowed(actor,
                 tags.stream().map(TopicTag::scope).collect(Collectors.toSet()), TopicTag.Action.USE, authorities), UNAVAILABLE);
-        require(replay || tags.stream().noneMatch(TopicTag::retired), INVALID_CONTENT);
+        // Q13 preserves frozen bindings, including on excluded questions. Only new selections must be active.
+        require(replay || tags.stream().noneMatch(tag -> tag.retired() && selected.contains(tag.id())), INVALID_CONTENT);
         return revision;
     }
 

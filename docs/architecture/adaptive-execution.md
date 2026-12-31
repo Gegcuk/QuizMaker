@@ -234,9 +234,13 @@ Discover the two author operations through `/api/v1/api-summary` and
   inputs or publishing a stale preview returns 409.
 
 Topic use requires `TAG_READ` or `TAG_ADMIN` and personal ownership or a
-current grant for every shared scope. Retired topics cannot enter a fresh
-configuration. Existing web and iOS flows are unchanged. The participant
-operations below remain proposed.
+current grant for every shared scope. Check this for all captured topics,
+including those on excluded questions. Under [Q13](decision-register.md#quiz-certificate-batch-approved),
+retirement preserves frozen question bindings and authorized exact replays.
+It blocks selecting the retired topic as a requirement in a new configuration.
+In both `counts` and `gap`, a grade-only requirement returns `topicId: null`
+and a topic-only requirement returns `difficulty: null`. Existing web and iOS
+flows are unchanged. The participant operations below remain proposed.
 
 | Group and operation | Contract | Authority and limits |
 | --- | --- | --- |
