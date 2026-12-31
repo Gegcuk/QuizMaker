@@ -148,6 +148,36 @@ start. For replay or historical reads use the committed form's binding, even aft
 republishing. A participant start, first append, grading and technical cancellation
 still require the consumers in the delivery table.
 
+### Deterministic mastery selection (#569)
+
+[AdaptiveRulesV1](../../src/main/java/uk/gegc/quizmaker/features/attempt/domain/model/selection/AdaptiveRulesV1.java)
+implements the internal [AdaptiveStrategy](../../src/main/java/uk/gegc/quizmaker/features/attempt/domain/model/selection/AdaptiveStrategy.java)
+contract. The server supplies the bound configuration, the complete flat bank,
+the exact question revisions excluded at admission and the ordered accepted
+answers from this attempt. A valid staged configuration returns
+`UNSUPPORTED_STRATEGY_VERSION` before any v1 rule runs. It remains publishable.
+
+For `strategy-ties/v1`, take the lowest **authoredPosition** at the first
+eligible level. The source item ID identifies the occurrence to append.
+Projection from a revision keeps the earliest occurrence of each identical
+question revision. Reject duplicate candidates, conflicting revisions of one
+source, ambiguous positions and missing eligibility. A multi-topic question
+can be consumed only once across all pools.
+
+For example, Ivan has three correct answers out of five and just missed a
+question. Anna's `afterIncorrect` rule requests algebra at level 2 with reserves
+1 then 5. Between two eligible level 2 questions at positions 8 and 12, choose
+8 even if a reserve appears at position 0. With four correct out of five,
+stop without consulting a reserve. At 16 out of 20, the stop reason is mastery
+and the accepted response count also records the limit.
+
+The strategy checks each accepted position against the original supply and
+rules. It rejects a mismatched path or answers after the first stop. A fresh
+decision returns one selection, a normal stop or `NoEligibleItem`. The last
+blocks progress and grants no submission or cancellation. Keep the evidence
+private. This calculation cannot recover a committed command or authorize
+delivery. #571 owns the writer and must replay its saved result.
+
 ### One decision, one delivery
 
 The [current selection strategies](../../src/main/java/uk/gegc/quizmaker/features/attempt/domain/model/selection/QuestionSelection.java)
@@ -277,7 +307,7 @@ must exercise the production call chain without supplying the missing calls.
 | Owner | Evidence to carry forward |
 | --- | --- |
 | [#693](https://github.com/Gegcuk/QuizMaker/issues/693) · revision configuration | ADAPTIVE-01–04. Prove bounded coverage for every supported continuation. Test publication rollback, canonical replay, stale preview and validation with changed eligibility inputs. [Author preview](https://github.com/Gegcuk/QuizMaker-Frontend/issues/211) consumes only static coverage. |
-| [#569](https://github.com/Gegcuk/QuizMaker/issues/569) · pure strategy | ADAPTIVE-02, 03, 06. Golden cases for immutable inputs, order-independent ties, duplicate and unknown input rejection, threshold and hard limit. |
+| [#569](https://github.com/Gegcuk/QuizMaker/issues/569) · pure strategy | ADAPTIVE-02, 03, 06. [Strategy tests](../testing-guide.md#adaptive-mastery-selection-569) cover immutable inputs, order-independent ties, duplicate and unknown input rejection, threshold and hard limit. |
 | [#571](https://github.com/Gegcuk/QuizMaker/issues/571) · decision writer | ADAPTIVE-04–06. Use [append tests](../../src/test/java/uk/gegc/quizmaker/features/attempt/form/ProgressiveFormAppendPlannerTest.java) for identity checks. Prove reached-write rollback, independent forms, one concurrent winner, lost acknowledgement and restart with fresh MySQL reads. |
 | [#645](https://github.com/Gegcuk/QuizMaker/issues/645) · participant delivery | ADAPTIVE-05, 06. Exercise concurrent next commands, revoked replay, stop, denial and positive controls through MVC and grouped schemas. Inspect nested payloads and errors for leaks. |
 | [#1149](https://github.com/Gegcuk/QuizMaker/issues/1149) · attempt integration | ADAPTIVE-04–06. Connect the real start, response, progress, completion and release paths. Prove admission races, replay and rollback at the command boundaries. |

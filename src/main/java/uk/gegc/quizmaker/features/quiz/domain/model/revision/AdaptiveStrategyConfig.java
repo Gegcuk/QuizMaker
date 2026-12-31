@@ -106,11 +106,17 @@ public record AdaptiveStrategyConfig(int version, Requirement first, Requirement
         }
     }
 
+    /** Exact v1 threshold shared by the coverage proof and the attempt strategy. */
+    public static boolean reachedMastery(int answered, int correct) {
+        require(answered >= 0 && answered <= MAX && correct >= 0 && correct <= answered, INVALID_INPUT);
+        return answered >= MIN && correct * 10_000 >= answered * MASTERY;
+    }
+
     Progress advance(Progress p, boolean hit) {
         if (version == 2) return p.advance(staircase.stages.get(p.stage), staircase.stopAtPoints, hit);
         int answered = p.answered + 1;
         int correct = p.correct + (hit ? 1 : 0);
-        boolean stop = answered == MAX || answered >= MIN && correct * 10_000 >= answered * MASTERY;
+        boolean stop = answered == MAX || reachedMastery(answered, correct);
         return new Progress(answered, 0, 0, correct, 0, hit, stop);
     }
 

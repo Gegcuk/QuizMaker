@@ -4,6 +4,8 @@ import org.junit.jupiter.api.Test;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import uk.gegc.quizmaker.features.attempt.application.QuestionSelectionService;
 import uk.gegc.quizmaker.features.attempt.application.impl.QuestionSelectionServiceImpl;
+import uk.gegc.quizmaker.features.attempt.domain.model.selection.AdaptiveRulesV1;
+import uk.gegc.quizmaker.features.attempt.domain.model.selection.AdaptiveStrategy;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelection;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelectionException;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.RandomQuestionSelection;
@@ -29,7 +31,8 @@ class QuestionSelectionBoundaryTest {
     @Test
     void compiledSelectionContract_whenInspected_hasNoIoPersistenceTransportOrMutableAuthoringDependency() throws Exception {
         var pending = new ArrayDeque<>(List.of(QuestionSelection.class, QuestionSelectionException.class,
-                RandomQuestionSelection.class, StratifiedQuestionSelection.class));
+                RandomQuestionSelection.class, StratifiedQuestionSelection.class, AdaptiveStrategy.class,
+                AdaptiveRulesV1.class));
         while (!pending.isEmpty()) {
             var type = pending.remove();
             pending.addAll(List.of(type.getDeclaredClasses()));
