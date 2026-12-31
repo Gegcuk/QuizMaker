@@ -3986,9 +3986,12 @@ class QuizPublicationHttpMySqlIntegrationTest {
     }
 
     private ObjectNode adaptiveCommand(Persona teacher, UUID quiz, ObjectNode input) throws Exception {
-        var result = body(request(teacher, post(COVERAGE, quiz), input), 200);
+        return adaptiveCommand(input, body(request(teacher, post(COVERAGE, quiz), input), 200));
+    }
+
+    private ObjectNode adaptiveCommand(ObjectNode input, JsonNode preview) {
         return input.deepCopy().put("commandId", UUID.randomUUID().toString())
-                .put("expectedFingerprint", result.path("fingerprint").asText());
+                .put("expectedFingerprint", preview.path("fingerprint").asText());
     }
 
     @Test void adaptivePreviewCountsDistinctFrozenMetadataAndRejectsTheFirstUncoveredContinuation() throws Exception {
@@ -4038,6 +4041,66 @@ class QuizPublicationHttpMySqlIntegrationTest {
         assertThat(reads).hasSize(2);
         assertThat(reads.get(0).statements()).isEqualTo(3L).isEqualTo(reads.get(1).statements());
         assertThat(reads.get(1).rows()).isGreaterThan(reads.get(0).rows());
+    }
+
+    @Test void adaptiveThreeStagesRequireTheTenthEasyQuestionAndAllowAtMostEightyPoints() throws Exception {
+        var teacher = author("QUIZ_UPDATE");
+        var quiz = draft(teacher, 0).id();
+        record Pool(int grade, int size) { }
+        var bank = List.of(new Pool(2, 10), new Pool(3, 16), new Pool(4, 12));
+        var questions = new ArrayList<UUID>();
+        for (var pool : bank) {
+            for (int i = 0; i < pool.size(); i++) {
+                var question = addDifficulty(difficultyQuestion("Synthetic question " + questions.size()), pool.grade());
+                question.putArray("quizIds").add(quiz.toString());
+                questions.add(uuid(body(request(teacher, post("/api/v1/questions"), question), 201), "questionId"));
+            }
+        }
+        var flat = publishBody(teacher, quiz, UUID.randomUUID(), 0, questions);
+        var input = json.createObjectNode().put("quizRevisionId", flat.path("quizRevisionId").asText())
+                .put("quizPublicationVersion", flat.path("publicationVersion").asLong());
+        var config = input.putObject("configuration").put("version", 2);
+        config.putArray("excludedQuestionRevisionIds");
+        // With no score stop, the best route earns 4 × 2 + 4 × 3 + 12 × 5 = 80.
+        config.putObject("staircase").put("passingPoints", 80).set("stages", json.readTree("""
+                [
+                  {"requirement":{"difficulty":2,"reserves":[]},"correctToAdvance":4,"answerLimit":10,"points":2},
+                  {"requirement":{"difficulty":3,"reserves":[]},"correctToAdvance":4,"points":3},
+                  {"requirement":{"difficulty":4,"reserves":[]},"points":5}
+                ]
+                """));
+
+        var preview = body(request(teacher, post(COVERAGE, quiz), input), 200);
+        assertThat(preview.path("sufficient").asBoolean()).isTrue();
+        assertThat(preview.path("eligibleTotal").asInt()).isEqualTo(38);
+        assertThat(preview.path("counts")).extracting(c -> new Pool(c.path("difficulty").asInt(), c.path("eligible").asInt()))
+                .containsExactlyInAnyOrderElementsOf(bank);
+        assertThat(preview.path("requiredMinimum").asInt()).isEqualTo(10);
+        assertThat(preview.path("maximumItems").asInt()).isEqualTo(20);
+        var saved = body(request(teacher, post(ADAPTIVE, quiz), adaptiveCommand(input, preview)), 200);
+        assertThat(saved.path("fingerprint")).isEqualTo(preview.path("fingerprint"));
+        assertSingleAdaptivePublication(quiz);
+
+        var excluded = input.deepCopy();
+        excluded.withArray("/configuration/excludedQuestionRevisionIds").add(flat.at("/questionRevisionIds/0"));
+        var shortfall = body(request(teacher, post(COVERAGE, quiz), excluded), 200);
+        assertThat(shortfall.path("sufficient").asBoolean(true)).isFalse();
+        assertThat(shortfall.at("/gap/position").asInt()).isEqualTo(10);
+        assertThat(shortfall.at("/gap/difficulty").asInt()).isEqualTo(2);
+        var rejected = request(teacher, post(ADAPTIVE, quiz), adaptiveCommand(excluded, shortfall));
+        assertThat(problem(rejected, 422, "ADAPTIVE_INSUFFICIENT").path("gap")).isEqualTo(shortfall.path("gap"));
+        assertSingleAdaptivePublication(quiz);
+
+        var impossible = input.deepCopy();
+        ((ObjectNode) impossible.at("/configuration/staircase")).put("passingPoints", 81);
+        problem(request(teacher, post(COVERAGE, quiz), impossible), 422, "INVALID_CONTENT");
+        problem(request(teacher, post(ADAPTIVE, quiz), adaptiveCommand(impossible, preview)), 422, "INVALID_CONTENT");
+        assertSingleAdaptivePublication(quiz);
+    }
+
+    private void assertSingleAdaptivePublication(UUID quiz) {
+        assertThat(fresh(() -> count("quiz_adaptive_configurations", quiz))).isOne();
+        assertThat(fresh(() -> count("quiz_adaptive_receipts", quiz))).isOne();
     }
 
     @Test void adaptiveRetirementPreservesFrozenTopicsButBlocksNewSelectionAndStillRequiresAccess() throws Exception {
