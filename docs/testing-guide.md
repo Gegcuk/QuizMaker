@@ -598,7 +598,10 @@ Use `AdaptiveCoverageTest`, `PublishedFamilyContractsMySqlIntegrationTest` and
 `QuizPublicationHttpMySqlIntegrationTest#adaptive*` with JDK 17 and the isolated
 MySQL fixture. Run the
 [executable examples](architecture/adaptive-execution.md#executable-examples)
-and the four-worker verification gate. Postman folders 21, 22 and 61 cover
+and the four-worker verification gate. [Postman folder 70](../postman/README.md#adaptive-quiz-publication-693)
+checks both Adaptive author operations, including the three-stage banks,
+replay, stale previews, foreign authors and retirement. Run it with folder 11
+to include teacher role assignment and removal. Folders 21, 22 and 61 cover
 the underlying revision publication, access and difficulty contracts.
 
 The pure checks exercise every continuation through the first possible stop

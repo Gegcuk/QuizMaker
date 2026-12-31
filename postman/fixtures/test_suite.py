@@ -19,7 +19,7 @@ class PostmanSuiteTests(unittest.TestCase):
         special, _ = suite.plan('recovery', None)
         self.assertEqual(all_ids, normal + special)
         self.assertEqual(len(set(all_ids)), len(all_ids))
-        self.assertEqual(set(all_ids), {'00', '10', '11', *(str(n) for n in range(20, 70))})
+        self.assertEqual(set(all_ids), {'00', '10', '11', *(str(n) for n in range(20, 71))})
         self.assertEqual(set(special), {'42', '54', '55', '57', '60', '61', '62', '63', '64', '69'})
         for number in all_ids:
             self.assertTrue(list(suite.items(folders[number][2])))
@@ -32,6 +32,18 @@ class PostmanSuiteTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             suite.plan('all', ['99'])
 
+    def test_single_child_has_its_own_login_and_logout_and_keeps_the_correct_fixture(self):
+        numbers, folders = suite.plan('regression', ['70.07', '11.02'])
+        self.assertEqual(numbers, ['11', '70'])
+        for number, prefix in [('11', 'R11'), ('70', 'A07')]:
+            names = [r['name'] for r in suite.items(folders[number][2])]
+            self.assertTrue(all(name.startswith(prefix + ' ') for name in names))
+            self.assertIn('Login', names[0])
+            self.assertIn('Logout', names[-1])
+        for bad in (['70.09'], ['11.02', '11'], ['70.02', '70.03'], ['70.']):
+            with self.assertRaises(RuntimeError):
+                suite.plan('regression', bad)
+
     def test_shared_users_preserve_permissions_without_reusing_identity(self):
         cohorts = [runtime.personas(i)[0] for i in range(4)]
         names = {p['username'] for cohort in cohorts for p in cohort}
@@ -43,6 +55,30 @@ class PostmanSuiteTests(unittest.TestCase):
         self.assertEqual(runtime.expected_totals(['4\t2\t4'], ['1\t0\t2']), ['5\t2\t6'])
         with self.assertRaises(ValueError):
             runtime.expected_totals(['4\t2\t4'], ['1\t0'])
+
+    def test_adaptive_checks_count_each_private_draft_and_both_retained_topic_configurations(self):
+        drafts = {f'A{i:02d}': {'id': f'00000000-0000-4000-8000-{i:012d}'} for i in range(1, 9)}
+        rows = [draft['id'] + ('\t2' if code == 'A08' else '\t1') for code, draft in drafts.items()]
+        with patch.object(suite.local, 'sql', return_value=rows) as query:
+            suite.check_adaptive_publications(drafts)
+            self.assertEqual(query.call_count, 2)
+            for call in query.call_args_list:
+                for draft in drafts.values():
+                    self.assertIn(suite.local.identifier(draft['id']), call.args[0])
+        # Equal totals can hide an extra configuration on one draft and a missing one on another.
+        shifted = [rows[0][:-1] + '2', *rows[1:-1], rows[-1][:-1] + '1']
+        for wrong in ([shifted], [rows, shifted], [rows, rows[:-1]]):
+            with patch.object(suite.local, 'sql', side_effect=wrong), self.assertRaisesRegex(RuntimeError, 'per-quiz'):
+                suite.check_adaptive_publications(drafts)
+
+    def test_adaptive_setup_logs_out_even_if_draft_creation_fails(self):
+        accounts = {key: dict(id=key, username=key, password=None) for key in ('author_a', 'author_b', 'admin')}
+        with patch.object(suite.local, 'login', return_value=None), \
+                patch.object(suite.local, 'seed_set', side_effect=RuntimeError('Draft creation failed')), \
+                patch.object(suite.local, 'api') as api:
+            with self.assertRaisesRegex(RuntimeError, 'Draft creation failed'):
+                suite.adaptive_drafts({'users': accounts}, {'A01'})
+            api.assert_called_once_with('POST', '/api/v1/auth/logout', token=None, expected=204)
 
     def test_learning_ignores_background_exam_results_but_counts_both_source_revisions(self):
         sources = ('00000000-0000-4000-8000-000000000062', '00000000-0000-4000-8000-000000000063')

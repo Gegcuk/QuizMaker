@@ -5,7 +5,7 @@ on your own computer. It uses real MySQL and the Flyway-managed schema. Nginx
 exposes only `http://127.0.0.1:8080`; the application and MySQL share a separate
 internal network. Management port `8081` and MySQL are not published to the host.
 
-## Run the 43 regression folders in Postman Desktop
+## Run the 44 regression folders in Postman Desktop
 
 Use the idle [local Docker stack](#start-and-update-the-application) and the
 verified backend JAR in `target/`. The CLI handles MySQL, fixture setup and
@@ -23,7 +23,7 @@ tests in a single local run. Recovery and Configuration stays in the CLI.
    Use **QuizMaker — Desktop Regression**. The original Local Docker collection
    remains available for individual scenarios. Repeat the import after a source
    collection or generator change. Replace only the generated Desktop copy.
-3. In **Run → Functional → Local**, keep the default order and all **1,061**
+3. In **Run → Functional → Local**, keep the default order and all **1,175**
    entries selected. Use one iteration, no data file and no delay. Enable
    **Turn off logs during run** and **Run collection without using stored cookies**.
    Disable **Keep variable values**, **Save cookies after collection run** and
@@ -39,8 +39,9 @@ The CLI waits for the original application to be healthy, removes its test
 database, grants and local inputs, and reports the path to `summary.json`.
 An interrupted run, failed assertion, incomplete folder, leaked session,
 deadlock or lock timeout returns a nonzero status even if restoration succeeds.
-The report counts the 975 scenario steps separately from the 86 fixture
-requests. Conditional cleanup and repeated polls can change the HTTP count.
+The report counts the 1,087 distinct scenario steps separately from the 88 fixture
+requests. Conditional cleanup, repeated polls and question creation in folder 70
+can change the HTTP count.
 Folder 37 skips its two fallback deletes after a successful bulk delete and
 still verifies that both questions are absent. Start a fresh `prepare` for
 each run. If the process is killed, use the recovery command below with the
@@ -82,12 +83,15 @@ python3 -B postman/fixtures/suite.py all
 
 | Command argument | Collection | Behavior |
 | --- | --- | --- |
-| `regression` | [QuizMaker — Local Docker](QuizMaker.postman_collection.json) | 43 folders on one running app, including Live, assignments and concurrent attempts |
+| `regression` | [QuizMaker — Local Docker](QuizMaker.postman_collection.json) | 44 folders on one running app, including Live, assignments, concurrent attempts and Adaptive publication |
 | `recovery` | [QuizMaker — Recovery and Configuration](QuizMaker.Recovery.postman_collection.json) | 10 folders that need an app restart, a feature transition or a configuration tied to a generated revision |
 | `all` | Both, in that order | One database, shared accounts and source quizzes, one summary and cleanup |
 
 `--list` prints the plan without touching Docker. Repeat `--folder` to select a
-subset, for example `all --folder 67 --folder 68 --reverse`. Folder numbers stay
+subset, for example `all --folder 67 --folder 68 --reverse`. For 11 and 70,
+select either the whole folder or one independent child per folder. For example,
+`regression --folder 11.02 --folder 70.08` runs just the role lifecycle and
+the retired topic scenario on fresh fixtures. Folder numbers stay
 stable across collections. The CLI runs each folder in a separate Newman
 process so transient credentials and request flow stay local to that scenario.
 Import both JSON files for inspection in Postman. A plain desktop collection run
@@ -195,7 +199,7 @@ handles those setup, host action and cleanup steps automatically.
 | --- | --- |
 | `00 Smoke` | Four requests that do not create user data |
 | `10 Auth` | Repeatable registration, login, me and logout scenario |
-| `11 Access` | Existing reader/author/admin permissions, private quiz ownership and no writes after denial |
+| `11 Access` | Existing permissions, private quiz ownership and the teacher role grant and removal |
 | `20 Quizzes and attempts` | Repeatable private quiz CRUD with five prepared questions |
 | `21 Quiz revision publication` | OpenAPI coverage for completed feature #935: publication, exact replay and conflicts |
 | `22 Publication ownership` | Independent child scenarios for quiz ownership and question-source authority during publication |
@@ -246,6 +250,7 @@ handles those setup, host action and cleanup steps automatically.
 | `67 Practice concurrent submissions` | Two sessions race answers and submissions while a different participant makes progress independently |
 | `68 Drafts and editable responses` | Two sessions edit the same item and compete with submission, with checks for stale drafts and unconfirmed proposals |
 | `69 Formal exam extra time` | Issue #712 checks consent, revocation, private reads, restart and retained timing |
+| `70 Adaptive quiz publication` | Issue #693 checks eight independent v2 author journeys from a fresh draft to coverage and publication |
 
 Run **24 Nested Learning -> Private sets and shared due views** in the local
 desktop Runner, one iteration, without iteration data. Use the same prepared
@@ -976,12 +981,17 @@ normal registration and the existing no-op email provider.
 
 ## Repeatable permission checks: 11 Access
 
+Run both children with `python3 -B postman/fixtures/suite.py regression --folder 11`
+or the full Desktop workflow. The second child requires the disposable suite.
+
+### 01 Existing permissions and ownership
+
 Uses prepared `qmfx_reader`, `qmfx_author_a` and `qmfx_admin` accounts. The target
 is the PRIVATE DRAFT **HTTP basics** quiz owned by `qmfx_author_b`. This scenario
 does not create users, roles or questions.
 
 1. Refresh local data files if needed: `./tools/local-api.sh fixtures`.
-2. Open **11 Access -> Run**, select **QuizMaker — Local Docker** and **Local**.
+2. Open **11 Access → 01 Existing permissions and ownership → Run**, select **QuizMaker — Local Docker** and **Local**.
 3. In **Environments -> QuizMaker — Local Docker**, paste the contents of local
    `postman/data/Access.private.json` into the **Value** column for
    **accessFixtureData**. Leave **Shared Value** empty; show it using
@@ -1033,6 +1043,18 @@ from that computer's private file; do not import it as a shared environment,
 collection or cloud dataset. If broken access control unexpectedly creates or
 changes a quiz, the scenario reports the failure rather than concealing it by
 automatically restoring fixtures.
+
+### 02 Grant and revoke the teacher role
+
+The suite supplies a separate reader from its second account pool. The scenario
+checks the administrator and reader UUIDs through `auth / me`. It resolves
+`ROLE_QUIZ_CREATOR` by name from `admin / getAllRoles` and checks the required
+permissions before using `assignRoleToUser` and `removeRoleFromUser`. Each of
+the three fresh reader sessions checks the exact roles and submits the same
+`questions / createQuestion` request. Expect 403, 201 and 403 respectively.
+Only the successful session may delete the question, after checking its ID
+and run marker. The administrator removes the temporary grant before the
+last login. The suite discards the entire test catalog even after a failure.
 
 ## Repeatable quiz lifecycle: 20 Quizzes and attempts
 
@@ -2296,3 +2318,43 @@ credentials, grant and catalog. After interruption, use `cleanup` in place of
 `run` with the same directory and profile. On `02ec4756` both folders exit
 nonzero because of the 404 and 409 error media types tracked in
 [D-031](https://github.com/Gegcuk/QuizMaker/issues/938#issuecomment-8030573940).
+
+## Adaptive quiz publication (#693)
+
+Run both access and publication scenarios against the verified JAR with the
+local CLI, or use the complete Desktop workflow.
+
+```sh
+python3 -B postman/fixtures/suite.py regression --folder 11 --folder 70
+```
+
+Each child of **70 Adaptive quiz publication** has a new private draft from
+the suite's HTTP seeder. This uses the same draft setup as the difficulty
+fixture. Folders 21 and 22 retain the explicit check for D-001 on
+`quizzes / createQuiz`. The runner checks the mounted JAR and reads
+`/api/v1/api-summary` and the grouped OpenAPI before setup.
+
+Postman signs in the owner, checks the account and draft, and repeats
+`questions / createQuestion` for the bounded bank. It uses the returned IDs
+in `quizzes / publishQuizRevision` and the acknowledged revision and counter
+in `previewAdaptiveCoverage` and `publishAdaptiveConfiguration`. Each stage
+awards 2, 3 or 5 points respectively, with four successes per promotion and
+no reserves. A01–A07 use 10 easy, 16 medium and 12 hard questions except A02,
+which needs 20 easy questions. A08 uses six easy questions.
+
+| Child | Expected evidence |
+| --- | --- |
+| A01 | With a ten-answer easy limit, a 20-point score stop allows a finish on answer eight. Raising the pass mark and stop to 30 gives a 10–20 range. Publish the latter. |
+| A02 | A 30-point pass mark without a score stop or stage limit. Both length bounds are 20. |
+| A03 | Excluding one easy revision produces a gap at position 10. Publication returns 422 with the same gap. Restoring the bank permits publication. |
+| A04 | On the complete bank, 81 points fails preview and publication with 422. Exactly 80 succeeds. |
+| A05 | The original command replays the same ID. A different valid configuration under the same key conflicts with 409. The original still replays. |
+| A06 | Changing the pass mark flags the old fingerprint as stale. Publication returns 409 until a fresh preview supplies the new fingerprint. |
+| A07 | A different quiz creator gets 404 for preview and publication. The owner publishes the same command. |
+| A08 | The administrator owns the private quiz and personal topic and can retire it with TAG_ADMIN. Retained bindings and replay survive retirement. A new explicit selection returns 422. The grade-only preview still counts five eligible questions and publishes successfully. |
+
+The suite checks configuration and receipt counts for each quiz in MySQL.
+There is one of each per draft, except A08 with two distinct publications.
+Each scenario logs out its own sessions. The runner removes the disposable
+catalog with its questions, topic and immutable history after the run.
+No learner attempt or scoring endpoint is exercised.

@@ -31,11 +31,11 @@ LIVE = {'30': ('STATE', 'liveResponseFixtureData', {}),
         '41': ('STREAM_STATE', 'liveStreamFixtureData', dict(resume=True, stream=True)),
         '42': ('CONFORMANCE_STATE', 'liveConformanceFixtureData', dict(resume=True, scoring=True, conformance=True))}
 ADMISSION = {'28', '29', '34'}
-BASIC = '00 10 11 20 21 22 23 24 25 26 27 33 35 36 37 45 47 49'.split()
+BASIC = '00 10 11 20 21 22 23 24 25 26 27 33 35 36 37 45 47 49 70'.split()
 # Keep the exact usernames checked by legacy folders. Other scenarios use disjoint copies of the same roles.
 POOLS = {
     **dict.fromkeys('28 31 38 41 44 48 54 56 58 61 64 65 69'.split(), 1),
-    **dict.fromkeys('29 32 39 42 45 50 52 55 59 62 66'.split(), 2),
+    **dict.fromkeys('29 32 39 42 45 50 52 55 59 62 66 70'.split(), 2),
     **dict.fromkeys('30 34 40 43 46 51 53 57 60 63 67 68'.split(), 3),
 }
 
@@ -143,11 +143,55 @@ def newman(case, selection, number, report, *, data=None, hook=None):
     return report['exit'] == 0 and not report['errors'] and all(report[k][1] == 0 for k in ('requests', 'assertions'))
 
 
-def classic(case, number, users, run, resume=None):
+def adaptive_drafts(users, codes):
+    """One fresh, empty, private quiz per child. Postman owns every question and publication."""
+    # Reserve one of A's four scenario logins for the negative control on B's private quiz.
+    # Only the last owner can retire their own personal topic with the existing TAG_ADMIN grant.
+    cases_by_owner = {'author_a': ('A01', 'A02', 'A03'), 'author_b': ('A04', 'A05', 'A06', 'A07'),
+                      'admin': ('A08',)}
+    require(codes and codes <= set().union(*cases_by_owner.values()), 'Unknown Adaptive child.')
+    needed = {key for key, children in cases_by_owner.items() if codes.intersection(children)}
+    if 'A07' in codes:
+        needed.add('author_a')
+    actors = {key: {field: users['users'][key][field] for field in ('id', 'username', 'password')}
+              for key in needed}
+    require(len({actor['id'] for actor in actors.values()}) == len(needed), 'Expected distinct Adaptive authors.')
+    drafts = {}
+    _, templates = local.load_definitions()
+    for key, children in cases_by_owner.items():
+        if not codes.intersection(children):
+            continue
+        token = local.login(users['users'][key])
+        try:
+            for code in sorted(codes.intersection(children)):
+                title = f'Adaptive {code} {uuid.uuid4()}'
+                draft = dict(key=code, ownerPersona=key, questions=[], quiz=dict(templates[0]['quiz'], title=title))
+                local.seed_set(draft, users, token)
+                drafts[code] = dict(id=users['sets'][code]['id'], owner=key, title=title)
+        finally:
+            local.api('POST', '/api/v1/auth/logout', token=token, expected=204)
+    return dict(actors=actors, drafts=drafts)
+
+
+def check_adaptive_publications(drafts):
+    # Exact retries and rejected commands must not leave extra configurations or receipts.
+    ids = ','.join(local.identifier(draft['id']) for draft in drafts.values())
+    expected = {draft['id']: 2 if code == 'A08' else 1 for code, draft in drafts.items()}
+    for table in ('quiz_adaptive_configurations', 'quiz_adaptive_receipts'):
+        rows = local.sql(f'SELECT BIN_TO_UUID(quiz_id), COUNT(*) FROM {table} '
+                         f'WHERE quiz_id IN ({ids}) GROUP BY quiz_id')
+        actual = {key: int(n) for key, n in (row.split('\t') for row in rows)}
+        require(actual == expected, f'Unexpected per-quiz count in {table}.')
+
+
+def classic(case, number, users, run, resume=None, *, companion=None):
     access, = local.access_data(users)
     values = dict(baseUrl=local.BASE_URL, accessFixtureData=json.dumps([access]),
                   bulkQuestionAuthorQuizId=users['sets']['java-basics']['id'])
     hook = None
+    if number == '11':
+        reader = companion['users']['reader']
+        values['teacherRoleFixture'] = json.dumps({k: reader[k] for k in ('id', 'username', 'password')})
     if number in ADMISSION or number in LIVE:
         _, groups = local.load_definitions()
         owner = users['users']['author_a']
@@ -187,7 +231,7 @@ def classic(case, number, users, run, resume=None):
 
 # Interleave identical legacy usernames with independent Live and publication owners.
 ORDER = ('00 10 11 20 28 29 30 21 31 32 34 22 35 38 39 40 41 23 24 45 43 25 44 46 26 '
-         '53 27 50 33 48 36 51 37 52 47 56 49 58 59 65 66 67 68 '
+         '53 27 50 33 48 36 51 37 52 47 56 49 58 59 65 66 70 67 68 '
          '64 61 62 63 54 55 57 60 42 69').split()
 
 
@@ -197,9 +241,9 @@ def login_budget(catalog, users, number):
     if number in ('22', '31', '32', '35', '38', '39', '40', '41', '43', '44', '48', '50', '51',
                   '52', '53', '56', '58', '59', '65', '66'):
         slots = 2
-    if number in ('67', '68'):
+    if number in ('11', '67', '68'):
         slots = 3
-    if number in ('42', '54', '55', '57', '60', '61', '62', '63', '64', '69'):
+    if number in ('42', '54', '55', '57', '60', '61', '62', '63', '64', '69', '70'):
         slots = 5
     keys = ','.join(local.identifier(account['id']) for account in users['users'].values())
     # Include revoked sessions: logout does not reset admission quotas.
@@ -232,6 +276,11 @@ def execute_folder(root, number, selection, reverse=False, desktop=None):
         catalog = state['catalog']
         users = read(root / 'accounts' / f'{POOLS.get(number, 0)}.private.json')
         login_budget(catalog, users, number)
+        companion = None
+        if number == '11':
+            # Keep role mutations off the original reader.
+            companion = read(root / 'accounts' / '1.private.json')
+            login_budget(catalog, companion, number)
 
         def run(*, race=None, **kwargs):
             if desktop:
@@ -245,7 +294,16 @@ def execute_folder(root, number, selection, reverse=False, desktop=None):
 
         def basic(resume=None):
             with cases.bind(local, sql=lambda sql: mysql(sql, catalog)):
-                return classic(case, number, users, run, resume)
+                if number == '70':
+                    codes = {item['name'].split()[0] for item in items(folder)}
+                    with cases.bind(local, STATE_PATH=case / 'adaptive.private.json'):
+                        adaptive = adaptive_drafts(users, codes)
+                    environment(case, dict(baseUrl=local.BASE_URL, adaptiveFixture=json.dumps(adaptive)))
+                    ok = run()
+                    check_adaptive_publications(adaptive['drafts'])
+                    report['integrity'] = 'passed'
+                    return ok
+                return classic(case, number, users, run, resume, companion=companion)
 
         if suite == 'recovery':
             report['passed'] = cases.recovery(root, case, number, users, run, report, basic)
@@ -323,15 +381,29 @@ def plan(group, selected):
     require(len(ORDER) == len(set(ORDER)) and set(ORDER) == set(folders),
             'Every current folder must belong to exactly one collection and one run phase.')
     allowed = [n for n in ORDER if group == 'all' or folders[n][0] == group]
-    require(not selected or set(selected) <= set(allowed), 'Unknown folder or wrong collection.')
-    return [n for n in allowed if not selected or n in selected], folders
+    picks = {}
+    for choice in selected or []:
+        number = choice.partition('.')[0]
+        require(number in allowed, 'Unknown folder or wrong collection.')
+        require(number not in picks or picks[number] == choice, 'Select only one child per folder or the full folder.')
+        picks[number] = choice
+    for number, choice in picks.items():
+        _, separator, child = choice.partition('.')
+        if not separator:
+            continue
+        group_name, path, folder = folders[number]
+        matches = [node for node in folder['item'] if 'item' in node and node['name'].split()[0] == child]
+        require(number in ('11', '70') and len(matches) == 1, 'Unknown access or Adaptive scenario.')
+        folders[number] = group_name, path, matches[0]
+    return [n for n in allowed if not selected or n in picks], folders
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('suite', choices=['all', 'regression', 'recovery', 'cleanup', 'prepare', 'finish', 'desktop'],
                         nargs='?', default='all')
-    parser.add_argument('--folder', action='append', help='Run only the specified folder number. Repeat as needed.')
+    parser.add_argument('--folder', action='append',
+                        help='Run a folder or one child in 11 or 70 (e.g. 70.03). Repeat for different folders.')
     parser.add_argument('--reverse', action='store_true', help='Reverse device dispatch for folders 67 and 68.')
     parser.add_argument('--directory', type=Path, help='Private execution directory for emergency cleanup.')
     parser.add_argument('--list', action='store_true', help='Inspect both collections without starting Docker.')
