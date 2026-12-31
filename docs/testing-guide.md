@@ -592,6 +592,25 @@ bounded when the quiz grows. The flag tests cover controller-compatible values a
 HTTP test verifies the same policy-version error for equivalent path spellings. The
 OpenAPI check covers the full specification and both operation groups.
 
+## Adaptive mastery selection (#569)
+
+Run `python3 -B tools/agent/verify.py test AdaptiveRulesV1Test AdaptiveCoverageTest QuestionSelectionBoundaryTest`
+with JDK 17 and the [executable examples](architecture/adaptive-execution.md#executable-examples).
+The strategy takes server-supplied facts and has no database or HTTP boundary.
+
+- ADAPTIVE-02 projects a flat revision with repeated occurrences and overlapping
+  topics. Check that the same 20 distinct sources suffice for the proof and the
+  actual 20-item path. Reject ambiguous candidate metadata.
+- ADAPTIVE-03 permutes candidates with IDs ordered opposite to authored positions.
+  Verify the exact source, reason and grade for each prefix, including exclusions
+  and both nonadjacent reserve orders.
+- ADAPTIVE-06 compares generated paths with an independent integer threshold
+  check. Exercise the first stop, answer 20, invalid history, a shortage after
+  five answers and rejection of a valid one-answer v2 configuration.
+
+Keep decision persistence, command retries and participant disclosure in the
+[integration checks](architecture/adaptive-execution.md#delivery-and-verification).
+
 ## Adaptive publication and coverage (#693)
 
 Use `AdaptiveCoverageTest`, `PublishedFamilyContractsMySqlIntegrationTest` and
