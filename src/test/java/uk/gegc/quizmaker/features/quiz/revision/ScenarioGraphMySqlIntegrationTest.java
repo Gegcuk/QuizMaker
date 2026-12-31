@@ -220,6 +220,11 @@ class ScenarioGraphMySqlIntegrationTest {
             releaseEdit.countDown();
             edit.get(30, TimeUnit.SECONDS);
             upgrade.get(30, TimeUnit.SECONDS);
+            // Keep the V134 upgrade track intact and exercise the current scenario writer on its actual schema.
+            Flyway.configure().dataSource(source).table("flyway_scenario_difficulty_fixture")
+                    .baselineOnMigrate(true).baselineVersion("204").target("205").load().migrate();
+            Flyway.configure().dataSource(source).table("flyway_scenario_topics_fixture")
+                    .baselineOnMigrate(true).baselineVersion("235").target("237").load().migrate();
         } finally {
             releaseEdit.countDown();
             workers.shutdownNow();
@@ -927,6 +932,31 @@ class ScenarioGraphMySqlIntegrationTest {
         }
     }
 
+    @Test void lateTaggedQuestionCannotBeReusedAsPlainInAnOlderSnapshot() {
+        var plain = question("late-tagged-question");
+        var topics = IntStream.range(0, 50).mapToObj(n -> id("late-topic-" + n))
+                .collect(java.util.stream.Collectors.toSet());
+        var tagged = new QuestionRevision(plain.id(), plain.questionId(), plain.schemaVersion(), plain.type(),
+                plain.difficulty(), plain.questionText(), plain.content(), plain.hint(), plain.explanation(),
+                plain.attachmentUrl(), plain.attachmentAssetId(), plain.createdAt(), plain.options(), null, topics);
+        var winner = replaceFirstQuestion(scenario("late-tagged-winner", 2, CONDITION), tagged);
+        var stale = replaceFirstQuestion(scenario("late-tagged-stale", 2, CONDITION), plain);
+        rejected(() -> repeatableRead().executeWithoutResult(status -> {
+            assertThat(repository.findById(OWNER, winner.id())).isEmpty();
+            fresh().executeWithoutResult(inner -> publisher.publish(OWNER, winner));
+            assertThat(repository.findById(OWNER, winner.id())).isEmpty();
+            publisher.publish(OWNER, stale);
+        }), "IDENTITY_CONFLICT");
+        assertThat(repository.findById(OWNER, winner.id())).contains(winner);
+        assertThat(repository.findById(OWNER, stale.id())).isEmpty();
+        assertThat(count(PUBLICATION_KEYS, stale.id())).isZero();
+        var corrected = replaceFirstQuestion(stale, tagged);
+        assertThat(publisher.publish(OWNER, corrected)).isEqualTo(corrected);
+        restart();
+        assertThat(publisher.publish(OWNER, corrected)).isEqualTo(corrected);
+        assertThat(repository.findById(OWNER, corrected.id())).contains(corrected);
+    }
+
     @Test void insertsMissingQuestionsAndReusesCommittedQuestionsInTheSameOldSnapshotBatch() {
         var graph = scenario("batched-stale-questions-mixed", 128, CONDITION);
         var concurrent = graph.items().stream().limit(64).map(QuizRevision.Item::question)
@@ -982,7 +1012,7 @@ class ScenarioGraphMySqlIntegrationTest {
         assertThat(repository.findById(OWNER, graph.id())).contains(graph);
         var commands = admin.queryForMap("""
                 SELECT COUNT(*) AS commands,
-                    COALESCE(SUM(argument LIKE 'CALL scenario_insert_questions(%'),0) AS creation_calls,
+                    COALESCE(SUM(argument LIKE 'CALL scenario_insert_questions_with_topics(%'),0) AS creation_calls,
                     COALESCE(SUM(argument LIKE 'INSERT INTO question_revisions%'),0) AS individual_inserts
                 FROM mysql.general_log WHERE thread_id=? AND command_type IN ('Query','Execute')
                     AND event_time>(SELECT MAX(event_time) FROM mysql.general_log WHERE thread_id=? AND argument=?)

@@ -80,10 +80,11 @@ public class PublicationContent {
             var keys = optionKeys(question, content);
             List<QuestionRevision.Option> options = new ArrayList<>();
             for (String key : keys) options.add(new QuestionRevision.Option(UUID.randomUUID(), key, options.size()));
+            var topicIds = question.topics().stream().map(t -> t.id()).collect(java.util.stream.Collectors.toSet());
             var snapshot = new QuestionRevision(questionId, question.id(), 1, question.type(), question.difficulty(),
                     question.text(), content.toString(), question.hint(), question.explanation(), attachment,
                     question.attachmentAssetId(), now, options, question.difficultyLevel() == null
-                            ? DifficultyLevel.fromLegacy(question.difficulty()) : question.difficultyLevel());
+                            ? DifficultyLevel.fromLegacy(question.difficulty()) : question.difficultyLevel(), topicIds);
             items.add(new QuizRevision.Item(UUID.randomUUID(), items.size(), snapshot));
             var item = contents.addObject().put("sourceId", question.id().toString()).put("type", question.type().name())
                     .put("difficulty", question.difficulty().name()).put("text", question.text())
@@ -93,6 +94,10 @@ public class PublicationContent {
             if (question.difficultyLevel() != null) {
                 item.put("difficultyScaleVersion", snapshot.difficultyLevel().scaleVersion())
                         .put("difficultyGrade", snapshot.difficultyLevel().grade());
+            }
+            if (!topicIds.isEmpty()) {
+                var topics = item.putArray("topicIdsV1");
+                topicIds.stream().map(UUID::toString).sorted().forEach(topics::add);
             }
             item.set("content", content); item.set("optionKeys", JSON.valueToTree(keys));
             var imageNodes = item.putArray("images");

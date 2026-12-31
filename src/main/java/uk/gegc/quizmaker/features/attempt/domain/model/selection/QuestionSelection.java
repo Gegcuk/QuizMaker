@@ -4,6 +4,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.policy.ResolvedAttemptPol
 import uk.gegc.quizmaker.features.attempt.domain.model.policy.StratifiedQuotas;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
 
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -223,8 +224,6 @@ public final class QuestionSelection {
             require(content.quizRevisionId().equals(revision.id())
                     && content.revisionSchemaVersion() == revision.schemaVersion(), REVISION_MISMATCH);
             boolean stratified = configuration.strategy() == Strategy.STRATIFIED;
-            // Production starts have no authoritative topic metadata until #799.
-            require(!stratified || !configuration.quotas().topicAware(), UNSUPPORTED_CONSTRAINT);
             var cases = stratified && revision.structured()
                     ? revision.caseBlocks().stream().filter(block -> block.atomic())
                             .map(block -> new AtomicGroup(VERSION, block.itemIds())).toList()
@@ -234,7 +233,8 @@ public final class QuestionSelection {
             return new Input(VERSION, revision.id(), revision.schemaVersion(), configuration, revision.items().stream()
                     .map(item -> new Item(item.id(), item.authoredPosition(),
                             stratified && item.question().difficultyLevel() != null
-                                    ? item.question().difficultyLevel().grade() : null, Set.of()))
+                                    ? item.question().difficultyLevel().grade() : null,
+                            stratified ? item.question().topicIds() : Set.of()))
                     .toList(), cases, context);
         }
 
@@ -290,12 +290,6 @@ public final class QuestionSelection {
             return random == null || random.candidateCount() == eligibleCount;
         }
 
-        /** The persisted strategy currently admits only recorded difficulty, never draft or legacy grades. */
-        public boolean matchesRecordedGrades(Map<UUID, Integer> selected) {
-            return allocation != null && selected.size() == allocation.size() && allocation.stream().allMatch(place ->
-                    selected.containsKey(place.itemId()) && place.bucket().accepts(selected.get(place.itemId()), Set.of()));
-        }
-
         public boolean matchesRevision(QuizRevision revision) {
             if (!quizRevisionId.equals(revision.id()) || revisionSchemaVersion != revision.schemaVersion()) return false;
             if (allocation == null) return true;
@@ -303,14 +297,15 @@ public final class QuestionSelection {
             if (!matchesCandidateCount(revision.items().size())) return false;
             var ids = new HashSet<UUID>();
             allocation.forEach(place -> ids.add(place.itemId()));
-            var grades = new HashMap<UUID, Integer>();
+            var selected = new ArrayList<Item>();
             for (var item : revision.items()) {
                 if (ids.contains(item.id())) {
                     var difficulty = item.question().difficultyLevel();
-                    grades.put(item.id(), difficulty == null ? null : difficulty.grade());
+                    selected.add(new Item(item.id(), item.authoredPosition(),
+                            difficulty == null ? null : difficulty.grade(), item.question().topicIds()));
                 }
             }
-            if (!matchesRecordedGrades(grades)) return false;
+            if (selected.size() != allocation.size() || !matchesAllocation(selected)) return false;
             return revision.caseBlocks().stream().filter(block -> block.atomic()).allMatch(block -> {
                 long included = block.itemIds().stream().filter(ids::contains).count();
                 return included == 0 || included == block.itemIds().size();

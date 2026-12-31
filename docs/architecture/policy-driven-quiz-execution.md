@@ -3877,10 +3877,10 @@ grade 4 yield 4, 4 and 2 questions from the immutable published revision.
   bucket order. A quota can target a difficulty, a topic, or a topic/difficulty pair.
   Allocation gives each selected question one place and can move a multi-topic question
   between its eligible buckets to find a complete allocation.
-- The currently wired starts use recorded `difficulty-scale/v1` values. Legacy
-  display projections and draft edits cannot supply or alter those values. Topic-aware
-  starts require the versioned catalogue from #799. The topic allocator is covered with
-  trusted metadata fixtures.
+- Canonical starts use recorded `difficulty-scale/v1` values and the immutable
+  [topic IDs](#scoped-question-topics-799) on the selected revision. Later draft or
+  catalogue edits have no effect on either dimension. The public strategy settings
+  remain unchanged pending legacy reconciliation.
 - The sectioned start uses the already-published policy and the existing structured
   form validator. It selects an atomic case as a whole and preserves section and item
   order. Publication checks that the immutable revision can satisfy the policy.
@@ -8030,6 +8030,84 @@ The [coverage proof](open-questions.md#oq-adaptive-sufficiency-proposal),
 [recovery integration](open-questions.md#oq-r15) and
 [activation evidence](adaptive-execution.md#delivery-and-verification) belong
 to the implementation issues.
+
+---
+
+## Scoped question topics (#799)
+
+An author can attach several flat topics to a draft question. Publication freezes the
+IDs in `question_revisions.topic_ids_v1`. A teacher can rename Java to Java basics,
+retire it and still save a question that already used it. Removing it from a draft
+prevents reattaching it. Earlier quiz revisions, topic allocations and reports keep
+the original ID. Display names are current catalogue metadata. Difficulty remains a
+separate dimension. There is no primary topic, inherited access or hierarchy.
+
+### Online authoring
+
+All operations require an authenticated active account. Use the `quizzes` and
+`questions` groups in `/api/v1/api-summary`. Responses are private and uncached.
+Catalogue paths below are relative to `/api/v1/quizzes/topics`.
+
+| Method and path | Authority | Input and result |
+| --- | --- | --- |
+| GET base | `TAG_READ` | Required `scope`, shared `scopeId`, optional literal `prefix` up to 50 characters. Active entries ordered by normalized name then ID. Zero-based `page` defaults to 0 and `size` defaults to 20, range 1–100. |
+| POST base | `TAG_CREATE` | `scope`, shared `scopeId`, `name`, UUID `commandId`. Returns 201 with `topicId`. Reuse the same command and input after a lost acknowledgement. |
+| GET `/{topicId}` | `TAG_READ` | Current name, scope, ID, positive version and retirement status. |
+| PATCH `/{topicId}` | `TAG_UPDATE` | `expectedVersion` and `name`. Returns the updated state. |
+| POST `/{topicId}/retire` | `TAG_DELETE` | `expectedVersion`. Returns the archived state. No hard delete. |
+| GET or PUT `/api/v1/questions/{questionId}/topics` (absolute) | `QUESTION_UPDATE`, confirmed source ownership, ownership of each active containing quiz and `TAG_READ` | Read all bound entries or replace them using `expectedTopicIds` and `topicIds`. Each is a set of up to 50 distinct UUIDs. An empty target clears the bindings. Repeating an already applied set succeeds. |
+
+`TAG_ADMIN` covers the tag permissions only. The server resolves a personal catalogue
+from the caller. Omit `scopeId` for `PERSONAL_AUTHOR`. For `ORGANIZATION` and `GROUP`
+the ID selects a catalogue. Exactly one installed `TopicScopeAuthority` must verify
+current membership and the specific use or management grant for each shared scope
+through commit. The default installation denies shared operations pending the
+[shared membership integration](open-questions.md#shared-topic-membership).
+After group exit the caller loses access to those topics, including new publication of that draft.
+An existing publication acknowledgement and committed participant evidence stay intact.
+
+Names use 1–50 UTF-16 units before stripping surrounding whitespace. Blank names,
+control characters and malformed UTF-16 are invalid. The comparison key uses Java 17
+`Locale.ROOT` lowercase and binary UTF-8 equality. For example, ÉCOLE and école
+collide in one catalogue while ecole remains distinct. Retired names stay reserved.
+The catalogue treats slashes and percent signs literally. When lowercase conversion
+depends on the end of a word, prefix search covers both the complete and continuing
+forms with indexed ranges. For example, typing Ο, ΟΣ and ΟΣΑ keeps ΟΣΑ visible.
+
+Each write accepts a single JSON object. Duplicate fields, unknown fields, malformed
+suffixes and additional documents return 400 before any write. A corrected create
+can reuse the same command ID.
+
+Success returns 200 except for creation. ProblemDetail uses 400 for malformed input,
+401 for missing authentication, 404 for missing or inaccessible resources, 409 for a
+name, command, version, binding or retirement conflict and 503 for unavailable data or
+an uncertain outcome. Refresh after an edit conflict or lost response. Reconcile the
+version or current bindings before retrying. Offline packages have no catalogue write
+authority. The duration metric `quizmaker.topic.duration` uses bounded operation,
+scope type and outcome labels.
+
+### Compatibility and selection
+
+V236 records aggregate counts of global tags and question, quiz and article links in
+`topic_legacy_inventory` as `LEGACY_GLOBAL_UNKNOWN_OWNER`, with zero automatic
+backfills. That snapshot records the migration instant. Existing `/api/v1/tags`,
+imports and legacy links remain independent and can still change. Refresh those
+counts and reconcile ownership and normalized-name collisions explicitly before
+activating public topic selection. Resolve ambiguous records in a forward migration.
+A creator of a linked resource cannot establish catalogue ownership by itself.
+
+V237 adds a scenario batch procedure that persists topic IDs alongside optional
+difficulty. Apply the migration before updating the application. The earlier procedures
+remain available for older writers. When reusing a question revision, missing, added
+or changed metadata conflicts with its stored identity and rolls back the graph.
+
+Untagged and older revisions retain SQL NULL and the original publication hash.
+A changed set produces a distinct content fingerprint. Renames and retirement leave
+it unchanged. Internal stratified starts verify the captured allocation against each
+selected item's frozen IDs. Five Java-only questions, four Spring-only questions and
+one covering both fill a 5/5 request by assigning the shared question to Spring.
+Replay uses the original ten occurrences without consulting the catalogue. No topic
+configuration is accepted from participants. See [automated coverage](../testing-guide.md#scoped-question-topics-799).
 
 ---
 

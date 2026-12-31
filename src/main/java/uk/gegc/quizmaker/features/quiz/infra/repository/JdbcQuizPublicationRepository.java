@@ -14,6 +14,7 @@ import uk.gegc.quizmaker.features.question.domain.model.DifficultyLevel;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizPublication.*;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizPublicationRepository;
+import uk.gegc.quizmaker.features.tag.domain.model.TopicTag;
 import uk.gegc.quizmaker.shared.exception.SafeDataAccess;
 import uk.gegc.quizmaker.shared.util.PrivateSqlText;
 
@@ -104,7 +105,7 @@ public class JdbcQuizPublicationRepository implements QuizPublicationRepository 
         for (int start = 0; start < members.size(); start += 500) {
             var part = members.subList(start, Math.min(start + 500, members.size())).stream().map(id ->
                     java.nio.ByteBuffer.allocate(16).putLong(id.getMostSignificantBits()).putLong(id.getLeastSignificantBits()).array()).toList();
-            result.addAll(sql.query("""
+            var locked = sql.query("""
                     SELECT BIN_TO_UUID(id) id, type, difficulty, difficulty_scale_version, difficulty_grade,
                            question, content, hint, explanation,
                            attachment_url, BIN_TO_UUID(attachment_asset_id) attachment_asset_id
@@ -116,7 +117,22 @@ public class JdbcQuizPublicationRepository implements QuizPublicationRepository 
                         rs.getString("explanation"), rs.getString("attachment_url"), uuid(rs, "attachment_asset_id"),
                         DifficultyLevel.stored(difficulty, rs.getString("difficulty_scale_version"),
                                 rs.getObject("difficulty_grade", Integer.class)));
-            }));
+            });
+            // All binding writers lock the question first. Read after acquiring those locks.
+            Map<UUID, List<TopicTag.Reference>> topics = new HashMap<>();
+            sql.query("""
+                    SELECT BIN_TO_UUID(b.question_id) question_id, BIN_TO_UUID(b.topic_id) topic_id,
+                           t.scope_kind, BIN_TO_UUID(t.scope_id) scope_id
+                    FROM question_topic_bindings b LEFT JOIN topic_tags t ON t.id=b.topic_id
+                    WHERE b.question_id IN (:ids) ORDER BY b.question_id,b.topic_id FOR SHARE
+                    """, Map.of("ids", part), rs -> {
+                var scope = new TopicTag.Scope(TopicTag.Kind.valueOf(rs.getString("scope_kind")), uuid(rs, "scope_id"));
+                topics.computeIfAbsent(uuid(rs, "question_id"), ignored -> new ArrayList<>())
+                        .add(new TopicTag.Reference(uuid(rs, "topic_id"), scope));
+            });
+            for (var q : locked) result.add(!topics.containsKey(q.id()) ? q : new Question(q.id(), q.type(),
+                    q.difficulty(), q.text(), q.content(), q.hint(), q.explanation(), q.attachmentUrl(),
+                    q.attachmentAssetId(), q.difficultyLevel(), topics.get(q.id())));
         }
         return result;
     }

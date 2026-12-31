@@ -6258,6 +6258,63 @@ class AttemptStartMySqlIntegrationTest {
         assertThat(JSON.writeValueAsString(result)).doesNotContain("seed", "candidate", "selection", "configuration");
     }
 
+    @Test void topicQuotasUseOnlyPublishedIdsAndReplayAfterCatalogueChanges() throws Exception {
+        grant(ownerId, "TAG_READ");
+        var bank = IntStream.range(0, 10).mapToObj(i -> draft(QuestionType.TRUE_FALSE, 2)).toList();
+        var javaTopic = UUID.randomUUID();
+        var spring = UUID.randomUUID();
+        for (var topic : List.of(javaTopic, spring)) {
+            String name = topic.equals(javaTopic) ? "java" : "spring";
+            sql.update("""
+                    INSERT INTO topic_tags(id,scope_kind,scope_id,display_name,name_key,created_by,create_command,original_name)
+                    VALUES(UUID_TO_BIN(?),'PERSONAL_AUTHOR',UUID_TO_BIN(?),?,?,UUID_TO_BIN(?),UUID_TO_BIN(UUID()),?)
+                    """, topic.toString(), ownerId.toString(), name, name, ownerId.toString(), name);
+            for (int i = 0; i < bank.size(); i++) {
+                if (i == 9 || (i < 5) == topic.equals(javaTopic))
+                    sql.update("INSERT INTO question_topic_bindings VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?))",
+                            bank.get(i).toString(), topic.toString());
+            }
+        }
+        var queries = new ArrayList<String>();
+        observer().beforeSql = (statement, connection) -> {
+            if (statement.contains("FROM question_topic_bindings")) queries.add(statement);
+        };
+        UUID revision;
+        try {
+            revision = publish(0, bank);
+            assertThat(queries).hasSize(1);
+        } finally {
+            observer().reset();
+        }
+        binding.bind(quizId, revision);
+        var config = Configuration.stratified(10, new StratifiedQuotas(1, new UUID(0, 799),
+                List.of(new Share(new Bucket(javaTopic, null), 5_000), new Share(new Bucket(spring, null), 5_000))));
+        var command = selected(command(revision, AnswerOrder.AUTHORED, "topic-quota"), config);
+        var started = randomStarts().start(command);
+        assertCoherent(started, 10);
+        var evidence = tx.execute(status -> formRepository.findSelection(ownerId, started.formId()).orElseThrow());
+        var frozen = revisions.findById(ownerId, revision).orElseThrow();
+        assertThat(evidence.matchesRevision(frozen)).isTrue();
+        assertThat(evidence.allocation()).hasSize(10).extracting(a -> a.itemId()).doesNotHaveDuplicates();
+        assertThat(evidence.allocation().stream().filter(a -> a.bucket().topicId().equals(spring))).hasSize(5);
+        var both = frozen.items().stream().filter(i -> i.question().topicIds().size() == 2).findFirst().orElseThrow();
+        assertThat(both.question().topicIds()).containsExactlyInAnyOrder(javaTopic, spring);
+        assertThat(evidence.allocation()).anyMatch(a -> a.itemId().equals(both.id()) && a.bucket().topicId().equals(spring));
+
+        sql.update("DELETE FROM question_topic_bindings");
+        sql.update("UPDATE topic_tags SET display_name='Framework',name_key='framework',row_version=2 WHERE id=UUID_TO_BIN(?)",
+                spring.toString());
+        sql.update("UPDATE topic_tags SET retired=TRUE,row_version=row_version+1 WHERE scope_id=UUID_TO_BIN(?)",
+                ownerId.toString());
+        assertThat(revisions.findById(ownerId, revision)).contains(frozen);
+        assertThat(tx.execute(status -> formRepository.findSelection(ownerId, started.formId()).orElseThrow())
+                .allocation()).isEqualTo(evidence.allocation());
+        var replay = withSelector(input -> { throw new AssertionError("Cannot select again"); }).start(command);
+        assertThat(replay.replayed()).isTrue();
+        assertThat(replay.formId()).isEqualTo(started.formId());
+        assertThat(JSON.writeValueAsString(replay)).doesNotContain(javaTopic.toString(), spring.toString(), "allocation");
+    }
+
     @Test void stratifiedStartPersistsTenQuestionsWithExactRevisionQuotasAndReplaysWithoutSelecting() throws Exception {
         var revision = gradedBank();
         var config = stratifiedTen(4_000, 4_000, 2_000);

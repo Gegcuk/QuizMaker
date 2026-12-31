@@ -2374,7 +2374,7 @@ class StructuredFormMaterializerMySqlIntegrationTest {
         var retained = new RetainedImageServiceImpl(null, null, null, null, null, at(NOW), manager, media, metrics, null);
         var content = new PublicationContent(new QuestionHandlerFactory(List.of(new McqSingleHandler(), new FillGapHandler())), media);
         return new QuizRevisionPublicationServiceImpl(proxy(new JdbcQuizPublicationRepository(named)), revisions, retained,
-                content, at(NOW), metrics, manager, proxy(new JdbcQuestionSourceScopeRepository(named)));
+                content, at(NOW), metrics, manager, proxy(new JdbcQuestionSourceScopeRepository(named)), List.of());
     }
 
     private static UUID launchUser(boolean fullEditor) {
