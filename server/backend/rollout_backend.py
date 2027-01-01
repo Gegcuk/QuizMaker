@@ -111,6 +111,8 @@ def wait_for_ready(container):
         if health == "healthy":
             return
         time.sleep(POLL_SECONDS)
+    else:
+        raise RolloutError("Candidate private readiness timed out")
     raise RolloutError("Candidate did not pass private readiness")
 
 
@@ -324,7 +326,7 @@ def publish_release_alias(active):
         print(f"Backend release alias update warning: {warning}.", flush=True)
 
 
-def rollout(release, expected_active, deployment_id, compose, publish_configuration):
+def rollout(release, expected_active, deployment_id, compose, publish_configuration, check_schema):
     proxy("check")
     previous_port = routed_port()
     previous = port_container(previous_port)
@@ -347,6 +349,7 @@ def rollout(release, expected_active, deployment_id, compose, publish_configurat
     if len(loaded) != 2 or not IMAGE.fullmatch(loaded[0]) or loaded[1] != release:
         raise RolloutError("Loaded build does not match the verified CI release")
     active = storage.Release(release, loaded[0])
+    check_schema(active.image, after=False)
     run([*compose, "run", "--rm", "--no-deps", "quizmaker-backend", "--config-preflight"],
         "Candidate configuration preflight failed", timeout=90)
 
@@ -360,7 +363,20 @@ def rollout(release, expected_active, deployment_id, compose, publish_configurat
     switching = False
     restore_configuration = None
     try:
-        wait_for_ready(candidate)
+        try:
+            wait_for_ready(candidate)
+        except RolloutInterrupted:
+            raise
+        except RolloutError as error:
+            from flyway_schema import diagnosis
+            try:
+                output = subprocess.run(["docker", "logs", "--tail", "400", candidate], capture_output=True,
+                                        text=True, errors="replace", timeout=10)
+                detail = diagnosis(output.stdout + output.stderr)
+            except (OSError, subprocess.TimeoutExpired):
+                detail = "diagnosis unavailable"
+            raise RolloutError(f"{error} ({detail})") from None
+        check_schema(active.image, after=True)
         image, image_ref, *_ = container_state(candidate)
         if image != active.image or image_ref != candidate_ref or port_container(next_port) != candidate:
             raise RolloutError("Candidate does not match the verified CI release and port")
@@ -496,7 +512,31 @@ def main():
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGHUP, interrupted)
     signal.signal(signal.SIGINT, interrupted)
-    rollout(release, expected_active, deployment_id, compose, lambda: install(staged_compose, staged_env))
+    from flyway_schema import GateError, check_datasource, snapshot, verify_stage
+
+    def check_schema(image, *, after):
+        try:
+            report = json.loads(Path(__file__).with_name("flyway-upgrade.json").read_bytes())
+            if not after:
+                config = run([*compose, "config", "--format", "json"], "Cannot resolve migration identity")
+                environment = run(["docker", "inspect", "--format", "{{json .Config.Env}}", mysql],
+                                  "Cannot check MySQL identity")
+                check_datasource(json.loads(config), json.loads(environment))
+                digest = run(["docker", "run", "--rm", "--network", "none", "--no-healthcheck",
+                              "--entrypoint", "sha256sum", image, "/app/app.jar"],
+                             "Cannot verify image JAR digest")
+                if digest.split() != [report["jar"], "/app/app.jar"]:
+                    raise RolloutError("Loaded JAR differs from the CI upgrade candidate")
+            observed = snapshot(mysql, installed=True)
+            verify_stage(report, release, expected_active, observed, after=after)
+            print(f"Verified {'final' if after else 'serving'} Flyway history V{observed['version']}", flush=True)
+        except GateError as exc:
+            raise RolloutError(f"Flyway release gate: {exc}") from None
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+            raise RolloutError("Flyway evidence or MySQL observation unavailable") from None
+
+    rollout(release, expected_active, deployment_id, compose, lambda: install(staged_compose, staged_env),
+            check_schema)
 
 
 if __name__ == "__main__":

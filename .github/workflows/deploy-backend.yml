@@ -74,6 +74,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/backend-deploy-tools"
           cp .github/scripts/deploy_artifact.py .github/scripts/verify_production_mysql.py \
+            .github/scripts/flyway_release.py .github/scripts/flyway_schema.py \
             .github/scripts/read_active_backend_release.sh .github/scripts/write_backend_environment.py \
             server/backend/rollout_backend.py server/backend/release_storage.py "$RUNNER_TEMP/backend-deploy-tools/"
 
@@ -119,10 +120,17 @@ jobs:
           tools="$RUNNER_TEMP/backend-deploy-tools"
           cp "$tools"/rollout_backend.py "$tools"/release_storage.py "$tools"/read_active_backend_release.sh \
             "$tools"/write_backend_environment.py "$tools"/verify_production_mysql.py deployment/
+          cp "$tools"/flyway_schema.py deployment/
           cp -r server/backend/mysql-init/. deployment/mysql-init/
           cp server/backend/Dockerfile image-build/
           cp server/backend/application-prod.properties image-build/
           cp deployment-artifact/QuizMaker-*.jar image-build/
+
+      - name: Bind upgrade evidence to this CI attempt and serving release
+        if: steps.release-order.outputs.decision == 'deploy'
+        env:
+          EXPECTED_ACTIVE_SHA: ${{ steps.release-order.outputs.active_sha }}
+        run: python3 -B "$RUNNER_TEMP/backend-deploy-tools/flyway_release.py" bind
 
       - name: Build CI-tested release image
         if: steps.release-order.outputs.decision == 'deploy'
@@ -333,6 +341,14 @@ jobs:
             docker load --input "$deployment_bundle/quizmaker-backend.tar"
             rm -f -- "$deployment_bundle/quizmaker-backend.tar"
             python3 -B "$deployment_bundle/rollout_backend.py" "$candidate_env" "$mysql_container"
+
+      - name: Record verified serving release
+        if: steps.rollout.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: flyway-serving-${{ github.run_id }}-${{ github.run_attempt }}
+          path: serving.json
+          if-no-files-found: error
 
       - name: Delete consumed CI artifact
         id: artifact-cleanup
