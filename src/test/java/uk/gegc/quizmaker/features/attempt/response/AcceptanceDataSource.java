@@ -10,7 +10,7 @@ import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
-import java.util.Locale;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -22,7 +22,7 @@ final class AcceptanceDataSource extends DelegatingDataSource {
     final java.util.concurrent.atomic.AtomicBoolean failBeforeCommit = new java.util.concurrent.atomic.AtomicBoolean();
     final java.util.concurrent.atomic.AtomicBoolean failAfterCommit = new java.util.concurrent.atomic.AtomicBoolean();
     final java.util.concurrent.atomic.AtomicLong executedStatements = new java.util.concurrent.atomic.AtomicLong();
-    final List<String> selects = new CopyOnWriteArrayList<>();
+    final ConcurrentLinkedQueue<String> selects = new ConcurrentLinkedQueue<>();
     final List<Integer> sqlErrorCodes = new CopyOnWriteArrayList<>();
     private final AtomicInteger connections = new AtomicInteger();
 
@@ -54,7 +54,7 @@ final class AcceptanceDataSource extends DelegatingDataSource {
                 new Class<?>[]{PreparedStatement.class}, (proxy, method, arguments) -> {
                     if (method.getName().startsWith("execute")) {
                         executedStatements.incrementAndGet();
-                        if (sql.stripLeading().toUpperCase(Locale.ROOT).startsWith("SELECT")) selects.add(sql);
+                        if (sql.stripLeading().regionMatches(true, 0, "SELECT", 0, 6)) selects.add(sql);
                         var hook = beforeSql;
                         if (hook != null) hook.run(sql, connectionId);
                     }
@@ -78,7 +78,7 @@ final class AcceptanceDataSource extends DelegatingDataSource {
                             && arguments[0] instanceof String text ? text : null;
                     if(sql!=null) {
                         executedStatements.incrementAndGet();
-                        if(sql.stripLeading().toUpperCase(Locale.ROOT).startsWith("SELECT")) selects.add(sql);
+                        if(sql.stripLeading().regionMatches(true, 0, "SELECT", 0, 6)) selects.add(sql);
                         var before=beforeSql; if(before!=null) before.run(sql,connectionId);
                     }
                     try {

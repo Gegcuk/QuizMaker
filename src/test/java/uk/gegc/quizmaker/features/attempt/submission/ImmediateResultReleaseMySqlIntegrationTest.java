@@ -1,5 +1,7 @@
 package uk.gegc.quizmaker.features.attempt.submission;
 
+import org.junit.jupiter.api.extension.RegisterExtension;
+import uk.gegc.quizmaker.shared.testing.DatabaseTestTiming;
 import uk.gegc.quizmaker.features.result.application.ResultNoticeRestoreControl;
 import uk.gegc.quizmaker.features.result.application.ResultNoticeRetention;
 import uk.gegc.quizmaker.features.result.application.ResultNoticeRetentionAuthority;
@@ -243,6 +245,8 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAcce
         PracticeTranslationServiceImpl.class, QuestionTranslationServiceImpl.class,
         ImmediateResultReleaseMySqlIntegrationTest.Config.class})
 class ImmediateResultReleaseMySqlIntegrationTest {
+    @RegisterExtension static final DatabaseTestTiming phases = new DatabaseTestTiming();
+
     static final String SCHEMA = "immediate_release_" + UUID.randomUUID().toString().replace("-", "");
     static JdbcTemplate admin;
     static boolean schemaCreated;
@@ -265,12 +269,30 @@ class ImmediateResultReleaseMySqlIntegrationTest {
             default -> throw new IllegalArgumentException("Unsupported result test isolation");
         });
     }
-    @BeforeAll static void createManualGrantFixture(@Autowired JdbcTemplate sql) {
+    @BeforeAll static void createReleaseFixtures(@Autowired JdbcTemplate sql) {
         sql.execute("""
                 CREATE TABLE manual_release_test_grants (
                     actor_id BINARY(16), assignment_id BINARY(16), organization_id BINARY(16),
                     PRIMARY KEY (actor_id, assignment_id, organization_id)
                 ) ENGINE=InnoDB
+                """);
+        sql.execute("""
+                CREATE TABLE result_notice_test_fixture (
+                    event_id BINARY(16) PRIMARY KEY, event_json JSON NOT NULL,
+                    score INT, original BINARY(16), visible BOOLEAN NOT NULL,
+                    version BIGINT NOT NULL, occurred_at DATETIME(6) NOT NULL,
+                    KEY ix_notice_test_version (version,event_id)
+                )
+                """);
+        sql.execute("""
+                CREATE TABLE result_notice_test_score_head (
+                    group_id BINARY(16) PRIMARY KEY, source_version BIGINT NOT NULL, event_id BINARY(16) NOT NULL
+                )
+                """);
+        sql.execute("""
+                CREATE TABLE result_notice_test_certificate_head (
+                    original_id BINARY(16) PRIMARY KEY, clarification_id BINARY(16)
+                )
                 """);
     }
 
@@ -496,6 +518,10 @@ class ImmediateResultReleaseMySqlIntegrationTest {
 
     record Fixture(UUID attempt,UUID submission,List<ParticipantForm.Item> items) { }
     private Fixture fixture(List<QuestionType> families,int answered,int correct) {
+        return phases.prepare(() -> submittedFixture(families, answered, correct));
+    }
+
+    private Fixture submittedFixture(List<QuestionType> families, int answered, int correct) {
         var revision = publishNewQuiz(families);
         binding.bind(quizId,revision);
         var start=starts.start(command(revision,AnswerOrder.AUTHORED,"start-"+UUID.randomUUID()));
@@ -5497,24 +5523,6 @@ class ImmediateResultReleaseMySqlIntegrationTest {
             this.attempt = attempt;
             this.retention = retention;
             this.intake = new ResultNoticeIntake(notices, store, clock, metrics, retention);
-            sql.execute("""
-                    CREATE TABLE IF NOT EXISTS result_notice_test_fixture (
-                        event_id BINARY(16) PRIMARY KEY, event_json JSON NOT NULL,
-                        score INT, original BINARY(16), visible BOOLEAN NOT NULL,
-                        version BIGINT NOT NULL, occurred_at DATETIME(6) NOT NULL,
-                        KEY ix_notice_test_version (version,event_id)
-                    )
-                    """);
-            sql.execute("""
-                    CREATE TABLE IF NOT EXISTS result_notice_test_score_head (
-                        group_id BINARY(16) PRIMARY KEY, source_version BIGINT NOT NULL, event_id BINARY(16) NOT NULL
-                    )
-                    """);
-            sql.execute("""
-                    CREATE TABLE IF NOT EXISTS result_notice_test_certificate_head (
-                        original_id BINARY(16) PRIMARY KEY, clarification_id BINARY(16)
-                    )
-                    """);
             if (resetSource) {
                 sql.update("DELETE FROM result_notice_test_certificate_head");
                 sql.update("DELETE FROM result_notice_test_score_head");

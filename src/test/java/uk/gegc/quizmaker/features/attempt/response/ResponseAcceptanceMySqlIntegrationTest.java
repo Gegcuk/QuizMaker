@@ -1,5 +1,8 @@
 package uk.gegc.quizmaker.features.attempt.response;
 
+import org.junit.jupiter.api.extension.RegisterExtension;
+import uk.gegc.quizmaker.shared.testing.DatabaseTestTiming;
+import uk.gegc.quizmaker.features.attempt.support.AttemptQuestionBank;
 import uk.gegc.quizmaker.features.attempt.api.*;
 import uk.gegc.quizmaker.features.attempt.application.ResponseBatchAcceptanceService;
 import uk.gegc.quizmaker.features.result.application.PublicPracticeResultWork;
@@ -138,6 +141,8 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAcce
         uk.gegc.quizmaker.features.attempt.infra.repository.JdbcResponseBatchResultRepository.class,
         ResponseAcceptanceMySqlIntegrationTest.Config.class})
 class ResponseAcceptanceMySqlIntegrationTest {
+    @RegisterExtension static final DatabaseTestTiming phases = new DatabaseTestTiming();
+
     @Autowired ResponseBatchAcceptanceService batches;
     @Autowired ParticipantAttemptViewService views;
     @Autowired(required = false) PracticeHintService hints;
@@ -320,9 +325,11 @@ class ResponseAcceptanceMySqlIntegrationTest {
         ((AdjustableClock)context.getBean(Clock.class)).now=Instant.parse("2026-11-05T12:00:00Z");
         tx = new TransactionTemplate(manager); tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED); observer().reset();
         username = "acceptance-" + UUID.randomUUID().toString().substring(0, 12);
-        ownerId = user(username, true);
-        grant(ownerId, "ATTEMPT_READ", "ATTEMPT_CREATE");
-        quizId = newQuiz();
+        tx.executeWithoutResult(status -> {
+            ownerId = user(username, true);
+            grant(ownerId, "ATTEMPT_READ", "ATTEMPT_CREATE");
+            quizId = newQuiz();
+        });
         authenticate(username);
     }
 
@@ -898,29 +905,9 @@ class ResponseAcceptanceMySqlIntegrationTest {
     }
 
     private List<UUID> drafts(List<QuestionType> types) {
-        // Commit one quiz's drafts together and keep their authored order for publication.
-        return tx.execute(status -> {
-            Quiz quiz = quizzes.findById(quizId).orElseThrow();
-            var pending = types.stream().map(type -> newDraft(quiz, type)).toList();
-            questions.saveAllAndFlush(pending);
-            return pending.stream().map(Question::getId).toList();
-        });
-    }
-
-    private Question newDraft(Quiz quiz, QuestionType type) {
-        var question = new Question();
-        question.setType(type);
-        question.setDifficulty(Difficulty.EASY);
-        question.setQuestionText("Frozen " + type);
-        var content = (ObjectNode) QuestionContracts.example(type, QuestionContracts.View.AUTHOR);
-        if (type == QuestionType.FILL_GAP) {
-            content.putArray("options").add("Paris").add("Rome").add("London").add("Berlin").add("Madrid").add("Lisbon").add("Vienna");
-        }
-        question.setContent(content.toString());
-        question.setExplanation("protected-explanation");
-        question.establishSourceOwner(ownerId);
-        question.setQuizId(new ArrayList<>(List.of(quiz)));
-        return question;
+        return phases.prepare(() -> tx.execute(status ->
+                new AttemptQuestionBank(questions, quizzes.findById(quizId).orElseThrow(), ownerId)
+                        .save(types, "protected-explanation")));
     }
 
     UUID publish(long version, List<UUID> order) { return publications.publish(new Command(1, quizId, UUID.randomUUID(), version, order)).publication().revision().id(); }

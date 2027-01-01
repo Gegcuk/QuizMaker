@@ -9,7 +9,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.util.List;
-import java.util.Locale;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -22,7 +22,7 @@ final class StartDataSource extends DelegatingDataSource {
     volatile CommitHook beforeCommit;
     volatile CommitHook afterCommit;
     volatile boolean failConnection;
-    final List<String> selects = new CopyOnWriteArrayList<>();
+    final ConcurrentLinkedQueue<String> selects = new ConcurrentLinkedQueue<>();
     final List<Integer> sqlErrorCodes = new CopyOnWriteArrayList<>();
     private final AtomicInteger connections = new AtomicInteger();
 
@@ -51,7 +51,7 @@ final class StartDataSource extends DelegatingDataSource {
         return (PreparedStatement) Proxy.newProxyInstance(PreparedStatement.class.getClassLoader(),
                 new Class<?>[]{PreparedStatement.class}, (proxy, method, arguments) -> {
                     if (method.getName().startsWith("execute")) {
-                        if (sql.stripLeading().toUpperCase(Locale.ROOT).startsWith("SELECT")) selects.add(sql);
+                        if (sql.stripLeading().regionMatches(true, 0, "SELECT", 0, 6)) selects.add(sql);
                         var hook = beforeSql;
                         if (hook != null) hook.run(sql, connectionId);
                     }
