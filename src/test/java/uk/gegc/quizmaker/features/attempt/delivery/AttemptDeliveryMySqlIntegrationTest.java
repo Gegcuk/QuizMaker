@@ -46,6 +46,7 @@ import uk.gegc.quizmaker.features.question.application.*;
 import uk.gegc.quizmaker.features.question.application.impl.*;
 import uk.gegc.quizmaker.features.question.config.BaselineQuestionContractConfig;
 import uk.gegc.quizmaker.features.question.domain.model.*;
+import uk.gegc.quizmaker.features.question.domain.model.contract.ParticipantContent;
 import uk.gegc.quizmaker.features.question.domain.repository.QuestionRepository;
 import uk.gegc.quizmaker.features.question.infra.factory.QuestionHandlerFactory;
 import uk.gegc.quizmaker.features.question.infra.handler.*;
@@ -283,13 +284,22 @@ class AttemptDeliveryMySqlIntegrationTest {
         assertThat(delivery.read(started.attemptId()).form().items()).hasSize(5);
     }
 
-    @ParameterizedTest @ValueSource(strings = {"order", "item", "policy-json", "binding", "fingerprint", "fingerprint-version", "unverified", "form-position"})
+    @ParameterizedTest @ValueSource(strings = {"order", "item", "policy-json", "binding", "fingerprint", "fingerprint-version", "unverified", "form-position", "option-count"})
     void corruptOrUnsupportedEvidenceNeverBecomesAPartialOrRegeneratedForm(String fault) {
         var started = starts.start(command(prepared(), AnswerOrder.AUTHORED, "delivery"));
-        assertThat(delivery.read(started.attemptId()).form().items()).hasSize(5);
+        var items = delivery.read(started.attemptId()).form().items();
+        assertThat(items).hasSize(5);
         tx.executeWithoutResult(s -> {
             switch (fault) {
-                case "order" -> sql.update("DELETE FROM attempt_form_option LIMIT 1");
+                case "order", "option-count" -> {
+                    // Removing the first choice leaves a gap. Removing the last leaves a short, contiguous list.
+                    var options = ((ParticipantContent.Choices) items.get(0).content()).options();
+                    assertThat(options).hasSizeGreaterThan(1);
+                    int position = fault.equals("order") ? 0 : options.size() - 1;
+                    assertThat(sql.update("DELETE FROM attempt_form_option WHERE form_id=UUID_TO_BIN(?) "
+                                    + "AND item_id=UUID_TO_BIN(?) AND position=?",
+                            started.formId().toString(), items.get(0).id().toString(), position)).isOne();
+                }
                 case "item" -> sql.update("UPDATE attempt_form SET item_count=item_count+1");
                 case "policy-json" -> sql.update("UPDATE attempt_policy_snapshot SET canonical_json='{}'");
                 case "binding" -> sql.update("UPDATE question_revision_contract_bindings SET binding_hash=REPEAT('0',64)");

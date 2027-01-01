@@ -98,6 +98,31 @@ class MavenVerificationContractTest {
     }
 
     @Test
+    @DisplayName("Only the three JaCoCo agents filter classes, never the reports or checks")
+    void coverageScope_isLimitedToAgentExecutions() throws Exception {
+        Document pom = readPom();
+        for (String id : List.of("prepare-agent", "prepare-context-agent", "prepare-exclusive-context-agent")) {
+            Element agent = findExecution(pom, id).orElseThrow();
+            assertThat(textOfDescendant(agent, "goal")).isEqualTo("prepare-agent");
+            assertThat(textOfDescendant(agent, "includes")).isEqualTo("uk.gegc.quizmaker.*");
+        }
+        NodeList plugins = pom.getElementsByTagName("plugin");
+        for (int i = 0; i < plugins.getLength(); i++) {
+            Element plugin = (Element) plugins.item(i);
+            if (directChildText(plugin, "artifactId").filter("jacoco-maven-plugin"::equals).isEmpty()) continue;
+            assertThat(plugin.getElementsByTagName("excludes").getLength()).isZero();
+            NodeList includes = plugin.getElementsByTagName("includes");
+            for (int j = 0; j < includes.getLength(); j++) {
+                Node parent = includes.item(j).getParentNode();
+                if ("fileSet".equals(parent.getNodeName())) continue; // Input files for jacoco:merge.
+                Element execution = (Element) parent.getParentNode();
+                assertThat(execution.getTagName()).isEqualTo("execution");
+                assertThat(textOfDescendant(execution, "goal")).isEqualTo("prepare-agent");
+            }
+        }
+    }
+
+    @Test
     @DisplayName("context profile isolates forks and merges coverage before the unchanged check")
     void contextProfile_preservesCompleteVerification() throws Exception {
         Element profile = findElementWithDirectChildText(readPom().getDocumentElement(), "profile", "id", "context-forks").orElseThrow();

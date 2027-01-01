@@ -12,6 +12,7 @@ import org.springframework.test.context.BootstrapWith;
 import org.springframework.test.context.ContextConfiguration;
 
 import javax.xml.parsers.DocumentBuilderFactory;
+import java.io.IOException;
 import java.lang.reflect.Modifier;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -30,6 +31,18 @@ class ContextTestManifestTest {
     private static final Pattern PROGRAMMATIC = Pattern.compile(
             "new\\s+(?:\\w*ApplicationContextRunner|\\w*ApplicationContext|SpringApplicationBuilder)\\s*\\("
                     + "|SpringApplication\\.(?:run|from)\\(");
+
+    @Test
+    void everyCompiledApplicationClassIsInTheJacocoAgentScope() throws IOException {
+        // Check generated classes as well. The warmup contract runs without a main compilation.
+        Path classes = ROOT.resolve("target/classes");
+        try (var files = Files.walk(classes)) {
+            assertThat(files.filter(file -> file.toString().endsWith(".class")).map(classes::relativize).toList())
+                    .isNotEmpty()
+                    .allSatisfy(file -> assertThat(file.startsWith("uk/gegc/quizmaker"))
+                            .as("JaCoCo agent must instrument %s", file).isTrue());
+        }
+    }
 
     @Test
     void everyContextAndDatabaseSuiteIsAssignedExactlyOnce() throws Exception {

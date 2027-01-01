@@ -529,6 +529,10 @@
                         <goals>
                             <goal>prepare-agent</goal>
                         </goals>
+                        <!-- Scope the agents only. Reports and thresholds must still see every application class. -->
+                        <configuration>
+                            <includes><include>uk.gegc.quizmaker.*</include></includes>
+                        </configuration>
                     </execution>
 
                     <execution>
@@ -770,6 +774,7 @@
                                 <configuration>
                                     <propertyName>contextArgLine</propertyName>
                                     <destFile>${project.build.directory}/jacoco-context/${context.worker.id}.exec</destFile>
+                                    <includes><include>uk.gegc.quizmaker.*</include></includes>
                                 </configuration>
                             </execution>
                             <execution>
@@ -778,6 +783,7 @@
                                 <configuration>
                                     <propertyName>contextExclusiveArgLine</propertyName>
                                     <destFile>${project.build.directory}/jacoco-context/exclusive.exec</destFile>
+                                    <includes><include>uk.gegc.quizmaker.*</include></includes>
                                 </configuration>
                             </execution>
                             <execution>
