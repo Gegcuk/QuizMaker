@@ -28,6 +28,7 @@ class RolloutTest(unittest.TestCase):
     def setUp(self):
         self.port = 8080
         self.started = False
+        self.schema_check = Mock()
         self.previous_tagged = False
         self.alias_updates = []
         self.restart_enabled = False
@@ -217,10 +218,30 @@ class RolloutTest(unittest.TestCase):
         self.drain_polled = False
 
     def deploy(self):
-        rollout.rollout(RELEASE, self.previous_revision, "1-1", ["docker", "compose"], self.install)
+        rollout.rollout(RELEASE, self.previous_revision, "1-1", ["docker", "compose"], self.install,
+                        self.schema_check)
+
+    def test_unverified_starting_schema_stops_before_application_start(self):
+        self.schema_check.side_effect = rollout.RolloutError("Stale serving schema")
+        with self.assertRaisesRegex(rollout.RolloutError, "Stale serving schema"):
+            self.deploy()
+        self.assertFalse(self.started)
+        self.install.assert_not_called()
+        self.assertEqual(8080, self.port)
+
+    def test_wrong_final_schema_removes_candidate_before_switch(self):
+        self.schema_check.side_effect = [None, rollout.RolloutError("Unexpected migrated schema")]
+        with self.assertRaisesRegex(rollout.RolloutError, "Unexpected migrated schema"):
+            self.deploy()
+        self.assertTrue(self.started)
+        self.install.assert_not_called()
+        self.assertEqual(8080, self.port)
+        self.remove.assert_called_once_with(NEW_ID)
 
     def test_validates_before_switch_then_checks_live_route_after_drain(self):
         self.deploy()
+        self.assertEqual([call(NEW_IMAGE, after=False), call(NEW_IMAGE, after=True)],
+                         self.schema_check.call_args_list)
         self.assertEqual([("external", 8080), ("api", 8080), ("private", 18080), ("restart-enabled", NEW_ID),
                           ("external", 8080), ("api", 8080), ("switch", 18080), ("external", 18080), ("api", 18080),
                           "installed", ("drain", 18080), ("external", 18080), ("api", 18080), ("removed", OLD_ID)], self.events)

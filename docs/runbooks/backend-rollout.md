@@ -48,6 +48,92 @@ The SSH action runs with debug disabled. It transports settings separately from 
 
    Expect `{"status":"UP"}` and a successful `verify`. Repeat with a fresh marker for `/api/v1/api-summary` and expect HTTP 200 and the same upstream. Repeat the liveness probe against the private port with `--connect-to www.quizzence.com:443:127.0.0.1:18443` to verify the certificate, loopback listener and port mapping ahead of deployment. If the site routes through another host or either public marker cannot be matched, resolve the routing before permitting a switch. Retain the existing route if memory, the MySQL preflight, or restart compatibility is uncertain.
 
+## Flyway release evidence (#1131)
+
+The supported upgrade starts at the **one last verified serving release**. The
+database maintainer owns the synthetic fixtures and reviews any exceptional
+re-baseline. CI searches the latest 100 master deployment runs, including previous
+attempts of a repeated run. The successful `Roll out CI-verified backend` step
+with the latest completion time identifies the serving run and attempt. For
+example, if attempt 1 deployed B and attempt 2 failed before switching, B still
+serves. A newer rollout of C takes precedence even if B was retried afterwards.
+Tied latest times or a missing report for the winning attempt block the build.
+The recorded release is the CI source SHA. The deployment workflow revision and
+the parent of a PR can both differ from that SHA.
+
+The first anchor is [CD 53053041668, attempt 1](https://github.com/Gegcuk/QuizMaker/actions/runs/53053041668)
+at `39596c6f` and V238. Its 242 history records include the two historical SQL and
+DELETE pairs for each of V30 and V31. CD first verifies a fixed hash over that
+exact prefix, including rank, script, description, type, checksum and success.
+It then compares the 234 active migrations plus any later SQL against the
+replayable history ordered by version. Only the reviewed retired entries are
+excluded from that comparison. Failed rows, changed checksums, unexpected
+deletions and non-increasing new versions stop the rollout.
+
+A separate SHA-256 fingerprint identifies the physical schema. The installed V238
+anchor has the additional unique index `token_transactions.idx_tx_idempotency_key`,
+the historical `AddQuizTitleConstraint` procedure, one quiz FK instead of two
+equivalent FKs in `quiz_moderation_audit` and a different moderator FK name.
+The delete and update rules match the clean installation. The installed schema
+also uses an ASCII literal in `assignment_stop_commands.bulk_assignment_id`
+and `IGNORE_SPACE` in three answer triggers and two V108 routines. The fixture
+recreates these differences only in disposable MySQL. Both anchors are pinned.
+Changing or removing a known difference requires reviewing the fixture and the
+resulting fingerprints. Never substitute the clean fingerprint for a failed
+observation of the installed database.
+
+The installed V238 application account owns all six procedures, six functions
+and 114 triggers. Both CI upgrade paths reproduce application ownership in
+disposable databases and use CD's runtime account checks before startup and
+after readiness. If `Object definition not visible` appears, compare the counts
+of routines, readable definitions and matching definers in `information_schema`
+as the application account. Confirm the serving identity and investigate the
+ownership difference before retrying. Keep routine bodies out of incident logs.
+The check never grants extra privileges or changes production definers.
+
+1. The existing one-day CI transfer archive contains the JAR and a small
+   `flyway-upgrade.json`. The deployment tools check the source run and attempt,
+   release, digest, MySQL profile, readiness and observed serving SHA before
+   building the image. CI publishes no release archive for a PR.
+2. Inside the production concurrency group, the guard rechecks the route and
+   the existing MySQL container and volume. Before starting the application it
+   compares the image JAR digest, resolved datasource, schema-owner grants,
+   MySQL 8.4.13 settings, binary logging enabled, creator trust disabled and
+   read-only observations of Flyway history and physical objects with CI. After
+   private readiness both final fingerprints must match before switching the route.
+   An extra table left by interrupted DDL blocks rollout even with no failed
+   history row. History-only reports cannot authorize a deployment.
+3. Only after successful rollout does CD publish `flyway-serving-<run>-<attempt>`
+   containing a single `serving.json` with the release and verified schema identity.
+   This tiny report follows the repository artifact lifetime independently of
+   the transfer archive, which is removed after successful delivery. The next
+   build checks the deployment attempt, archive digest, size and file identity.
+   Do not include database dumps or application logs in either archive.
+
+### When verification stops
+
+- For an incompatible migration, read the small `flyway-upgrade-failed.json`
+  in the failed CI attempt. Use the failed version, MySQL category and
+  [local upgrade check](../testing-guide.md#required-flyway-upgrade-check-1131).
+  A green administrative install cannot override a failed application upgrade.
+- If a different release reached production while CI was running, rerun the
+  full CI check against the latest verified report. A skipped or superseded
+  release needs no new report. Retrying CD with stale evidence cannot qualify it.
+- A failed upload after a successful switch, an expired report or a missing
+  source commit requires a fresh observation. Verify the actual serving SHA,
+  successful CD run and attempt, current grants, settings and strict Flyway
+  validation. Compare the schema to a replay from that immutable commit.
+  After operator review, update the exact seed run/attempt and matching initial
+  release and schema in `flyway_release.py` and `flyway_schema.py` through review.
+  Keep the V238 prefix guard unless a separately reviewed reconciliation
+  establishes a new history. Repeat the full check. Never reuse an older
+  successful report for a later rollout.
+- For failed history, unknown schema drift or partial DDL, preserve the serving
+  backend and use the backup and isolated restore process in
+  [#430](https://github.com/Gegcuk/QuizMaker/issues/430). Verify any reconciled
+  state before declaring a new anchor. No automatic repair or rollback of DDL
+  occurs. A switch rollback protects traffic only.
+
 ## Observe a switch or recover an interrupted job
 
 1. Confirm the triggering CI run, exact artifact and old/new release identities in the job output. A candidate must have the expected immutable image revision and return `UP` through the loopback TLS listener for its slot. The job probes private readiness again immediately before the switch. After switching, the job waits for a new accepting Nginx generation and verifies the public probe against the matching upstream and the original candidate's container ID.
