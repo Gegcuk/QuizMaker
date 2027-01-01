@@ -91,6 +91,12 @@ as the application account. Confirm the serving identity and investigate the
 ownership difference before retrying. Keep routine bodies out of incident logs.
 The check never grants extra privileges or changes production definers.
 
+The `regressions` flag in CI evidence describes the additional historical
+cases. Every full build must still verify the packaged candidate on both
+the clean and installed upgrade paths, including a restart on the installed
+path. A failed parallel check prevents publication. See the
+[selection rules](../testing-guide.md#required-flyway-upgrade-check-1131).
+
 1. The existing one-day CI transfer archive contains the JAR and a small
    `flyway-upgrade.json`. The deployment tools check the source run and attempt,
    release, digest, MySQL profile, readiness and observed serving SHA before

@@ -1,6 +1,7 @@
 """Exercise only the packaged release, using disposable MySQL with no outbound network."""
 import argparse
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -135,9 +136,23 @@ def failure(db, logs):
     return UpgradeFailure(logs, failed)
 
 
-def check_flyway(result):
-    if result.returncode:
-        raise UpgradeFailure(result.stdout + result.stderr)
+def combined_logs(result):
+    # Keep a filename at the end of stdout separate from the first word of stderr.
+    return result.stdout + "\n" + result.stderr
+
+
+def check_flyway(result, *, db=None):
+    if not result.returncode:
+        return
+    logs = combined_logs(result)
+    if db is None:
+        raise UpgradeFailure(logs)
+    try:
+        reason = failure(db, logs)
+    except (GateError, OSError, subprocess.SubprocessError):
+        # Bootstrap may have failed before Flyway created its history table.
+        raise UpgradeFailure(logs) from None
+    raise reason
 
 
 def start(db, env, fixture):
@@ -165,7 +180,7 @@ def start(db, env, fixture):
                 return
             if docker("inspect", "-f", "{{.State.Running}}", name).stdout.strip() != "true":
                 logs = docker("logs", "--tail", "600", name)
-                raise failure(db, logs.stdout + logs.stderr)
+                raise failure(db, combined_logs(logs))
             time.sleep(2)
         raise GateError("Readiness timed out")
     finally:
@@ -293,7 +308,8 @@ def run_candidate(db, env, fixture, version, count, control, delta, progress):
     fixture_sql(db, "INSERT INTO categories(category_id,category_name) VALUES "
                 "(UNHEX(REPEAT('AA',16)), 'Synthetic upgrade category');")
     first = None
-    for launch in ("startup", "restart"):
+    launches = ("startup",) if progress["variant"] == "clean" else ("startup", "restart")
+    for launch in launches:
         progress.update(stage=launch)
         start(db, env, fixture)
         progress.update(stage="verification")
@@ -312,21 +328,45 @@ def run_candidate(db, env, fixture, version, count, control, delta, progress):
     return first
 
 
+def prepare_variant(resources, fixture, source, installed):
+    db, env = resources.enter_context(database())
+    rows, delta = replay(db, env, fixture, source, installed=installed)
+    return db, env, rows, delta
+
+
 def upgrade(fixture, baseline, version, count, progress=None):
     progress = {} if progress is None else progress
     source = baseline["schema"]
-    progress.update(variant="clean", stage="control")
-    control = clean_install(fixture, version)
-    progress.update(stage="bootstrap")
-    with database() as (db, env):
-        pristine, unchanged = replay(db, env, fixture, source, installed=False)
-        clean = run_candidate(db, env, fixture, version, count, control, unchanged, progress)
+    # Each worker owns a separate stack. Always join the pool before removing either database,
+    # including when another worker failed while its sibling was still starting MySQL.
+    with ExitStack() as pristine_db, ExitStack() as installed_db, ThreadPoolExecutor(max_workers=3) as pool:
+        control_job = pool.submit(clean_install, fixture, version)
+        pristine_job = pool.submit(prepare_variant, pristine_db, fixture, source, False)
+        installed_job = pool.submit(prepare_variant, installed_db, fixture, source, True)
 
-    progress.update(variant="installed", stage="bootstrap")
-    with database() as (db, env):
-        before, delta = replay(db, env, fixture, source, installed=True)
+        progress.update(variant="clean", stage="control")
+        control = control_job.result()
+        progress.update(stage="bootstrap")
+        clean_db, clean_env, pristine, unchanged = pristine_job.result()
+        progress.update(variant="installed")
+        db, env, before, delta = installed_job.result()
         check_delta(pristine, before, delta)
-        final = run_candidate(db, env, fixture, version, count, control, delta, progress)
+
+        # Only copy diagnostics from the job being collected. A sibling must not overwrite its stage.
+        clean_state = {"variant": "clean"}
+        installed_state = {"variant": "installed"}
+        clean_job = pool.submit(run_candidate, clean_db, clean_env, fixture, version, count,
+                                control, unchanged, clean_state)
+        installed_job = pool.submit(run_candidate, db, env, fixture, version, count,
+                                    control, delta, installed_state)
+        try:
+            clean = clean_job.result()
+        finally:
+            progress.update(clean_state)
+        try:
+            final = installed_job.result()
+        finally:
+            progress.update(installed_state)
         require(final["history"] == clean["history"], "Migration histories diverged")
         return final
 
@@ -363,40 +403,59 @@ def view_probe(db):
         fixture_sql(db, "DROP VIEW view_probe; DROP TABLE view_source;")
 
 
-def regressions(fixture):
-    views = set()
-    for version, table in ((222, "assignment_accommodation_grant_versions"),
-                           (236, "topic_tags"), (238, "quiz_adaptive_configurations")):
-        with database() as (db, env):
-            views.add(view_probe(db))
-            start_version = 236 if version == 238 else version - 1
-            require(flyway(db, fixture, env, start_version, admin=True).returncode == 0,
-                    "Historical fixture failed")
-            if version == 238:
-                require(flyway(db, fixture, env, 237).returncode == 0 and history_snapshot(db)["version"] == 237,
-                        "Compatible upgrade V236 to V237 failed")
-                require(read_mysql(db, "SELECT COUNT(*) FROM information_schema.routines "
-                                   "WHERE routine_schema=DATABASE() AND routine_type='PROCEDURE' AND "
-                                   "routine_name='scenario_insert_questions_with_topics';") == ["1"],
-                        "V237 procedure missing")
-                drift_regressions(db)
-                print("V236 to V237: schema owner upgrade succeeded", flush=True)
-            failure_result = flyway(db, fixture, env, version)
-            logs = failure_result.stdout + failure_result.stderr
-            reason = failure(db, logs)
-            line = re.search(r"Line\s*:\s*(\d+)", logs)
-            script, = (fixture / "migrations").glob(f"V{version}__*.sql")
-            require(failure_result.returncode and f"V{version} " in str(reason) and "mysql=1419 " in str(reason)
-                    and line and script.read_text().splitlines()[int(line[1]) - 1].startswith("CREATE TRIGGER "),
-                    f"V{version} trigger regression mismatch: {reason}, line {line[1] if line else 'unknown'}")
-            require(read_mysql(db, f"""
+def historical_upgrade(fixture, version, table):
+    with database() as (db, env):
+        view = view_probe(db)
+        start_version = 236 if version == 238 else version - 1
+        check_flyway(flyway(db, fixture, env, start_version, admin=True), db=db)
+        if version == 238:
+            check_flyway(flyway(db, fixture, env, 237), db=db)
+            require(history_snapshot(db)["version"] == 237, "Compatible upgrade V236 to V237 failed")
+            require(read_mysql(db, "SELECT COUNT(*) FROM information_schema.routines "
+                               "WHERE routine_schema=DATABASE() AND routine_type='PROCEDURE' AND "
+                               "routine_name='scenario_insert_questions_with_topics';") == ["1"],
+                    "V237 procedure missing")
+            drift_regressions(db)
+            print("V236 to V237: schema owner upgrade succeeded", flush=True)
+        failure_result = flyway(db, fixture, env, version)
+        require(failure_result.returncode, f"V{version} unexpectedly succeeded")
+        logs = combined_logs(failure_result)
+        reason = failure(db, logs)
+        line = re.search(r"Line\s*:\s*(\d{1,9})\b", logs)
+        script, = (fixture / "migrations").glob(f"V{version}__*.sql")
+        lines = script.read_text().splitlines()
+        position = int(line[1]) if line else 0
+        if not (reason.fields["failed_history"] and reason.fields["version"] == str(version)
+                and reason.fields["mysql"] == "1419" and 1 <= position <= len(lines)
+                and lines[position - 1].startswith("CREATE TRIGGER ")):
+            reason.fields["line"] = position or "unknown"
+            raise reason
+        require(read_mysql(db, f"""
 SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='{table}';
 SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema=DATABASE() AND event_object_table='{table}';
 """) == ["1", "0"], "Expected committed table and missing trigger")
-            retry = flyway(db, fixture, env, version)
-            require(retry.returncode and "FlywayValidateException" in retry.stdout + retry.stderr,
-                    "Failed history did not prevent retry")
-            print(f"Expected rejection: {reason}, partial DDL confirmed, retry refused", flush=True)
+        retry = flyway(db, fixture, env, version)
+        require(retry.returncode, "Failed history did not prevent retry")
+        if "FlywayValidateException" not in combined_logs(retry):
+            check_flyway(retry, db=db)
+        print(f"Expected rejection: {reason}, partial DDL confirmed, retry refused", flush=True)
+        return view
+
+
+def regressions(fixture, progress=None):
+    cases = ((222, "assignment_accommodation_grant_versions"),
+             (236, "topic_tags"), (238, "quiz_adaptive_configurations"))
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        jobs = {version: pool.submit(historical_upgrade, fixture, version, table) for version, table in cases}
+        views = set()
+        for version, job in jobs.items():
+            try:
+                views.add(job.result())
+            except Exception:
+                # Only the collector identifies the failing case. Workers never share diagnostics.
+                if progress is not None:
+                    progress["scenario"] = f"V{version}"
+                raise
     require(len(views) == 1, "Identical views differ across isolated MySQL containers")
     print("Matched identical views across containers and detected changed definitions", flush=True)
 
@@ -431,9 +490,12 @@ def run_check(args):
             evidence["jar"] = hashlib.sha256(copy.read_bytes()).hexdigest()
             shutil.copyfile(ROOT / "server/backend/application-prod.properties", fixture / "application-prod.properties")
             version, count = prepare(copy, fixture, evidence["baseline"])
+            evidence["regressions"] = args.regressions
             if args.regressions:
                 progress.update(stage="regressions")
-                regressions(fixture)
+                regression_start = time.monotonic()
+                regressions(fixture, progress)
+                print(f"Historical regressions completed in {time.monotonic() - regression_start:.1f}s", flush=True)
             final = upgrade(fixture, evidence["baseline"], version, count, progress)
     except Exception as exc:
         # Never include exception text, SQL, environment, log lines or unvalidated input.

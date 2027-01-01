@@ -3,6 +3,8 @@
 import ast
 from pathlib import Path
 import re
+import subprocess
+import textwrap
 import unittest
 
 from verify_production_mysql import MYSQL_IMAGE
@@ -75,6 +77,28 @@ class CiWorkflowContractTest(unittest.TestCase):
         self.assertEqual("classify-changes", value(build, "needs", 4))
         self.assertEqual("!cancelled() && (needs.classify-changes.result != 'success' || "
                          "needs.classify-changes.outputs.docs_only != 'true')", value(build, "if", 4))
+
+    def test_flyway_command_always_checks_the_jar_and_defaults_to_extended_coverage(self):
+        classifier = block(self.ci, "  classify-changes:")
+        self.assertEqual("steps.changes.outcome != 'success' || steps.changes.outputs.flyway_regressions != 'false'",
+                         value(classifier, "flyway_regressions", 6))
+        step = block(self.ci, "      - name: Verify packaged Flyway upgrade and readiness")
+        self.assertEqual("needs.classify-changes.result != 'success' || "
+                         "needs.classify-changes.outputs.flyway_regressions != 'false'",
+                         value(step, "FLYWAY_REGRESSIONS", 10))
+        script = textwrap.dedent(block(step, "        run: |"))
+        stubs = """
+        docker() { return 0; }
+        python3() { printf '%s\\n' "$@"; }
+        """
+        for mode in ("false", "true", "", "invalid"):
+            with self.subTest(mode=mode):
+                result = subprocess.run(["bash", "-c", stubs + script], check=True, text=True,
+                                        capture_output=True, env={"FLYWAY_REGRESSIONS": mode, "RUNNER_TEMP": "/ci tmp"})
+                expected = ["-B", "tools/testing/flyway_upgrade.py", "--baseline", "/ci tmp/serving.json"]
+                if mode != "false":
+                    expected.append("--regressions")
+                self.assertEqual(expected, result.stdout.splitlines())
 
     def test_only_master_push_builds_upload_an_artifact_and_successful_ones_can_seek_release(self):
         build = block(self.ci, "  build-and-test:")

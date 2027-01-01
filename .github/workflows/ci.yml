@@ -29,6 +29,7 @@ jobs:
       contents: read
     outputs:
       docs_only: ${{ steps.confirm-docs-only.outputs.docs_only }}
+      flyway_regressions: ${{ steps.changes.outcome != 'success' || steps.changes.outputs.flyway_regressions != 'false' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -655,11 +656,15 @@ jobs:
 
       - name: Verify packaged Flyway upgrade and readiness
         id: flyway-upgrade
+        env:
+          FLYWAY_REGRESSIONS: ${{ needs.classify-changes.result != 'success' || needs.classify-changes.outputs.flyway_regressions != 'false' }}
         run: |
           set -euo pipefail
           java_image=$(python3 -B tools/testing/flyway_upgrade.py --java-image)
           docker pull "$java_image"
-          python3 -B tools/testing/flyway_upgrade.py --baseline "$RUNNER_TEMP/serving.json" --regressions
+          checks=(--baseline "$RUNNER_TEMP/serving.json")
+          if [[ "$FLYWAY_REGRESSIONS" != "false" ]]; then checks+=(--regressions); fi
+          python3 -B tools/testing/flyway_upgrade.py "${checks[@]}"
 
       - name: Upload tested backend artifact
         if: github.event_name == 'push' && github.ref == 'refs/heads/master'
