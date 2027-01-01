@@ -5163,6 +5163,13 @@ leave batch rewriting off the application pool. Keep DDL such as `TRUNCATE` outs
 the batch. The rollback case forces a duplicate key on the final statement and
 checks the original row from the application pool.
 
+`QuestionRevisionContractsMySqlIntegrationTest`, `FixedFormMySqlIntegrationTest`
+and `PolicySnapshotMySqlIntegrationTest` also batch their fixture writes before
+and after each case. Reset fault hooks first. Keep the post-commit legacy marker
+and constraint checks on the original datasource so they observe committed state.
+The application writers, fault injection and competing transactions still use
+their own connections.
+
 `AttemptSubjectSchemaMySqlIntegrationTest` compares Flyway/`validate` and controlled `create-drop`
 in separate, generated `quizmaker_535_schema_<id>` catalogs. It never drops shared test catalogs.
 Its test-only administrative connection uses `TEST_MYSQL_PORT` and optional
@@ -6822,6 +6829,63 @@ with two checks on the agent scope and two additional corrupt option cases.
 The delivery tests now delete a specific first or last choice to exercise
 both a position gap and a short contiguous list. Application bytecode and
 coverage denominators matched. No line lost covered instructions or branches.
+
+### Reusing MySQL test data (#1160)
+
+In `LearningConformanceMySqlIntegrationTest`, four reversible corruption
+scenarios can reuse one released incorrect answer. Each can create it through
+the real writers. Its automatic result and history evidence must match before
+use and after restoration. The case holds the fixture exclusively until its
+cleanup checks pass. Multi-attempt, timing and other history scenarios still
+create their own data. Each checksum comparison queries the current catalog
+and reads all checksums again in one statement per table set.
+
+In `QuizPublicationHttpMySqlIntegrationTest`, the first ordinary formal exam
+creates all 40 true/false questions through HTTP. Subsequent exams retain only
+the immutable question content and difficulty from that example. Each teacher
+creates a fresh quiz and the first question via HTTP. The fixture persists the
+remaining 39 questions in one transaction with new IDs and source authorities.
+Check the ordered bank and ownership after commit. Publication, release and
+assignment requests still run over HTTP. Custom and mixed banks keep their
+original creation paths.
+
+Run the two fixture controls independently on disposable MySQL.
+
+```bash
+./mvnw -o test '-Dtest=LearningConformanceMySqlIntegrationTest#groupedChecksumsMatchIndividualReadsForBothTableSets'
+./mvnw -o test '-Dtest=QuizPublicationHttpMySqlIntegrationTest#formalExamDraftsKeepSeparateQuestionsAndOwnersForIdenticalContent'
+```
+
+One local sequential `clean test` run of these two suites and the three
+cleanup suites above used JDK 17 and a fresh MySQL 8.4.13 instance on each
+side of the comparison. All 409 invocations from `2f709ba2` passed along
+with the two new controls. The connection count is the change in the MySQL
+global `Connections` counter across each Maven run.
+
+| Local measurement | Before | After |
+| --- | ---: | ---: |
+| Three cleanup suites, sum of Surefire durations | 65.81 s | 53.87 s |
+| Learning conformance | 75.39 s | 58.50 s |
+| Publication HTTP | 133.73 s | 114.45 s |
+| Five suites, elapsed time including clean compilation | 344.91 s | 292.28 s |
+| MySQL connections | 5,866 | 3,415 |
+
+In the full four-worker verification the sum of those five class times
+fell from 345.51 s to 290.21 s. Elapsed time including database setup
+was effectively unchanged at 1,421.49 s and 1,421.23 s. In the final run,
+the last worker to finish spent 665.61 s in `AttemptStartMySqlIntegrationTest`.
+Classes moved between workers across runs. All 13,814 original invocations
+and six new cases passed. Application bytecode matched, and no source line
+lost covered instructions or branches in the merged JaCoCo report.
+
+Three other sources of coverage depended on timing. The OAuth exchange test
+invokes scheduled cleanup directly so crossing a particular minute is
+irrelevant. The cancellation tests use a dependent future to exercise both
+persisted job cancellation and a cancelled chunk in an active job. The
+concurrent cancellation tests still run. The formal retake test advances
+the test clock between grades. It verifies that the certificate references
+the winning release even when an invalid, unpublished score and a lower
+published score precede it. This makes the order independent of random IDs.
 
 ### Live worker progress and fixed-plan diagnostics
 
