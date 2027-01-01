@@ -6887,6 +6887,52 @@ the test clock between grades. It verifies that the certificate references
 the winning release even when an invalid, unpublished score and a lower
 published score precede it. This makes the order independent of random IDs.
 
+### Preparing exam attempts and certificates (#1160)
+
+`AttemptStartMySqlIntegrationTest` runs sequentially within one worker and
+owns one disposable catalog. The fixture saves a question bank in one
+transaction. The 5- and 40-question controls verify one quiz read and one
+commit, then check membership, type and owner from committed rows.
+Formal exams still accept 20 answers and execute 19 navigation commands.
+The next command uses the cursor and state version returned by the previous
+command. The comparable-form retake test cross-checks all 20 deliveries.
+
+Use `@FromIssuedExam` only when an already issued certificate is the starting
+point of a test. The first use of each variant (one attempt, ordinary retake,
+risk retake) builds the exam through the real services. `IssuedExamRows`
+captures committed rows inside the same catalog. Each reuse restores them
+in a transaction with active foreign keys and triggers. When a new table
+contributes to issuance, check the parent-before-child order and whether a
+trigger already recreates its rows. Keep the ordinary setup for tests that
+exercise the actual issue process. Run the controls on disposable MySQL.
+
+```bash
+./mvnw -o test '-Dtest=AttemptStartMySqlIntegrationTest#draftBanksCommitOnceAndLoadTheQuizOnceRegardlessOfSize+restoringIssuedExamDiscardsCorrectionsAndTheirAuthority+rollingBackAnExamRestoreLeavesNoPartialFixtureAndAllowsRetry+realCertificateRetakesKeepTheComparableFormAndRestoreOnlyTheCurrentRiskPredecessor'
+```
+
+Local comparison with `57079862` on JDK 17 and MySQL 8.4.13. Each standalone
+run used a fresh server and `clean test`. The method groups count the same
+362 invocations. The class duration also includes setup, shutdown and the
+five new checks. MySQL counters cover the entire standalone Maven run.
+
+| Local measurement | Before | After |
+| --- | ---: | ---: |
+| 49 certificate lifecycle cases | 190.53 s | 31.33 s |
+| 45 formal exam cases | 160.17 s | 127.79 s |
+| Other 268 cases | 107.16 s | 96.44 s |
+| Standalone class | 477.82 s | 278.50 s |
+| Standalone Maven including compilation | 546.60 s | 346.59 s |
+| MySQL `Com_select` | 497,461 | 246,972 |
+| MySQL `Com_commit` | 36,266 | 18,433 |
+
+With four isolated workers the class took 665.61 s before and 405.24 s
+after. The parallel phase took 1,118.04 s and 1,054.66 s respectively.
+The full verification including database setup went from 1,421.23 s to
+1,368.13 s. Work on the other three workers overlapped the class.
+All 13,820 prior invocations and five new checks passed. Application
+bytecode and the instruction and branch counts on every covered line
+matched across the two merged JaCoCo reports.
+
 ### Live worker progress and fixed-plan diagnostics
 
 With isolated context workers, the verification step keeps the detailed Maven output in the
