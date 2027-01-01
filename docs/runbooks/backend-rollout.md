@@ -82,6 +82,15 @@ Changing or removing a known difference requires reviewing the fixture and the
 resulting fingerprints. Never substitute the clean fingerprint for a failed
 observation of the installed database.
 
+The installed V238 application account owns all six procedures, six functions
+and 114 triggers. Both CI upgrade paths reproduce application ownership in
+disposable databases and use CD's runtime account checks before startup and
+after readiness. If `Object definition not visible` appears, compare the counts
+of routines, readable definitions and matching definers in `information_schema`
+as the application account. Confirm the serving identity and investigate the
+ownership difference before retrying. Keep routine bodies out of incident logs.
+The check never grants extra privileges or changes production definers.
+
 1. The existing one-day CI transfer archive contains the JAR and a small
    `flyway-upgrade.json`. The deployment tools check the source run and attempt,
    release, digest, MySQL profile, readiness and observed serving SHA before

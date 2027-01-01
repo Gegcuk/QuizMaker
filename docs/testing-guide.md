@@ -5266,6 +5266,12 @@ In two separate disposable databases it bootstraps V238 as an administrator and
 checks the pinned clean and [installed variants](runbooks/backend-rollout.md#flyway-release-evidence-1131).
 The installed fixture uses only the historical V44 procedure definition and
 recreates the reviewed V108 definitions under their original session mode.
+Both V238 fixtures reproduce the application's ownership of triggers and routines.
+The pinned MySQL image supplies `mysqldump` for this step. It streams only
+historical program definitions in memory from a disposable database. The fixture
+sets the synthetic account as definer before any later migrations run. No rows
+are exported, no file is uploaded and the account receives no additional grants.
+
 The schema owner replays later migrations to the serving version. The fixture
 checks the ordered history and installed physical digest against serving evidence,
 then seeds a synthetic category. Extend this fixture with relevant pre-existing
@@ -5276,6 +5282,18 @@ disposable credentials, offline substitutes and the schema owner. Every launch
 must pass private readiness, retain the fixture and match the independent clean
 install plus exactly the reviewed differences for that variant. Flyway must
 validate with no pending work. Restart must preserve both history and structure.
+
+The administrative control uses a third disposable container. Each database
+has the name `quizmakerdb` because MySQL adds local schema qualifiers to
+view definitions. This keeps the original SQL, including literals and references
+to other schemas, intact. Regression tests check that identical views match
+across containers and that adding a filter changes the fingerprint.
+
+Before startup and after each launch on both upgrade paths, CI calls the same
+`snapshot()` as CD with the application account. The administrative inventory
+checks completeness. If the application cannot read a routine definition or
+the inventories differ, CI fails. Only CD checks the retired V30/V31 history
+prefix that exists on the installed server.
 
 CI and CD hash sorted JSON rows from MySQL metadata. These cover tables, ordered
 columns, indexes, keys, FK actions, checks, triggers, routine bodies and parameters,

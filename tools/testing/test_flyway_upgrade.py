@@ -1,5 +1,5 @@
 """Offline contracts for the two upgrade paths and bounded diagnostics."""
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 import hashlib
 import io
 import json
@@ -30,15 +30,16 @@ class UpgradeFixtureTest(unittest.TestCase):
         clean, installed = {"table", "original FK"}, {"table", "historical FK"}
         serving = installed | {"added in V239"}
         source = {"version": 239, "count": 235, "history": "a" * 64}
+        baseline = {**source, "objects": gate.physical_digest(serving)}
         with patch.object(gate, "CLEAN_V238", gate.physical_digest(clean)), \
                 patch.object(gate, "INSTALLED_V238", gate.physical_digest(installed)), \
                 patch.object(gate, "installed_fixture") as ddl, \
                 patch.object(gate, "flyway", return_value=SimpleNamespace(returncode=0)) as migrate, \
-                patch.object(gate, "history_snapshot", return_value=source), \
+                patch.object(gate, "snapshot", return_value=baseline) as snapshot, \
                 patch.object(gate, "object_rows", side_effect=[clean, installed, serving] * 2):
-            baseline = {**source, "objects": gate.physical_digest(serving)}
             rows, delta = gate.replay("fixture", {}, None, baseline, installed=True)
             ddl.assert_called_once()
+            snapshot.assert_called_once_with("fixture")
             self.assertEqual(serving, rows)
             gate.check_delta(clean | {"added in V239"}, rows, delta)
             self.assertEqual({"admin": True}, migrate.call_args_list[0].kwargs)
@@ -46,10 +47,46 @@ class UpgradeFixtureTest(unittest.TestCase):
             with self.assertRaisesRegex(gate.GateError, "physical schema"):
                 gate.replay("fixture", {}, None, {**baseline, "objects": "b" * 64}, installed=True)
 
+    def test_control_uses_an_independent_container_with_the_candidate_database_name(self):
+        with patch.object(gate, "database", return_value=nullcontext(("control-db", {}))), \
+                patch.object(gate, "flyway", return_value=SimpleNamespace(returncode=0)) as migrate, \
+                patch.object(gate, "object_rows", return_value={"view"}) as rows:
+            self.assertEqual({"view"}, gate.clean_install("fixture", 239))
+            migrate.assert_called_once_with("control-db", "fixture", {}, 239, admin=True)
+            rows.assert_called_once_with("control-db", gate.DB)
+        env = {"MYSQL_ROOT_PASSWORD": "fixture", "MYSQL_PASSWORD": "fixture"}
+        self.assertEqual(gate.datasource(env, admin=True)["SPRING_DATASOURCE_URL"],
+                         gate.datasource(env)["SPRING_DATASOURCE_URL"])
+
+    def test_admin_visibility_cannot_mask_incomplete_runtime_inventory(self):
+        rows = {"table", "routine"}
+        with patch.object(gate, "snapshot", side_effect=gate.GateError("Object definition not visible")), \
+                self.assertRaisesRegex(gate.GateError, "not visible"):
+            gate.runtime_snapshot("db", rows)
+        with patch.object(gate, "snapshot", return_value={"objects": gate.physical_digest({"table"})}), \
+                self.assertRaisesRegex(gate.GateError, "observations differ"):
+            gate.runtime_snapshot("db", rows)
+
+    def test_check_after_both_launches_uses_the_cd_snapshot(self):
+        rows = {"view", "routine"}
+        schema = {"objects": gate.physical_digest(rows), "version": 239, "count": 235}
+        with redirect_stdout(io.StringIO()), patch.object(gate, "fixture_sql"), patch.object(gate, "start"), \
+                patch.object(gate, "object_rows", return_value=rows), \
+                patch.object(gate, "read_mysql", return_value=["1"]), \
+                patch.object(gate, "flyway", return_value=SimpleNamespace(returncode=0)), \
+                patch.object(gate, "snapshot", side_effect=[schema, gate.GateError("invisible on restart")]), \
+                self.assertRaisesRegex(gate.GateError, "invisible on restart"):
+            gate.run_candidate("db", {}, None, 239, 235, rows, (set(), set()), {"variant": "installed"})
+
     def test_historical_ddl_is_limited_to_disposable_containers(self):
         with patch.object(gate, "admin_query") as query, self.assertRaises(gate.GateError):
             gate.installed_fixture("existing-mysql", Path("."))
         query.assert_not_called()
+        with patch.object(gate, "docker") as docker, patch.object(gate, "objects", return_value="other"):
+            for db in ("existing-mysql", "qm-upgrade-" + "a" * 20):
+                with self.assertRaises(gate.GateError):
+                    gate.restore_v238_ownership(db)
+            docker.assert_not_called()
 
 
 class FailureReportTest(unittest.TestCase):

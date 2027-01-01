@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / ".github/scripts"))
 from flyway_release import LIMIT, check_baseline
 from flyway_schema import (GateError, INITIAL, INSTALLED_V238, OBJECT_SQL, PROFILE, diagnosis_fields,
-                           history_snapshot, physical_digest, physical_rows, profile, read_mysql, require)
+                           history_snapshot, physical_digest, physical_rows, profile, read_mysql, require, snapshot)
 from verify_production_mysql import MYSQL_IMAGE
 
 JAVA = "eclipse-temurin:17-jre-jammy@sha256:5a08413e590b6e5a47435cd77447bd965c76317a627dcc9b8239a43db5bde096"
@@ -109,14 +109,14 @@ def java(db, fixture, env, *command, background=False):
                   "java", "-Xmx768m", "-XX:ActiveProcessorCount=2", *command, env=env, check=background)
 
 
-def datasource(env, admin=False, schema=DB):
-    return {"SPRING_DATASOURCE_URL": URL.format(schema),
+def datasource(env, admin=False):
+    return {"SPRING_DATASOURCE_URL": URL.format(DB),
             "SPRING_DATASOURCE_USERNAME": "root" if admin else RUNTIME,
             "SPRING_DATASOURCE_PASSWORD": env["MYSQL_ROOT_PASSWORD" if admin else "MYSQL_PASSWORD"]}
 
 
-def flyway(db, fixture, env, target, admin=False, schema=DB, operation="migrate"):
-    return java(db, fixture, datasource(env, admin, schema), "-cp", "/fixture:/fixture/lib/*",
+def flyway(db, fixture, env, target, admin=False, operation="migrate"):
+    return java(db, fixture, datasource(env, admin), "-cp", "/fixture:/fixture/lib/*",
                 "UpgradeFixture", operation, str(target))
 
 
@@ -177,6 +177,26 @@ def fixture_sql(db, statement):
            'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -u"$MYSQL_USER" "$MYSQL_DATABASE"', sql=statement)
 
 
+def restore_v238_ownership(db):
+    """Recreate just the pinned historical programs with the synthetic schema owner as definer."""
+    require(re.fullmatch("qm-upgrade-[0-9a-f]{20}", db), "Expected an isolated upgrade fixture")
+    require(objects(db, DB) in (CLEAN_V238, INSTALLED_V238), "Unrecognized V238 program source")
+    # MySQL 8.4 emits creation mode, charset, collation and trigger order with the definitions.
+    programs = docker("exec", db, "sh", "-ec",
+                      'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysqldump -uroot --no-create-info --no-data '
+                      '--routines --triggers --add-drop-trigger --set-gtid-purged=OFF --skip-comments '
+                      '--skip-lock-tables --no-tablespaces "$MYSQL_DATABASE"').stdout
+    # Only the pinned V238 CREATE headers are rewritten, before any candidate SQL runs.
+    programs = re.sub(r"(?m)^(CREATE |/\*!50003 CREATE\*/ /\*!50017 )DEFINER=`root`@`(?:localhost|%)`",
+                      rf"\g<1>DEFINER=`{RUNTIME}`@`%`", programs)
+    admin_query(db, f"USE {DB};\n" + programs)
+    require(read_mysql(db, """
+SELECT COUNT(*) FROM information_schema.routines
+WHERE routine_schema=DATABASE() AND definer<>CURRENT_USER();
+SELECT COUNT(*) FROM information_schema.triggers
+WHERE trigger_schema=DATABASE() AND definer<>CURRENT_USER();
+""") == ["0", "0"], "V238 programs must belong to the application user")
+
 
 def installed_fixture(db, fixture):
     """Only replay the reviewed differences in our disposable V238 bootstrap database."""
@@ -206,6 +226,7 @@ SET SESSION sql_mode=CONCAT('IGNORE_SPACE,',@@sql_mode);
 {answers}
 DELIMITER ;
 """)
+    restore_v238_ownership(db)
 
 
 def admin_query(db, sql):
@@ -214,7 +235,7 @@ def admin_query(db, sql):
 
 
 def object_rows(db, schema):
-    # Only the fixture creator can see all routine bodies on an administrative bootstrap.
+    # Independent inventory for the administrative clean install and the two pinned anchors.
     return physical_rows(admin_query(db, f"USE {schema};\n" + OBJECT_SQL).splitlines())
 
 
@@ -222,10 +243,19 @@ def objects(db, schema):
     return physical_digest(object_rows(db, schema))
 
 
-def clean_install(db, env, fixture, version):
-    admin_query(db, "CREATE DATABASE control CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;")
-    check_flyway(flyway(db, fixture, env, version, admin=True, schema="control"))
-    return object_rows(db, "control")
+def runtime_snapshot(db, rows):
+    # Use CD's actual schema-owner probe. Administrative inventory is only a completeness check.
+    observed = snapshot(db)
+    require(observed["objects"] == physical_digest(rows), "Runtime and admin schema observations differ")
+    return observed
+
+
+def clean_install(fixture, version):
+    # MySQL qualifies local view references with the database name. Isolate by container,
+    # keeping the same catalog name without editing view SQL, literals or external references.
+    with database() as (db, env):
+        check_flyway(flyway(db, fixture, env, version, admin=True))
+        return object_rows(db, DB)
 
 
 def check_delta(clean, installed, delta):
@@ -242,20 +272,23 @@ def replay(db, env, fixture, source, *, installed):
         installed_fixture(db, fixture)
         anchor = object_rows(db, DB)
         require(physical_digest(anchor) == INSTALLED_V238, "Installed V238 fixture differs")
+    else:
+        restore_v238_ownership(db)
     # Only V238 needs privileged bootstrap. Later releases must replay as the runtime owner.
     before = anchor
     if source["version"] > 238:
         check_flyway(flyway(db, fixture, env, source["version"]))
         before = object_rows(db, DB)
-    history = history_snapshot(db)
-    require(history == {k: source[k] for k in history}, "Recreated Flyway baseline differs")
+    observed = runtime_snapshot(db, before)
+    require(all(observed[key] == source[key] for key in ("version", "count", "history")),
+            "Recreated Flyway baseline differs")
     if installed:
-        require(physical_digest(before) == source["objects"], "Serving physical schema differs")
+        require(observed["objects"] == source["objects"], "Serving physical schema differs")
     return before, (clean - anchor, anchor - clean)
 
 
 def run_candidate(db, env, fixture, version, count, control, delta, progress):
-    print(progress["variant"], "bootstrap verified", flush=True)
+    print(progress["variant"], "bootstrap and runtime snapshot verified", flush=True)
     progress.update(stage="seeding")
     fixture_sql(db, "INSERT INTO categories(category_id,category_name) VALUES "
                 "(UNHEX(REPEAT('AA',16)), 'Synthetic upgrade category');")
@@ -265,8 +298,8 @@ def run_candidate(db, env, fixture, version, count, control, delta, progress):
         start(db, env, fixture)
         progress.update(stage="verification")
         rows = object_rows(db, DB)
+        final = runtime_snapshot(db, rows)
         check_delta(control, rows, delta)
-        final = {**history_snapshot(db), "objects": physical_digest(rows)}
         require(final["version"] == version and final["count"] == count, "Unexpected final version")
         require(read_mysql(db, "SELECT COUNT(*) FROM categories WHERE category_id=UNHEX(REPEAT('AA',16)) "
                            "AND category_name='Synthetic upgrade category';") == ["1"], "Fixture changed")
@@ -275,18 +308,18 @@ def run_candidate(db, env, fixture, version, count, control, delta, progress):
             check_flyway(flyway(db, fixture, env, version, operation="validate"))
         else:
             require(final == first, "Schema changed on restart")
-        print(progress["variant"], launch, "readiness UP", flush=True)
+        print(progress["variant"], launch, "readiness UP, runtime snapshot verified", flush=True)
     return first
 
 
 def upgrade(fixture, baseline, version, count, progress=None):
     progress = {} if progress is None else progress
     source = baseline["schema"]
-    progress.update(variant="clean", stage="bootstrap")
+    progress.update(variant="clean", stage="control")
+    control = clean_install(fixture, version)
+    progress.update(stage="bootstrap")
     with database() as (db, env):
         pristine, unchanged = replay(db, env, fixture, source, installed=False)
-        progress.update(stage="control")
-        control = clean_install(db, env, fixture, version)
         clean = run_candidate(db, env, fixture, version, count, control, unchanged, progress)
 
     progress.update(variant="installed", stage="bootstrap")
@@ -317,10 +350,25 @@ def drift_regressions(db):
     print("Detected unrecorded DDL and changes to both FK actions", flush=True)
 
 
+def view_probe(db):
+    # Use independent, still-empty regression containers. MySQL adds catalog qualifiers itself.
+    fixture_sql(db, "CREATE TABLE view_source (id INT); CREATE VIEW view_probe AS SELECT id FROM view_source;")
+    try:
+        rows = physical_rows(read_mysql(db, OBJECT_SQL))
+        require(rows == object_rows(db, DB), "View inventory differs for the runtime user")
+        fixture_sql(db, "ALTER VIEW view_probe AS SELECT id FROM view_source WHERE id > 0;")
+        require(rows != physical_rows(read_mysql(db, OBJECT_SQL)), "Changed view definition went undetected")
+        return physical_digest(rows)
+    finally:
+        fixture_sql(db, "DROP VIEW view_probe; DROP TABLE view_source;")
+
+
 def regressions(fixture):
+    views = set()
     for version, table in ((222, "assignment_accommodation_grant_versions"),
                            (236, "topic_tags"), (238, "quiz_adaptive_configurations")):
         with database() as (db, env):
+            views.add(view_probe(db))
             start_version = 236 if version == 238 else version - 1
             require(flyway(db, fixture, env, start_version, admin=True).returncode == 0,
                     "Historical fixture failed")
@@ -349,6 +397,8 @@ SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema=DATABASE()
             require(retry.returncode and "FlywayValidateException" in retry.stdout + retry.stderr,
                     "Failed history did not prevent retry")
             print(f"Expected rejection: {reason}, partial DDL confirmed, retry refused", flush=True)
+    require(len(views) == 1, "Identical views differ across isolated MySQL containers")
+    print("Matched identical views across containers and detected changed definitions", flush=True)
 
 
 def save_report(path, report, started):
