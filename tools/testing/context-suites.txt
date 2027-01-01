@@ -1,6 +1,7 @@
 # Generated from context-test-manifest.json; checked by ContextTestManifestTest.
 uk/gegc/quizmaker/QuizMakerApplicationTests.java
 uk/gegc/quizmaker/QuizMakerDataSourceTest.java
+uk/gegc/quizmaker/TransactionalFeaturesIntegrationTest.java
 uk/gegc/quizmaker/config/AiProviderExecutorConfigTest.java
 uk/gegc/quizmaker/config/AsyncConfigTest.java
 uk/gegc/quizmaker/config/AwsSesConfigTest.java
@@ -48,7 +49,6 @@ uk/gegc/quizmaker/features/article/api/ArticleOpenApiSecurityContractTest.java
 uk/gegc/quizmaker/features/article/application/ArticleE2ETest.java
 uk/gegc/quizmaker/features/article/application/ArticlePublicImageQueryIntegrationTest.java
 uk/gegc/quizmaker/features/article/application/ArticleServiceImplIntegrationTest.java
-uk/gegc/quizmaker/features/article/domain/repository/ArticleRepositoryTest.java
 uk/gegc/quizmaker/features/assignment/AssignmentEligibilityServiceTest.java
 uk/gegc/quizmaker/features/assignment/AssignmentPublicationMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/assignment/AssignmentPublicationSpringMySqlIntegrationTest.java
@@ -151,7 +151,6 @@ uk/gegc/quizmaker/features/billing/infra/CheckoutPriceSnapshotMigrationTest.java
 uk/gegc/quizmaker/features/billing/infra/SubscriptionMutationSchemaMigrationTest.java
 uk/gegc/quizmaker/features/billing/infra/repository/PersistenceAndRepositoryTest.java
 uk/gegc/quizmaker/features/billing/integration/BalanceEndpointIntegrationTest.java
-uk/gegc/quizmaker/features/billing/integration/BillingIntegrationTest.java
 uk/gegc/quizmaker/features/billing/integration/StripeWebhookSecurityTest.java
 uk/gegc/quizmaker/features/billing/integration/TranscriptionBillingMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/bugreport/api/BugReportAdminControllerTest.java
@@ -221,7 +220,6 @@ uk/gegc/quizmaker/features/question/contract/QuestionRevisionContractsMigrationM
 uk/gegc/quizmaker/features/question/contract/QuestionRevisionContractsMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/quiz/api/QuizAccessControlIntegrationTest.java
 uk/gegc/quizmaker/features/quiz/api/QuizControllerGenerateFromUploadValidationTest.java
-uk/gegc/quizmaker/features/quiz/api/QuizExportControllerIntegrationTest.java
 uk/gegc/quizmaker/features/quiz/api/QuizFreshnessControllerTest.java
 uk/gegc/quizmaker/features/quiz/api/QuizGenerationStatusSecurityTest.java
 uk/gegc/quizmaker/features/quiz/api/QuizImportControllerIntegrationTest.java
@@ -234,7 +232,6 @@ uk/gegc/quizmaker/features/quiz/application/QuizFreshnessMySqlIntegrationTest.ja
 uk/gegc/quizmaker/features/quiz/application/QuizGenerationReservationIntegrationTest.java
 uk/gegc/quizmaker/features/quiz/application/QuizServiceDuplicateTitleIntegrationTest.java
 uk/gegc/quizmaker/features/quiz/application/QuizSingleChunkEndToEndTest.java
-uk/gegc/quizmaker/features/quiz/application/QuizSingleChunkGenerationIntegrationTest.java
 uk/gegc/quizmaker/features/quiz/application/generation/GenerationLeaseConfigurationTest.java
 uk/gegc/quizmaker/features/quiz/application/generation/ProviderUsageServiceMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/quiz/application/generation/QuizGenerationIdempotencyMySqlIntegrationTest.java
@@ -261,19 +258,16 @@ uk/gegc/quizmaker/features/quiz/revision/QuizRevisionCasesMySqlIntegrationTest.j
 uk/gegc/quizmaker/features/quiz/revision/QuizRevisionMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/quiz/revision/QuizRevisionSectionsMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/quiz/revision/ScenarioGraphMySqlIntegrationTest.java
-uk/gegc/quizmaker/features/quizgroup/QuizGroupIntegrationTest.java
 uk/gegc/quizmaker/features/quizgroup/api/QuizGroupControllerTest.java
 uk/gegc/quizmaker/features/quizgroup/domain/repository/QuizGroupPersistenceTest.java
 uk/gegc/quizmaker/features/recording/api/RecordingStatusMvcTest.java
 uk/gegc/quizmaker/features/recording/integration/RecordingAdmissionMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/repetition/api/RepetitionControllerActionIntegrationTest.java
 uk/gegc/quizmaker/features/repetition/api/RepetitionControllerActionTest.java
-uk/gegc/quizmaker/features/repetition/api/RepetitionControllerQueryIntegrationTest.java
 uk/gegc/quizmaker/features/repetition/api/RepetitionControllerQueryTest.java
 uk/gegc/quizmaker/features/repetition/application/impl/RepetitionProcessingMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/result/application/impl/QuizAnalyticsSnapshotIntegrationTest.java
 uk/gegc/quizmaker/features/result/disclosure/ResultDisclosureServiceTest.java
-uk/gegc/quizmaker/features/result/domain/repository/QuizAnalyticsSnapshotRepositoryTest.java
 uk/gegc/quizmaker/features/result/release/ReleaseConfigurationActivationTest.java
 uk/gegc/quizmaker/features/result/release/ReleaseConfigurationMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/result/release/ReleaseConfigurationOpenApiTest.java

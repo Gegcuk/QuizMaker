@@ -8,7 +8,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.test.context.TestPropertySource;
-import uk.gegc.quizmaker.BaseIntegrationTest;
+import uk.gegc.quizmaker.TransactionalIntegrationFixture;
 import uk.gegc.quizmaker.features.article.api.dto.ArticleSearchCriteria;
 import uk.gegc.quizmaker.features.article.domain.model.Article;
 import uk.gegc.quizmaker.features.article.domain.model.ArticleContentType;
@@ -25,7 +25,7 @@ import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-class ArticleRepositoryTest extends BaseIntegrationTest {
+public abstract class ArticleRepositoryTest extends TransactionalIntegrationFixture {
 
     @Autowired
     private ArticleRepository articleRepository;
@@ -181,20 +181,26 @@ class ArticleRepositoryTest extends BaseIntegrationTest {
 
         SessionFactory sessionFactory = entityManager.getEntityManagerFactory().unwrap(SessionFactory.class);
         Statistics stats = sessionFactory.getStatistics();
-        stats.setStatisticsEnabled(true);
-        stats.clear();
+        boolean previouslyEnabled = stats.isStatisticsEnabled();
+        try {
+            stats.setStatisticsEnabled(true);
+            stats.clear();
 
-        Page<Article> page = articleRepository.findAll(
-                ArticleSpecifications.build(new ArticleSearchCriteria(ArticleStatus.PUBLISHED, List.of(), ArticleContentType.BLOG)),
-                PageRequest.of(0, 10)
-        );
-        long afterQuery = stats.getPrepareStatementCount();
-        // Access tags to verify they were already fetched
-        page.getContent().forEach(a -> a.getTags().forEach(Tag::getName));
+            Page<Article> page = articleRepository.findAll(
+                    ArticleSpecifications.build(new ArticleSearchCriteria(ArticleStatus.PUBLISHED, List.of(), ArticleContentType.BLOG)),
+                    PageRequest.of(0, 10)
+            );
+            long afterQuery = stats.getPrepareStatementCount();
+            // Access tags to verify they were already fetched
+            page.getContent().forEach(a -> a.getTags().forEach(Tag::getName));
 
-        long afterAccess = stats.getPrepareStatementCount();
-        // No additional selects should be triggered when accessing tags
-        assertThat(afterAccess - afterQuery).isZero();
+            long afterAccess = stats.getPrepareStatementCount();
+            // No additional selects should be triggered when accessing tags
+            assertThat(afterAccess - afterQuery).isZero();
+        } finally {
+            stats.clear();
+            stats.setStatisticsEnabled(previouslyEnabled);
+        }
     }
 
     private Article createArticleWithTag(String slug, String tagName) {

@@ -6693,6 +6693,14 @@ companions. It is mirrored by `context-exclusive-suites.txt` and
 A context-only comparison selects Spring suites from both lanes. Separate reports, assignment
 records and JaCoCo evidence prove the selected assignments are complete and disjoint.
 
+All three JaCoCo agents instrument `uk.gegc.quizmaker.*` to avoid instrumenting
+third-party libraries in each JVM. The merge still includes every execution.
+The reports and coverage checks still use all application classes.
+`MavenVerificationContractTest` checks the agent settings even during warmup.
+`ContextTestManifestTest` also checks that every compiled production class,
+including generated code, falls within the agent scope. Extend the agent scope
+and both checks if a new production package is introduced outside this namespace.
+
 Read `BaseIntegrationTest`, `DatabaseTestExecutionTagTest`, and
 `MavenVerificationContractTest` before changing test isolation. Do not remove transaction
 annotations, cleanup, or `@DirtiesContext` to improve timings. For example, a change to
@@ -6707,6 +6715,7 @@ whole group by its outer name or quote an individual nested selector in the shel
 
 ```bash
 ./mvnw -o test '-Dtest=QuizHttpIntegrationTest$Reviews'
+./mvnw -o test '-Dtest=TransactionalFeaturesIntegrationTest$Articles'
 ./mvnw -o test '-Dtest=QuizHttpIntegrationTest,OAuthAccountIntegrationTest,QuizGroupPersistenceTest,AuthTokenPersistenceTest,AnonymousAttemptIntegrationTest'
 ```
 
@@ -6722,11 +6731,18 @@ whole group by its outer name or quote an individual nested selector in the shel
 | `QuizGroupMembershipRepositoryTest` | `QuizGroupPersistenceTest$Memberships` |
 | `PasswordResetTokenRepositoryTest` | `AuthTokenPersistenceTest$PasswordReset` |
 | `EmailVerificationTokenRepositoryTest` | `AuthTokenPersistenceTest$EmailVerification` |
+| `ArticleRepositoryTest` | `TransactionalFeaturesIntegrationTest$Articles` |
+| `BillingIntegrationTest` | `TransactionalFeaturesIntegrationTest$Billing` |
+| `QuizAnalyticsSnapshotRepositoryTest` | `TransactionalFeaturesIntegrationTest$QuizAnalytics` |
+| `QuizExportControllerIntegrationTest` | `TransactionalFeaturesIntegrationTest$QuizExport` |
+| `QuizSingleChunkGenerationIntegrationTest` | `TransactionalFeaturesIntegrationTest$QuizGeneration` |
+| `QuizGroupIntegrationTest` | `TransactionalFeaturesIntegrationTest$QuizGroups` |
+| `RepetitionControllerQueryIntegrationTest` | `TransactionalFeaturesIntegrationTest$Repetition` |
 | `AnonymousAttemptAnswerIntegrationTest` | `AnonymousAttemptIntegrationTest#anonymousSubmitAnswer*` |
 
 The anonymous start and answer tests use the same setup before each method.
-The other ten original classes supply inherited cases for four JUnit containers.
-The HTTP and OAuth groups use `OVERRIDE` so nested classes obtain the same
+The other seventeen classes supply inherited cases for five JUnit containers.
+The HTTP, OAuth and transactional feature groups use `OVERRIDE` so nested classes obtain the same
 transactional configuration without inheriting the outer class's shutdown
 callback. The JPA groups keep their distinct schema modes and explicitly
 mark each set of cases transactional. `SharedRollbackContext` checks context
@@ -6738,6 +6754,17 @@ schema changes in separate suites. Register each nested selector in
 `grouped_contexts`. A successful sibling or an empty parent report cannot
 satisfy the evidence check. Compare invocations using the table above and
 preserve every method name and parameter occurrence.
+
+When combining a group with a `Class#method` selector, include the nested
+classes explicitly, for example
+`'-Dtest=TransactionalFeaturesIntegrationTest*,MavenVerificationContractTest#coverageScope_isLimitedToAgentExecutions'`.
+Surefire applies the method filter to the nested class names and can silently
+omit the group if only its outer name is listed. Check the per-class reports.
+
+The article repository test restores Hibernate statistics in a `finally` block
+because the session factory is shared. Keep `ArticleServiceImplIntegrationTest`
+separate because some cases suspend the test transaction. The share link
+controller also needs its own context for its test properties.
 
 For a local comparison, time the preparation command separately on the same
 populated Maven repository. Run the four-worker full verification below on each
@@ -6775,6 +6802,26 @@ and the new rollback case passed. Application bytecode matched. Three more lines
 were covered in `LiveSseTransport`, with no instruction or branch losses on any
 source line. The four workers overlapped different classes in the two runs, so
 the sequential savings do not directly predict CI wall time.
+
+### Agent scope and transactional feature tests (#1160)
+
+Against `27bd4cad`, one local four-worker run on JDK 17 and MySQL 8.4.13
+gave the following timings. The full run includes database setup and
+`clean verify`. Warmup and the packaged Flyway check run separately.
+
+| Local measurement | Before | After |
+| --- | ---: | ---: |
+| 92 grouped cases, sum of outer Surefire durations | 71.81 s | 34.51 s |
+| Spring startups across the full run | 199 | 193 |
+| Four-worker phase, ending at the start of the exclusive phase | 1,154.81 s | 1,107.67 s |
+| Full verification including database setup | 1,474.02 s | 1,421.49 s |
+
+The worker assignments varied. Compare the elapsed pool time separately
+from the sum of class durations. All 13,810 prior invocations passed, along
+with two checks on the agent scope and two additional corrupt option cases.
+The delivery tests now delete a specific first or last choice to exercise
+both a position gap and a short contiguous list. Application bytecode and
+coverage denominators matched. No line lost covered instructions or branches.
 
 ### Live worker progress and fixed-plan diagnostics
 

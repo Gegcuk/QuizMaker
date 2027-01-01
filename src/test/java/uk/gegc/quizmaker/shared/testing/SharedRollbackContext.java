@@ -8,7 +8,7 @@ import org.springframework.test.context.transaction.TestTransaction;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Guard the four grouped suites without retaining anything across top-level classes. */
+/** Guard grouped suites without retaining anything across top-level classes. */
 public final class SharedRollbackContext implements BeforeTestExecutionCallback {
     private static final ExtensionContext.Namespace NAMESPACE =
             ExtensionContext.Namespace.create(SharedRollbackContext.class);

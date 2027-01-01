@@ -6,7 +6,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.test.context.support.WithMockUser;
 import org.springframework.test.context.transaction.AfterTransaction;
-import uk.gegc.quizmaker.BaseIntegrationTest;
+import uk.gegc.quizmaker.TransactionalIntegrationFixture;
 import uk.gegc.quizmaker.features.category.domain.model.Category;
 import uk.gegc.quizmaker.features.category.domain.repository.CategoryRepository;
 import uk.gegc.quizmaker.features.quiz.domain.model.Quiz;
@@ -44,7 +44,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * - Permission enforcement
  */
 @DisplayName("QuizGroup Integration Tests")
-class QuizGroupIntegrationTest extends BaseIntegrationTest {
+public abstract class QuizGroupIntegrationTest extends TransactionalIntegrationFixture {
 
     @Autowired
     private QuizGroupService quizGroupService;

@@ -9,7 +9,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.transaction.annotation.Transactional;
-import uk.gegc.quizmaker.BaseIntegrationTest;
+import uk.gegc.quizmaker.TransactionalIntegrationFixture;
 import uk.gegc.quizmaker.features.category.domain.model.Category;
 import uk.gegc.quizmaker.features.category.domain.repository.CategoryRepository;
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
@@ -43,7 +43,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 @Transactional
 @DisplayName("Quiz Export Controller Integration Tests")
-class QuizExportControllerIntegrationTest extends BaseIntegrationTest {
+public abstract class QuizExportControllerIntegrationTest extends TransactionalIntegrationFixture {
 
     @Autowired private UserRepository userRepository;
     @Autowired private CategoryRepository categoryRepository;
