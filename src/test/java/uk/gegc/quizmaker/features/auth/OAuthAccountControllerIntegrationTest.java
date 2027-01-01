@@ -9,7 +9,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.web.servlet.MockMvc;
-import uk.gegc.quizmaker.BaseIntegrationTest;
+import uk.gegc.quizmaker.TransactionalIntegrationFixture;
 import uk.gegc.quizmaker.features.auth.api.dto.UnlinkAccountRequest;
 import uk.gegc.quizmaker.features.auth.application.AuthSessionService;
 import uk.gegc.quizmaker.features.auth.domain.model.OAuthAccount;
@@ -34,7 +34,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * Integration tests for OAuth Account Controller
  */
 @DisplayName("OAuth Account Controller Integration Tests")
-class OAuthAccountControllerIntegrationTest extends BaseIntegrationTest {
+abstract class OAuthAccountControllerIntegrationTest extends TransactionalIntegrationFixture {
 
     @Autowired
     private MockMvc mockMvc;

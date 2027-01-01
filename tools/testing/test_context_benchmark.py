@@ -30,6 +30,16 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(['example.Outer'], result['suites'])
         self.assertEqual([['example.Outer$Nested', 'scenario[1]'], ['example.Outer$Nested', 'scenario[2]']], result['cases'])
 
+    def test_empty_parent_and_one_successful_child_cannot_hide_a_missing_group(self):
+        self.report('example.Outer', cases=())
+        self.report('example.Outer$First')
+        data = dict(contexts=['example.Outer'], database_companions=[], excluded=[], not_discovered=[],
+                    grouped_contexts=['example.Outer$First', 'example.Outer$Second'])
+        with patch.object(bench, 'inventory', return_value=data), patch.object(
+                bench, 'reports', return_value=bench.reports(self.root)):
+            with self.assertRaisesRegex(ValueError, 'grouped context'):
+                bench.check_evidence(1, 'full', accelerated=False, target=self.root)
+
     def test_missing_failed_skipped_and_duplicate_results_never_succeed(self):
         with self.assertRaises(ValueError):
             bench.reports(self.root)

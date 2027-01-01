@@ -17,7 +17,7 @@ import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.test.web.servlet.ResultActions;
-import uk.gegc.quizmaker.BaseIntegrationTest;
+import uk.gegc.quizmaker.TransactionalIntegrationFixture;
 import uk.gegc.quizmaker.features.attempt.api.dto.AnswerSubmissionRequest;
 import uk.gegc.quizmaker.features.attempt.domain.model.Attempt;
 import uk.gegc.quizmaker.features.attempt.domain.model.AttemptMode;
@@ -62,7 +62,7 @@ import static uk.gegc.quizmaker.features.question.domain.model.QuestionType.TRUE
 
 
 @DisplayName("Integration Tests AttemptController")
-public class AttemptControllerIntegrationTest extends BaseIntegrationTest {
+public abstract class AttemptControllerIntegrationTest extends TransactionalIntegrationFixture {
 
     @Autowired
     ObjectMapper objectMapper;

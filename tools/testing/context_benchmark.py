@@ -48,6 +48,10 @@ def inventory():
             raise ValueError('Invalid manifest class name')
         if not (ROOT / 'src/test/java' / (name.replace('.', '/') + '.java')).is_file():
             raise ValueError(f'Manifest source is missing: {name}')
+    grouped = data['grouped_contexts']
+    if not grouped or len(grouped) != len(set(grouped)) or any(
+            name.count('$') != 1 or name.split('$')[0] not in data['contexts'] for name in grouped):
+        raise ValueError('Invalid nested context selection')
     selected = sorted(data['contexts'] + data['database_companions'])
     actual = [line for line in (MANIFEST.parent / 'context-suites.txt').read_text().splitlines()
               if line and not line.startswith('#')]
@@ -260,6 +264,11 @@ def check_evidence(workers, scope, accelerated=True, target=None):
     actual = set(result['suites'])
     if not expected <= actual or actual & set(data['excluded'] + data['not_discovered']):
         raise ValueError('Missing required suites or unexpected excluded suites')
+    # A parent container can have a valid, empty XML report even if a child went missing.
+    if data.get('grouped_contexts'):
+        completed = {name for name, _ in result['cases']}
+        if not set(data['grouped_contexts']) <= completed:
+            raise ValueError('Missing test cases for a grouped context')
     if scope == 'contexts' and actual != expected:
         raise ValueError('Context comparison executed unexpected suites')
     if accelerated:

@@ -1,13 +1,11 @@
 package uk.gegc.quizmaker.features.quizgroup.domain.repository;
 
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
 import org.springframework.boot.test.autoconfigure.orm.jpa.TestEntityManager;
-import org.springframework.test.context.ActiveProfiles;
+import org.springframework.transaction.annotation.Transactional;
 import uk.gegc.quizmaker.features.category.domain.model.Category;
 import uk.gegc.quizmaker.features.quiz.domain.model.Quiz;
 import uk.gegc.quizmaker.features.quiz.domain.model.QuizStatus;
@@ -34,16 +32,9 @@ import static org.assertj.core.api.Assertions.*;
  * - Existence checks for idempotency
  * - Count queries
  */
-@Tag("db-serial")
-@DataJpaTest
-@ActiveProfiles("test-mysql")
-@org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabase(replace = org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabase.Replace.NONE)
-@org.springframework.test.context.TestPropertySource(properties = {
-        "spring.flyway.enabled=false",
-        "spring.jpa.hibernate.ddl-auto=create"
-})
 @DisplayName("QuizGroupMembershipRepository Tests")
-class QuizGroupMembershipRepositoryTest {
+@Transactional
+abstract class QuizGroupMembershipRepositoryTest {
 
     @Autowired
     private QuizGroupMembershipRepository membershipRepository;

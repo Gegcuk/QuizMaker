@@ -2,8 +2,10 @@ package uk.gegc.quizmaker.shared.testing;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.platform.commons.annotation.Testable;
 import org.junit.platform.commons.support.AnnotationSupport;
 import org.springframework.test.context.BootstrapWith;
@@ -57,6 +59,18 @@ class ContextTestManifestTest {
             }
         }
         assertSection(manifest, "contexts", contexts);
+        Set<String> grouped = new TreeSet<>();
+        for (String name : contexts) {
+            Class<?> type = Class.forName(name, false, getClass().getClassLoader());
+            if (AnnotationSupport.findRepeatableAnnotations(type, ExtendWith.class).stream()
+                    .flatMap(annotation -> Arrays.stream(annotation.value()))
+                    .noneMatch(extension -> extension == SharedRollbackContext.class)) continue;
+            Arrays.stream(type.getDeclaredClasses())
+                    .filter(child -> child.isAnnotationPresent(Nested.class))
+                    .filter(ContextTestManifestTest::runnable)
+                    .map(Class::getName).forEach(grouped::add);
+        }
+        assertSection(manifest, "grouped_contexts", grouped);
         assertSection(manifest, "database_companions", database);
         assertSection(manifest, "excluded", excluded);
         assertSection(manifest, "not_discovered", dormant);

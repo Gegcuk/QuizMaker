@@ -4,7 +4,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.MediaType;
 import org.springframework.security.test.context.support.WithMockUser;
-import uk.gegc.quizmaker.BaseIntegrationTest;
+import uk.gegc.quizmaker.TransactionalIntegrationFixture;
 
 import java.util.UUID;
 
@@ -20,7 +20,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * Detailed data shape testing is handled by controller slice tests (AttemptControllerReviewTest).
  */
 @DisplayName("Attempt Review Simple Integration Tests")
-public class AttemptReviewSimpleIntegrationTest extends BaseIntegrationTest {
+public abstract class AttemptReviewSimpleIntegrationTest extends TransactionalIntegrationFixture {
 
     @Test
     @DisplayName("GET /api/v1/attempts/{id}/review: endpoint exists and requires authentication")
