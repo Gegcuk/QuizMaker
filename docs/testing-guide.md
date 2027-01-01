@@ -5239,6 +5239,14 @@ documentation-only path continues to skip the build. The PR check has no host
 access or production credentials. After merge the push runs the check again for
 the actual release commit and artifact.
 
+Every full build includes the administrative control and both upgrade paths.
+The Git classifier only selects the additional historical cases. It checks the
+full PR diff from the merge base or both push tips, including deletions and
+both sides of renames. Changes to migrations, application properties, Flyway
+sources or fixtures, Maven inputs, CI scripts or workflows, the backend
+deployment bundle or local Compose enable `--regressions`. Manual runs, empty
+diffs and inconclusive classification run the extended suite as well.
+
 To repeat this on a developer machine, use JDK 17, Docker, Git history containing
 the serving commit and historical V44 (`acf2444d`), and a fresh
 `target/QuizMaker-*.jar` from the verification gate.
@@ -5251,7 +5259,10 @@ out=$(mktemp -d)
 GITHUB_REPOSITORY=Gegcuk/QuizMaker python3 -B .github/scripts/flyway_release.py baseline "$out/serving.json"
 docker pull "$(python3 -B tools/testing/flyway_upgrade.py --java-image)"
 docker pull "$(python3 -B -c 'import sys; sys.path.insert(0, ".github/scripts"); from verify_production_mysql import MYSQL_IMAGE; print(MYSQL_IMAGE)')"
-python3 -B tools/testing/flyway_upgrade.py --baseline "$out/serving.json" --regressions --output "$out/upgrade.json"
+# Required upgrade check for an ordinary application change
+python3 -B tools/testing/flyway_upgrade.py --baseline "$out/serving.json" --output "$out/upgrade.json"
+# To include historical regressions, use this command instead
+python3 -B tools/testing/flyway_upgrade.py --baseline "$out/serving.json" --regressions --output "$out/extended.json"
 python3 -B -m unittest discover -s .github/scripts -p 'test_*.py'
 python3 -B -m unittest discover -s tools/testing -p 'test_*.py'
 ```
@@ -5277,11 +5288,15 @@ checks the ordered history and installed physical digest against serving evidenc
 then seeds a synthetic category. Extend this fixture with relevant pre-existing
 records and postconditions for data-dependent changes.
 
-The candidate starts twice on each variant with the production properties,
-disposable credentials, offline substitutes and the schema owner. Every launch
-must pass private readiness, retain the fixture and match the independent clean
-install plus exactly the reviewed differences for that variant. Flyway must
-validate with no pending work. Restart must preserve both history and structure.
+The administrative install and the two baseline replays run concurrently.
+All three must succeed and the baseline differences must match before either
+application starts. The two candidates run in parallel from the same read-only
+JAR with production properties, disposable credentials, offline substitutes
+and the schema owner. The clean variant starts once. The installed variant
+starts and then restarts on the same database. Every launch must pass private
+readiness, retain the fixture and match the control plus exactly the reviewed
+differences. Both paths require strict Flyway validation with no pending work
+and identical final history. Restart must preserve history and structure.
 
 The administrative control uses a third disposable container. Each database
 has the name `quizmakerdb` because MySQL adds local schema qualifiers to
@@ -5302,14 +5317,18 @@ statistics, timestamps and auto-increment counters are excluded. Missing routine
 definitions block verification. Regression probes add an unrecorded table and
 vary `ON DELETE` and `ON UPDATE` separately while preserving Flyway history.
 
-The regression run uses fresh disposable databases. V236 to V237 must install
+The optional historical cases run concurrently in three disposable databases
+before the required upgrade phase, limiting either phase to three MySQL containers.
+Failure of any selected case blocks the build. V236 to V237 must install
 the scenario procedure under the restricted identity. V222, V236 and V238 must
 each reach the first trigger, return MySQL error 1419, leave a committed table and
 failed history, and refuse a retry. The expected failures belong only to those
 fixtures. Any failure on the actual candidate fails the build. No database dump,
 raw application output or additional JAR is uploaded. The evidence records
 the CI attempt, SHA, JAR digest, starting release, initial and final schema identities,
-profile, elapsed time and readiness outcome.
+profile, elapsed time, historical regression selection and readiness outcome.
+Compare the `seconds` field using the same JAR digest, baseline and local images.
+The timer excludes image pulls and baseline resolution.
 
 On upgrade failure the checker writes `flyway-upgrade-failed.json` next to the
 requested output. This diagnostic is limited to 4 KiB. It records the stage,

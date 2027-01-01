@@ -1,4 +1,4 @@
-"""Identify documentation-only PR and push diffs from complete local Git history."""
+"""Classify documentation and Flyway regression inputs from complete PR and push history."""
 
 import argparse
 import os
@@ -29,6 +29,16 @@ def is_documentation(filename):
         }
         and suffix == ".md"
     )
+
+
+def affects_flyway(filename):
+    # Only the historical test suite is conditional. Every full build still upgrades the actual JAR.
+    return (filename in {"pom.xml", "mvnw", "mvnw.cmd", "tools/testing/UpgradeFixture.java",
+                         "tools/testing/flyway_upgrade.py", "tools/testing/test_flyway_upgrade.py"}
+            or filename.startswith((".github/scripts/", ".github/workflows/", ".mvn/", "server/backend/",
+                                    "server/local/compose.", "src/main/resources/application",
+                                    "src/main/resources/db/", "src/main/java/db/"))
+            or (filename.startswith("src/") and "flyway" in PurePosixPath(filename).name.lower()))
 
 
 def main():
@@ -62,7 +72,9 @@ def main():
     paths = [os.fsdecode(path) for path in changed.split(b"\0") if path]
     docs_only = bool(paths) and all(is_documentation(path) for path in paths)
     # Output is written only after a complete successful diff. Errors never skip tests.
+    regressions = not paths or any(affects_flyway(path) for path in paths)
     print(f"docs_only={str(docs_only).lower()}")
+    print(f"flyway_regressions={str(regressions).lower()}")
 
 
 if __name__ == "__main__":

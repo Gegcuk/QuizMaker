@@ -50,7 +50,40 @@ class DocumentationOnlyChangeTest(unittest.TestCase):
     def assert_docs_only(self, expected, base=None, head=None, *, event="pull_request"):
         result = self.classify(base, head, event=event)
         self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual(f"docs_only={str(expected).lower()}\n", result.stdout)
+        self.assertEqual(f"docs_only={str(expected).lower()}", result.stdout.splitlines()[0])
+        self.assertRegex(result.stdout, r"\nflyway_regressions=(true|false)\n\Z")
+
+    def test_flyway_uses_the_complete_pr_or_push_diff_including_removed_inputs(self):
+        self.write("src/Main.java", "class Main { int changed; }")
+        self.write("docs/flyway.md")
+        code = self.commit()
+        self.write("src/main/resources/db/migration/V239__probe.sql", "SELECT 1;")
+        sql = self.commit()
+        self.git("mv", "src/main/resources/db/migration/V239__probe.sql", "probe.md")
+        renamed = self.commit()
+        for event in ("pull_request", "push"):
+            for base, head, expected in ((self.base, code, "false"), (code, sql, "true"),
+                                         (sql, renamed, "true"), (code, code, "true")):
+                with self.subTest(event=event, base=base, head=head):
+                    result = self.classify(base, head, event=event)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(f"docs_only=false\nflyway_regressions={expected}\n", result.stdout)
+
+    def test_flyway_inputs_enable_historical_cases_even_with_later_application_changes(self):
+        for name in ("pom.xml", ".github/workflows/ci.yml", ".github/scripts/flyway_schema.py",
+                     "tools/testing/UpgradeFixture.java", "tools/testing/flyway_upgrade.py",
+                     "server/backend/docker-compose.yml", "server/backend/mysql-init/01-init.sh",
+                     "server/backend/application-prod.properties", "src/main/resources/application.properties",
+                     "src/main/java/example/FlywayConfig.java"):
+            with self.subTest(name=name):
+                base = self.git("rev-parse", "HEAD")
+                self.write(name)
+                self.commit()
+                self.write("src/Main.java", name)
+                head = self.commit()
+                for event in ("pull_request", "push"):
+                    result = self.classify(base, head, event=event)
+                    self.assertIn("flyway_regressions=true", result.stdout.splitlines())
 
     def test_documentation_allowlist_includes_formats_images_and_templates(self):
         names = ["README.md", "CONTRIBUTING.RST", "agents.ADOC",

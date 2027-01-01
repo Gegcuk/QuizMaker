@@ -1,11 +1,12 @@
 """Offline contracts for the two upgrade paths and bounded diagnostics."""
-from contextlib import nullcontext, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import tempfile
+from threading import Barrier
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -87,6 +88,78 @@ class UpgradeFixtureTest(unittest.TestCase):
                 with self.assertRaises(gate.GateError):
                     gate.restore_v238_ownership(db)
             docker.assert_not_called()
+
+
+class ParallelUpgradeTest(unittest.TestCase):
+    def exercise(self, *, fail=None):
+        # Synchronization points would time out if either phase regressed to sequential execution.
+        bootstrap = Barrier(3, timeout=5)
+        startup = Barrier(2, timeout=5)
+        closed, launches, variants = [], [], {}
+        status = {}
+        rows = {"table"}
+        schema = {"objects": gate.physical_digest(rows), "version": 239, "count": 235, "history": "a" * 64}
+
+        @contextmanager
+        def database():
+            db = object()
+            try:
+                bootstrap.wait()
+                yield db, {}
+            finally:
+                closed.append(db)
+
+        def replay(db, env, fixture, source, *, installed):
+            variants[db] = "installed" if installed else "clean"
+            if fail == "bootstrap" and installed:
+                raise gate.GateError("bootstrap rejected")
+            return rows, (set(), set())
+
+        def start(db, env, fixture):
+            variant = variants[db]
+            if variant not in launches:
+                startup.wait()
+            launches.append(variant)
+            if fail == variant:
+                raise gate.GateError("startup rejected")
+
+        with redirect_stdout(io.StringIO()), patch.object(gate, "database", database), \
+                patch.object(gate, "replay", replay), patch.object(gate, "start", start), \
+                patch.object(gate, "fixture_sql"), patch.object(gate, "object_rows", return_value=rows), \
+                patch.object(gate, "read_mysql", return_value=["1"]), patch.object(gate, "snapshot", return_value=schema), \
+                patch.object(gate, "flyway", return_value=SimpleNamespace(returncode=0)):
+            if fail:
+                with self.assertRaisesRegex(gate.GateError, "rejected"):
+                    gate.upgrade(None, gate.INITIAL, 239, 235, status)
+            else:
+                self.assertEqual(schema, gate.upgrade(None, gate.INITIAL, 239, 235, status))
+        self.assertEqual(3, len(set(closed)))
+        return launches, status
+
+    def test_parallel_bootstrap_and_launch_only_restart_installed_schema(self):
+        launches, _ = self.exercise()
+        self.assertCountEqual(["clean", "installed", "installed"], launches)
+
+    def test_bootstrap_failure_prevents_launch_and_cleans_all_databases(self):
+        launches, status = self.exercise(fail="bootstrap")
+        self.assertEqual([], launches)
+        self.assertEqual({"variant": "installed", "stage": "bootstrap"}, status)
+
+    def test_sibling_progress_cannot_overwrite_failure_diagnostics(self):
+        for variant in ("clean", "installed"):
+            with self.subTest(variant=variant):
+                _, status = self.exercise(fail=variant)
+                self.assertEqual({"variant": variant, "stage": "startup"}, status)
+
+    def test_parallel_historical_cases_must_all_agree(self):
+        ready = Barrier(3, timeout=5)
+
+        def historical(fixture, version, table):
+            ready.wait()
+            return "changed" if version == 236 else "unchanged"
+
+        with patch.object(gate, "historical_upgrade", historical), self.assertRaisesRegex(gate.GateError, "views"):
+            gate.regressions(None)
 
 
 class FailureReportTest(unittest.TestCase):
