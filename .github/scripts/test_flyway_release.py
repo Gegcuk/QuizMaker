@@ -20,7 +20,8 @@ RUN = {"path": ".github/workflows/deploy-backend.yml", "id": 9, "run_attempt": 2
        "status": "completed", "head_branch": "master", "event": "workflow_run",
        "conclusion": "success", "updated_at": "2026-12-31T23:10:30Z"}
 JOB = {"name": "deploy-backend", "run_id": 9, "run_attempt": 2,
-       "steps": [{"name": "Roll out CI-verified backend", "conclusion": "success"}]}
+       "steps": [{"name": "Roll out CI-verified backend", "conclusion": "success",
+                  "status": "completed", "completed_at": "2026-12-31T23:10:00Z"}]}
 SHA = "d" * 40
 
 
@@ -38,7 +39,7 @@ def archive(payload):
 class ServingReleaseTest(unittest.TestCase):
     def test_skipped_failed_and_superseded_runs_do_not_replace_actual_release(self):
         newest = {**RUN, "updated_at": "2027-01-01T00:00:00Z"}
-        inventory = {"workflow_runs": [RUN, {**newest, "conclusion": "skipped"},
+        inventory = {"workflow_runs": [RUN, {**newest, "conclusion": "skipped", "run_attempt": 1},
                                        {**newest, "id": 10}, {**newest, "id": 11, "conclusion": "failure"}]}
         jobs = [{"total_count": 1, "jobs": [{**JOB, "run_id": n, "steps": [
             {"name": "Roll out CI-verified backend", "conclusion": result}]}]}
@@ -46,7 +47,48 @@ class ServingReleaseTest(unittest.TestCase):
         with patch.object(release, "api", side_effect=[
                 inventory, *jobs, {"total_count": 1, "jobs": [JOB]}, *archive(INITIAL)]) as api:
             self.assertEqual(INITIAL, release.last_serving())
-            self.assertIn("runs/9/attempts/2/jobs", api.call_args_list[3].args[0])
+            self.assertIn("runs/9/jobs?filter=all", api.call_args_list[3].args[0])
+
+    def test_failed_skipped_or_in_progress_rerun_does_not_hide_previous_switch(self):
+        for status, conclusion in (("completed", "failure"), ("completed", "skipped"), ("in_progress", None)):
+            with self.subTest(status=status, conclusion=conclusion):
+                newer = {**RUN, "status": status, "conclusion": conclusion}
+                older = {**RUN, "id": 8, "run_attempt": 1, "updated_at": "2026-12-31T23:09:10Z"}
+                first = {**JOB, "run_attempt": 1}
+                retry = {**JOB, "steps": [{**JOB["steps"][0], "conclusion": conclusion}]}
+                pages = [{"workflow_runs": [older, newer]}, {"total_count": 2, "jobs": [retry, first]}]
+                with patch.object(release, "api", side_effect=pages), patch.object(release, "serving_report") as get:
+                    release.last_serving()
+                    get.assert_called_once_with(9, 1)
+
+    def test_last_successful_step_time_wins_over_latest_workflow_update(self):
+        retry = {**RUN, "conclusion": "failure"}
+        first = {**JOB, "run_attempt": 1, "steps": [
+            {**JOB["steps"][0], "completed_at": "2026-12-31T23:07:00Z"}]}
+        later = {**RUN, "id": 10, "updated_at": "2026-12-31T23:10:20Z"}
+        pages = [{"workflow_runs": [retry, later]}, {"total_count": 1, "jobs": [first]},
+                 {"total_count": 1, "jobs": [{**JOB, "run_id": 10}]}]
+        with patch.object(release, "api", side_effect=pages), patch.object(release, "serving_report") as get:
+            get.side_effect = GateError("Missing evidence")
+            with self.assertRaisesRegex(GateError, "Missing evidence"):
+                release.last_serving()
+            get.assert_called_once_with(10, 2)
+
+    def test_missing_ambiguous_or_incomplete_attempts_block(self):
+        missing = {**JOB, "steps": [{**JOB["steps"][0], "completed_at": None}]}
+        for jobs, total in (([missing], 1), ([JOB, {**JOB, "run_attempt": 1}], 2), ([JOB], 2),
+                            ([{**JOB, "run_attempt": 3}], 1)):
+            pages = [{"workflow_runs": [RUN]}, {"total_count": total, "jobs": jobs}]
+            with patch.object(release, "api", side_effect=pages), self.assertRaises(GateError):
+                release.last_serving()
+
+    def test_successful_attempt_can_be_on_a_later_jobs_page(self):
+        pages = [{"workflow_runs": [RUN]}, {"total_count": 101, "jobs": [{"name": "other"}] * 100},
+                 {"total_count": 101, "jobs": [JOB]}]
+        with patch.object(release, "api", side_effect=pages) as api, patch.object(release, "serving_report") as get:
+            release.last_serving()
+            get.assert_called_once_with(9, 2)
+            self.assertTrue(api.call_args.args[0].endswith("&page=2"))
 
     def test_seed_is_bound_to_one_verified_attempt(self):
         with patch.object(release, "api") as api:

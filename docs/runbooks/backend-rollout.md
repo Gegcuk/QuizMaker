@@ -52,9 +52,12 @@ The SSH action runs with debug disabled. It transports settings separately from 
 
 The supported upgrade starts at the **one last verified serving release**. The
 database maintainer owns the synthetic fixtures and reviews any exceptional
-re-baseline. CI reads the most recently updated completed deployment attempts
-from the latest 100 master workflow runs and checks the actual `Roll out CI-verified backend`
-step. A skipped deployment or superseded build cannot advance the baseline.
+re-baseline. CI searches the latest 100 master deployment runs, including previous
+attempts of a repeated run. The successful `Roll out CI-verified backend` step
+with the latest completion time identifies the serving run and attempt. For
+example, if attempt 1 deployed B and attempt 2 failed before switching, B still
+serves. A newer rollout of C takes precedence even if B was retried afterwards.
+Tied latest times or a missing report for the winning attempt block the build.
 The recorded release is the CI source SHA. The deployment workflow revision and
 the parent of a PR can both differ from that SHA.
 

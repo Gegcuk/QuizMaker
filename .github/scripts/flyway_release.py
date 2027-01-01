@@ -1,4 +1,5 @@
 """Resolve the last actual rollout, then bind CI evidence to the exact downloaded JAR."""
+from datetime import datetime
 import hashlib
 import io
 import json
@@ -57,26 +58,54 @@ def serving_report(run, attempt):
         return check_baseline(json.loads(archive.read("serving.json")))
 
 
+def deployment_jobs(number):
+    # 'latest' would discard earlier successful attempts of a re-run workflow.
+    page, seen, total = 1, 0, None
+    while True:
+        result = api(f"runs/{number}/jobs?filter=all&per_page=100&page={page}")
+        if total is None:
+            total = result["total_count"]
+        jobs = result["jobs"]
+        seen += len(jobs)
+        require(total == result["total_count"] and seen <= total and (seen == total or len(jobs) == 100),
+                "Incomplete deployment inventory")
+        yield from jobs
+        if seen == total:
+            return
+        page += 1
+
+
+def timestamp(value):
+    # Actions reports second-resolution UTC timestamps.
+    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+
+
 def last_serving():
-    # A successful workflow may be docs-only or superseded. Check the actual step
-    # in the exact CD attempt. Never interpret the workflow revision as the deployed SHA.
     inventory = api("workflows/deploy-backend.yml/runs?branch=master&event=workflow_run&per_page=100")
-    for run in sorted(inventory["workflow_runs"], key=lambda r: r["updated_at"], reverse=True):
-        if run["status"] != "completed" or run["conclusion"] == "skipped":
+    switches = []
+    for run in sorted(inventory["workflow_runs"], key=lambda r: timestamp(r["updated_at"]), reverse=True):
+        # updated_at bounds the search but a failed retry can move an old switch to the top.
+        if switches and timestamp(run["updated_at"]) < max(switches)[0]:
+            break
+        if run["run_attempt"] == 1 and run["conclusion"] == "skipped":
             continue
         require(run["path"] == ".github/workflows/deploy-backend.yml" and run["event"] == "workflow_run"
                 and run["head_branch"] == "master", "Unexpected deployment source")
-        number, attempt = run["id"], run["run_attempt"]
-        jobs = api(f"runs/{number}/attempts/{attempt}/jobs?per_page=100")
-        require(jobs["total_count"] == len(jobs["jobs"]), "Incomplete deployment inventory")
-        for job in jobs["jobs"]:
+        number = run["id"]
+        for job in deployment_jobs(number):
             if job["name"] != "deploy-backend":
                 continue
-            require(job["run_id"] == number and job["run_attempt"] == attempt, "Wrong deployment attempt")
-            if any(s["name"] == "Roll out CI-verified backend" and s["conclusion"] == "success"
-                   for s in job.get("steps", [])):
-                return serving_report(number, attempt)
-    raise GateError("No verified serving release in recent deployment history")
+            attempt = job["run_attempt"]
+            require(job["run_id"] == number and 1 <= attempt <= run["run_attempt"], "Wrong deployment attempt")
+            for step in job.get("steps", []):
+                if step["name"] == "Roll out CI-verified backend" and step["conclusion"] == "success":
+                    require(step["status"] == "completed" and step["completed_at"], "Unconfirmed rollout time")
+                    switches.append((timestamp(step["completed_at"]), number, attempt))
+    require(switches, "No verified serving release in recent deployment history")
+    switches.sort(reverse=True)
+    when, number, attempt = switches[0]
+    require(len(switches) == 1 or when > switches[1][0], "Ambiguous latest rollout")
+    return serving_report(number, attempt)
 
 
 def verify(report, source, active, jar):
