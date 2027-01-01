@@ -1,5 +1,6 @@
 package uk.gegc.quizmaker.features.auth.application.impl;
 
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -41,6 +42,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -84,11 +86,15 @@ class OAuthExchangeServiceImplTest {
         properties.getExchange().getClients().put(CLIENT_ID, client);
         lenient().when(transactionManager.getTransaction(any(TransactionDefinition.class)))
                 .thenReturn(transactionStatus);
-        service = new OAuthExchangeServiceImpl(
+        service = serviceWithMetrics(metricsService);
+    }
+
+    private OAuthExchangeServiceImpl serviceWithMetrics(OAuthExchangeMetricsService metrics) {
+        return new OAuthExchangeServiceImpl(
                 exchangeCodeRepository,
                 userRepository,
                 authSessionService,
-                metricsService,
+                metrics,
                 properties,
                 Clock.fixed(NOW, ZoneOffset.UTC),
                 transactionManager
@@ -354,6 +360,30 @@ class OAuthExchangeServiceImplTest {
         verify(exchangeCodeRepository).deleteExpiredAtOrBefore(NOW_UTC);
         verify(transactionManager).commit(transactionStatus);
         verify(metricsService).recordExpiredCodesPurged(3);
+    }
+
+    @Test
+    @DisplayName("scheduled cleanup always checks both stores and counts only expired exchange codes")
+    void scheduledCleanupCountsOnlyRemovedCodes() {
+        var registry = new SimpleMeterRegistry();
+        try {
+            var exchange = serviceWithMetrics(new OAuthExchangeMetricsServiceImpl(registry));
+            var cleanup = new AuthSessionCleanupScheduler(authSessionService, exchange);
+            when(authSessionService.purgeExpiredSessions()).thenReturn(0, 2, 0);
+            when(exchangeCodeRepository.deleteExpiredAtOrBefore(NOW_UTC)).thenReturn(0, 0, 3);
+
+            cleanup.purgeExpiredSessions();
+            cleanup.purgeExpiredSessions();
+            var purged = registry.find("auth.oauth.exchange.outcomes").tag("outcome", "expired_purged");
+            assertThat(purged.counter()).isNull();
+
+            cleanup.purgeExpiredSessions();
+            assertThat(purged.counter().count()).isEqualTo(3);
+            verify(authSessionService, times(3)).purgeExpiredSessions();
+            verify(exchangeCodeRepository, times(3)).deleteExpiredAtOrBefore(NOW_UTC);
+        } finally {
+            registry.close();
+        }
     }
 
     @Test

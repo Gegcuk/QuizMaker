@@ -39,6 +39,7 @@ import uk.gegc.quizmaker.features.quiz.application.generation.QuizGenerationCove
 import uk.gegc.quizmaker.features.quiz.domain.events.QuizGenerationCompletedEvent;
 import uk.gegc.quizmaker.features.quiz.domain.events.QuizGenerationCoverageReconciledEvent;
 import uk.gegc.quizmaker.features.quiz.domain.model.BillingState;
+import uk.gegc.quizmaker.features.quiz.domain.model.GenerationFailureMessages;
 import uk.gegc.quizmaker.features.quiz.domain.model.GenerationStatus;
 import uk.gegc.quizmaker.features.quiz.domain.model.QuizGenerationFinalizationState;
 import uk.gegc.quizmaker.features.quiz.domain.model.QuizGenerationJob;
@@ -459,6 +460,53 @@ class AiQuizGenerationCancellationOrchestrationTest {
         assertThat(service.getProgress(fixture.job().getId())).isNull();
         verify(eventPublisher, never()).publishEvent(any(ApplicationEvent.class));
         verify(internalBillingService, never()).release(any(), anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void wrappedChunkCancellationHonorsPersistedCancellationWithoutReleasingTwice() {
+        Fixture fixture = fixture(Map.of(QuestionType.MCQ_SINGLE, 2));
+        doAnswer(invocation -> {
+            fixture.job().setStatus(GenerationStatus.CANCELLED);
+            fixture.job().setFinalizationState(QuizGenerationFinalizationState.CANCELLED);
+            fixture.job().setBillingState(BillingState.RELEASED);
+            return dependentOfCancelledChunk();
+        }).when(service).generateQuestionsFromChunkWithJob(
+                any(DocumentChunk.class), any(), any(Difficulty.class), any(UUID.class), anyString());
+
+        service.generateQuizFromDocumentAsync(fixture.job(), fixture.request());
+
+        assertThat(fixture.job().getStatus()).isEqualTo(GenerationStatus.CANCELLED);
+        assertThat(service.getProgress(fixture.job().getId())).isNull();
+        verify(eventPublisher, never()).publishEvent(any(ApplicationEvent.class));
+        verify(internalBillingService, never()).release(any(), anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void wrappedChunkCancellationAloneFailsAnEmptyGenerationAndReleasesOnce() {
+        Fixture fixture = fixture(Map.of(QuestionType.MCQ_SINGLE, 2));
+        doReturn(dependentOfCancelledChunk()).when(service).generateQuestionsFromChunkWithJob(
+                any(DocumentChunk.class), any(), any(Difficulty.class), any(UUID.class), anyString());
+
+        assertThatThrownBy(() -> service.generateQuizFromDocumentAsync(fixture.job(), fixture.request()))
+                .isInstanceOf(AiServiceException.class)
+                .hasMessageContaining("No usable questions were generated");
+
+        assertThat(fixture.job().getStatus()).isEqualTo(GenerationStatus.FAILED);
+        assertThat(fixture.job().getBillingState()).isEqualTo(BillingState.RELEASED);
+        assertThat(service.getProgress(fixture.job().getId())).isNull();
+        verify(internalBillingService).release(fixture.job().getBillingReservationId(),
+                GenerationFailureMessages.NO_OUTPUT, fixture.job().getId().toString(),
+                "quiz:" + fixture.job().getId() + ":release");
+        verify(eventPublisher, never()).publishEvent(any(ApplicationEvent.class));
+    }
+
+    private CompletableFuture<List<Question>> dependentOfCancelledChunk() {
+        // A dependent reports its parent's cancellation through get(), without itself being cancelled.
+        CompletableFuture<List<Question>> parent = new CompletableFuture<>();
+        CompletableFuture<List<Question>> dependent = parent.thenApply(List::copyOf);
+        parent.cancel(false);
+        assertThat(dependent).isCompletedExceptionally().isNotCancelled();
+        return dependent;
     }
 
     private Fixture fixture(Map<QuestionType, Integer> questionsPerType) {
