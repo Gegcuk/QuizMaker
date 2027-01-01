@@ -70,6 +70,18 @@ replayable history ordered by version. Only the reviewed retired entries are
 excluded from that comparison. Failed rows, changed checksums, unexpected
 deletions and non-increasing new versions stop the rollout.
 
+A separate SHA-256 fingerprint identifies the physical schema. The installed V238
+anchor has the additional unique index `token_transactions.idx_tx_idempotency_key`,
+the historical `AddQuizTitleConstraint` procedure, one quiz FK instead of two
+equivalent FKs in `quiz_moderation_audit` and a different moderator FK name.
+The delete and update rules match the clean installation. The installed schema
+also uses an ASCII literal in `assignment_stop_commands.bulk_assignment_id`
+and `IGNORE_SPACE` in three answer triggers and two V108 routines. The fixture
+recreates these differences only in disposable MySQL. Both anchors are pinned.
+Changing or removing a known difference requires reviewing the fixture and the
+resulting fingerprints. Never substitute the clean fingerprint for a failed
+observation of the installed database.
+
 1. The existing one-day CI transfer archive contains the JAR and a small
    `flyway-upgrade.json`. The deployment tools check the source run and attempt,
    release, digest, MySQL profile, readiness and observed serving SHA before
@@ -78,8 +90,10 @@ deletions and non-increasing new versions stop the rollout.
    the existing MySQL container and volume. Before starting the application it
    compares the image JAR digest, resolved datasource, schema-owner grants,
    MySQL 8.4.13 settings, binary logging enabled, creator trust disabled and
-   read-only Flyway observation with CI. After private readiness the expected
-   final history must match before switching the route.
+   read-only observations of Flyway history and physical objects with CI. After
+   private readiness both final fingerprints must match before switching the route.
+   An extra table left by interrupted DDL blocks rollout even with no failed
+   history row. History-only reports cannot authorize a deployment.
 3. Only after successful rollout does CD publish `flyway-serving-<run>-<attempt>`
    containing a single `serving.json` with the release and verified schema identity.
    This tiny report follows the repository artifact lifetime independently of
@@ -89,7 +103,8 @@ deletions and non-increasing new versions stop the rollout.
 
 ### When verification stops
 
-- For an incompatible migration, use the failed version, MySQL category and
+- For an incompatible migration, read the small `flyway-upgrade-failed.json`
+  in the failed CI attempt. Use the failed version, MySQL category and
   [local upgrade check](../testing-guide.md#required-flyway-upgrade-check-1131).
   A green administrative install cannot override a failed application upgrade.
 - If a different release reached production while CI was running, rerun the

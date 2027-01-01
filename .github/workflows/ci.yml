@@ -654,6 +654,7 @@ jobs:
             "${RUNNER_TEMP}/quizmaker-verify.log" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Verify packaged Flyway upgrade and readiness
+        id: flyway-upgrade
         run: |
           set -euo pipefail
           java_image=$(python3 -B tools/testing/flyway_upgrade.py --java-image)
@@ -734,6 +735,15 @@ jobs:
           echo ""
           echo "=== Summary of error types ==="
           find . -name "*.txt" -path "*/surefire-reports/*" -type f -exec grep -h "Caused by:" {} \; | sort | uniq -c | sort -rn | head -10
+
+      - name: Upload bounded Flyway failure evidence
+        if: failure() && steps.flyway-upgrade.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: flyway-upgrade-failed-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/flyway-upgrade-failed.json
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Collect bounded failure summaries
         if: failure()

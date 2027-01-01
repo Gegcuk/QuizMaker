@@ -28,10 +28,10 @@ def api(path, binary=False):
 
 
 def valid_schema(schema):
-    return (set(schema) == {"version", "count", "history"}
+    return (set(schema) == {"version", "count", "history", "objects"}
             and type(schema["version"]) is int and schema["version"] >= 238
             and type(schema["count"]) is int and 234 <= schema["count"] <= schema["version"]
-            and re.fullmatch("[0-9a-f]{64}", schema["history"]))
+            and all(re.fullmatch("[0-9a-f]{64}", schema[key]) for key in ("history", "objects")))
 
 
 def check_baseline(record):
@@ -110,7 +110,7 @@ def last_serving():
 
 def verify(report, source, active, jar):
     require(type(report["run"]) is int and type(report["attempt"]) is int
-            and report["format"] == 1 and report["ready"] is True and report["profile"] == PROFILE
+            and report["format"] == 2 and report["ready"] is True and report["profile"] == PROFILE
             and report["release"] == source.sha and report["run"] == source.run_id
             and report["attempt"] == source.attempt, "Wrong or incomplete CI attempt evidence")
     require(report["jar"] == hashlib.sha256(jar.read_bytes()).hexdigest(), "CI JAR digest mismatch")

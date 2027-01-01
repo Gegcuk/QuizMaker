@@ -12,14 +12,17 @@ import subprocess
 import sys
 import tempfile
 import time
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / ".github/scripts"))
-from flyway_schema import GateError, INITIAL, PROFILE, diagnosis, profile, read_mysql, require, snapshot
+from flyway_release import LIMIT, check_baseline
+from flyway_schema import (GateError, INITIAL, INSTALLED_V238, OBJECT_SQL, PROFILE, diagnosis_fields,
+                           history_snapshot, physical_digest, physical_rows, profile, read_mysql, require)
 from verify_production_mysql import MYSQL_IMAGE
 
 JAVA = "eclipse-temurin:17-jre-jammy@sha256:5a08413e590b6e5a47435cd77447bd965c76317a627dcc9b8239a43db5bde096"
+CLEAN_V238 = "a110576eb79b006373690fc6ce6abe2f01d40a6078e9f782bc31d9f74696d563"
 DB = "quizmakerdb"
 RUNTIME = "quizmaker"
 SQL_PATH = "src/main/resources/db/migration"
@@ -117,11 +120,24 @@ def flyway(db, fixture, env, target, admin=False, schema=DB, operation="migrate"
                 "UpgradeFixture", operation, str(target))
 
 
+class UpgradeFailure(GateError):
+    def __init__(self, logs, failed=()):
+        self.fields = diagnosis_fields(logs)
+        if len(failed) == 1 and re.fullmatch("[0-9]{1,9}", failed[0]):
+            self.fields["version"] = failed[0]
+        self.fields.update(failed_history=bool(failed), partial_ddl="possible" if failed else "unknown")
+        super().__init__("V{version} {category} version={version} mysql={mysql} "
+                         "failed_history={failed_history} partial_ddl={partial_ddl}".format(**self.fields))
+
+
 def failure(db, logs):
     failed = read_mysql(db, "SELECT version FROM flyway_schema_history WHERE success=0;")
-    version = failed[0] if len(failed) == 1 and failed[0].isdecimal() else "unknown"
-    return GateError(f"V{version} {diagnosis(logs)} failed_history={bool(failed)} "
-                     f"partial_ddl={'possible' if failed else 'unknown'}")
+    return UpgradeFailure(logs, failed)
+
+
+def check_flyway(result):
+    if result.returncode:
+        raise UpgradeFailure(result.stdout + result.stderr)
 
 
 def start(db, env, fixture):
@@ -161,62 +177,144 @@ def fixture_sql(db, statement):
            'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -u"$MYSQL_USER" "$MYSQL_DATABASE"', sql=statement)
 
 
-def upgrade(fixture, baseline, version, count):
-    with database() as (db, env):
-        require(flyway(db, fixture, env, baseline["schema"]["version"], admin=True).returncode == 0,
-                "Baseline bootstrap failed")
-        require(snapshot(db) == baseline["schema"], "Recreated Flyway baseline differs")
-        print("Bootstrap verified", baseline["schema"]["version"], flush=True)
-        expected = clean_install(db, env, fixture, version)
-        fixture_sql(db, "INSERT INTO categories(category_id,category_name) VALUES "
-                    "(UNHEX(REPEAT('AA',16)), 'Synthetic upgrade category');")
-        for attempt in (1, 2):
-            start(db, env, fixture)
-            final = snapshot(db)
-            require(final["version"] == version and final["count"] == count, "Unexpected final version")
-            require(read_mysql(db, "SELECT COUNT(*) FROM categories WHERE category_id=UNHEX(REPEAT('AA',16)) "
-                               "AND category_name='Synthetic upgrade category';") == ["1"], "Fixture changed")
-            require(objects(db, DB) == expected, "Physical schema differs from packaged clean installation")
-            if attempt == 1:
-                first = final
-                require(flyway(db, fixture, env, version, operation="validate").returncode == 0,
-                        "Strict Flyway validation failed")
-            require(final == first, "History changed on restart")
-            print("Readiness UP, launch", attempt, flush=True)
-        return final
+
+def installed_fixture(db, fixture):
+    """Only replay the reviewed differences in our disposable V238 bootstrap database."""
+    require(re.fullmatch("qm-upgrade-[0-9a-f]{20}", db), "Expected an isolated upgrade fixture")
+    commit = "acf2444deadeca672b0f71f722b26047d680a9a3"
+    path = f"{SQL_PATH}/V44__add_missing_quiz_title_unique_constraint.sql"
+    v44 = subprocess.check_output(["git", "show", f"{commit}:{path}"], text=True, cwd=ROOT)
+    # The historical procedure remains defined. Do not run its CALL or cleanup.
+    title = v44[v44.index("DELIMITER //"):v44.index("-- Execute the procedure")]
+    v108 = (fixture / "migrations/V108__maintain_and_backfill_legacy_answer_membership.sql").read_text()
+    # Recreate only the five definitions under their installed creation mode.
+    answers = v108[v108.index("DROP TRIGGER"):v108.index("-- Rebuild from stored facts")]
+    admin_query(db, f"""
+USE quizmakerdb;
+CREATE UNIQUE INDEX idx_tx_idempotency_key ON token_transactions (idempotency_key);
+ALTER TABLE quiz_moderation_audit DROP FOREIGN KEY fk_qma_quiz, DROP FOREIGN KEY fk_qma_moderator;
+ALTER TABLE quiz_moderation_audit ADD CONSTRAINT fk_quiz_moderation_audit_moderator
+  FOREIGN KEY (moderator_id) REFERENCES users(user_id) ON DELETE SET NULL;
+ALTER TABLE assignment_stop_commands MODIFY COLUMN bulk_assignment_id BINARY(16)
+  GENERATED ALWAYS AS (IF(operation=_ascii'CANCEL_ALL' AND resumes_id IS NULL, assignment_id, NULL)) STORED,
+  DROP CHECK chk_assignment_stop_resume,
+  ADD CONSTRAINT chk_assignment_stop_resume CHECK (resumes_id IS NULL OR (
+    operation = _utf8mb4'CANCEL_ALL' AND resumes_id <> id AND last_attempt_id IS NULL
+    AND cancelled_count = 0 AND skipped_count = 0 AND complete = FALSE));
+{title}
+SET SESSION sql_mode=CONCAT('IGNORE_SPACE,',@@sql_mode);
+{answers}
+DELIMITER ;
+""")
 
 
 def admin_query(db, sql):
     return docker("exec", "-i", db, "sh", "-ec",
-                  'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -NBr -uroot', sql=sql).stdout
+                  'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql --comments -NBr -uroot', sql=sql).stdout
+
+
+def object_rows(db, schema):
+    # Only the fixture creator can see all routine bodies on an administrative bootstrap.
+    return physical_rows(admin_query(db, f"USE {schema};\n" + OBJECT_SQL).splitlines())
 
 
 def objects(db, schema):
-    # Database names, definers and generated timestamps differ between legitimate installations.
-    rows = admin_query(db, f"""
-USE {schema};
-SELECT table_name,column_name,column_type,is_nullable,column_default,extra,generation_expression,collation_name
-FROM information_schema.columns WHERE table_schema=DATABASE() ORDER BY table_name,ordinal_position;
-SELECT table_name,index_name,seq_in_index,non_unique,column_name,sub_part,index_type,expression
-FROM information_schema.statistics WHERE table_schema=DATABASE() ORDER BY table_name,index_name,seq_in_index;
-SELECT table_name,constraint_name,column_name,referenced_table_name,referenced_column_name
-FROM information_schema.key_column_usage WHERE table_schema=DATABASE() ORDER BY table_name,constraint_name,ordinal_position;
-SELECT constraint_name,check_clause FROM information_schema.check_constraints
-WHERE constraint_schema=DATABASE() ORDER BY constraint_name;
-SELECT trigger_name,action_timing,event_manipulation,event_object_table,action_statement
-FROM information_schema.triggers WHERE trigger_schema=DATABASE() ORDER BY trigger_name;
-SELECT routine_name,routine_type,routine_definition FROM information_schema.routines
-WHERE routine_schema=DATABASE() ORDER BY routine_type,routine_name;
-""")
-    require(rows, "No schema objects")
-    return hashlib.sha256(rows.encode()).hexdigest()
+    return physical_digest(object_rows(db, schema))
 
 
 def clean_install(db, env, fixture, version):
     admin_query(db, "CREATE DATABASE control CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;")
-    require(flyway(db, fixture, env, version, admin=True, schema="control").returncode == 0,
-            "Packaged administrative control failed")
-    return objects(db, "control")
+    check_flyway(flyway(db, fixture, env, version, admin=True, schema="control"))
+    return object_rows(db, "control")
+
+
+def check_delta(clean, installed, delta):
+    # Both directions matter. A known difference disappearing also requires review.
+    require((clean - installed, installed - clean) == delta, "Unexpected physical schema differences")
+
+
+def replay(db, env, fixture, source, *, installed):
+    check_flyway(flyway(db, fixture, env, 238, admin=True))
+    clean = object_rows(db, DB)
+    require(physical_digest(clean) == CLEAN_V238, "Pristine V238 differs from reviewed schema")
+    anchor = clean
+    if installed:
+        installed_fixture(db, fixture)
+        anchor = object_rows(db, DB)
+        require(physical_digest(anchor) == INSTALLED_V238, "Installed V238 fixture differs")
+    # Only V238 needs privileged bootstrap. Later releases must replay as the runtime owner.
+    before = anchor
+    if source["version"] > 238:
+        check_flyway(flyway(db, fixture, env, source["version"]))
+        before = object_rows(db, DB)
+    history = history_snapshot(db)
+    require(history == {k: source[k] for k in history}, "Recreated Flyway baseline differs")
+    if installed:
+        require(physical_digest(before) == source["objects"], "Serving physical schema differs")
+    return before, (clean - anchor, anchor - clean)
+
+
+def run_candidate(db, env, fixture, version, count, control, delta, progress):
+    print(progress["variant"], "bootstrap verified", flush=True)
+    progress.update(stage="seeding")
+    fixture_sql(db, "INSERT INTO categories(category_id,category_name) VALUES "
+                "(UNHEX(REPEAT('AA',16)), 'Synthetic upgrade category');")
+    first = None
+    for launch in ("startup", "restart"):
+        progress.update(stage=launch)
+        start(db, env, fixture)
+        progress.update(stage="verification")
+        rows = object_rows(db, DB)
+        check_delta(control, rows, delta)
+        final = {**history_snapshot(db), "objects": physical_digest(rows)}
+        require(final["version"] == version and final["count"] == count, "Unexpected final version")
+        require(read_mysql(db, "SELECT COUNT(*) FROM categories WHERE category_id=UNHEX(REPEAT('AA',16)) "
+                           "AND category_name='Synthetic upgrade category';") == ["1"], "Fixture changed")
+        if first is None:
+            first = final
+            check_flyway(flyway(db, fixture, env, version, operation="validate"))
+        else:
+            require(final == first, "Schema changed on restart")
+        print(progress["variant"], launch, "readiness UP", flush=True)
+    return first
+
+
+def upgrade(fixture, baseline, version, count, progress=None):
+    progress = {} if progress is None else progress
+    source = baseline["schema"]
+    progress.update(variant="clean", stage="bootstrap")
+    with database() as (db, env):
+        pristine, unchanged = replay(db, env, fixture, source, installed=False)
+        progress.update(stage="control")
+        control = clean_install(db, env, fixture, version)
+        clean = run_candidate(db, env, fixture, version, count, control, unchanged, progress)
+
+    progress.update(variant="installed", stage="bootstrap")
+    with database() as (db, env):
+        before, delta = replay(db, env, fixture, source, installed=True)
+        check_delta(pristine, before, delta)
+        final = run_candidate(db, env, fixture, version, count, control, delta, progress)
+        require(final["history"] == clean["history"], "Migration histories diverged")
+        return final
+
+
+def drift_regressions(db):
+    history = history_snapshot(db)
+    original = objects(db, DB)
+    fixture_sql(db, "CREATE TABLE upgrade_probe (id INT PRIMARY KEY, parent_id INT, INDEX (parent_id));")
+    try:
+        require(original != objects(db, DB), "Extra table went undetected")
+        actions = set()
+        for update, delete in (("RESTRICT", "RESTRICT"), ("CASCADE", "RESTRICT"), ("RESTRICT", "CASCADE")):
+            fixture_sql(db, f"""ALTER TABLE upgrade_probe ADD CONSTRAINT fk_probe
+                FOREIGN KEY (parent_id) REFERENCES upgrade_probe(id) ON UPDATE {update} ON DELETE {delete};""")
+            actions.add(objects(db, DB))
+            fixture_sql(db, "ALTER TABLE upgrade_probe DROP FOREIGN KEY fk_probe;")
+        require(len(actions) == 3 and history == history_snapshot(db), "FK action drift went undetected")
+    finally:
+        fixture_sql(db, "DROP TABLE upgrade_probe;")
+    require(original == objects(db, DB), "Physical schema not restored")
+    print("Detected unrecorded DDL and changes to both FK actions", flush=True)
 
 
 def regressions(fixture):
@@ -227,12 +325,13 @@ def regressions(fixture):
             require(flyway(db, fixture, env, start_version, admin=True).returncode == 0,
                     "Historical fixture failed")
             if version == 238:
-                require(flyway(db, fixture, env, 237).returncode == 0 and snapshot(db)["version"] == 237,
+                require(flyway(db, fixture, env, 237).returncode == 0 and history_snapshot(db)["version"] == 237,
                         "Compatible upgrade V236 to V237 failed")
                 require(read_mysql(db, "SELECT COUNT(*) FROM information_schema.routines "
                                    "WHERE routine_schema=DATABASE() AND routine_type='PROCEDURE' AND "
                                    "routine_name='scenario_insert_questions_with_topics';") == ["1"],
                         "V237 procedure missing")
+                drift_regressions(db)
                 print("V236 to V237: schema owner upgrade succeeded", flush=True)
             failure_result = flyway(db, fixture, env, version)
             logs = failure_result.stdout + failure_result.stderr
@@ -252,6 +351,52 @@ SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema=DATABASE()
             print(f"Expected rejection: {reason}, partial DDL confirmed, retry refused", flush=True)
 
 
+def save_report(path, report, started):
+    encoded = json.dumps({**report, "seconds": int(time.monotonic() - started)}, sort_keys=True) + "\n"
+    require(len(encoded.encode()) <= LIMIT, "Upgrade report exceeds 4 KiB")
+    path.write_text(encoded)
+    print(encoded, end="")
+
+
+def run_check(args):
+    failure_path = args.output.with_name("flyway-upgrade-failed.json")
+    require(not args.output.exists() and args.output != failure_path, "Use a fresh evidence path")
+    started = time.monotonic()
+    progress = {"stage": "input"}
+    evidence = {}
+    try:
+        release = os.getenv("GITHUB_SHA") or subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        require(re.fullmatch("[a-f0-9]{40}", release), "Invalid candidate SHA")
+        evidence.update(release=release, run=int(os.getenv("GITHUB_RUN_ID", 0)),
+                        attempt=int(os.getenv("GITHUB_RUN_ATTEMPT", 0)))
+        require(not os.getenv("GITHUB_ACTIONS") or args.baseline, "CI requires a serving report")
+        evidence["baseline"] = check_baseline(json.loads(args.baseline.read_text()) if args.baseline else INITIAL)
+        progress.update(stage="package")
+        jar, = (ROOT / "target").glob("QuizMaker-*.jar")
+        with tempfile.TemporaryDirectory(prefix="flyway-upgrade-") as tmp:
+            fixture = Path(tmp)
+            copy = fixture / "app.jar"
+            shutil.copyfile(jar, copy)
+            evidence["jar"] = hashlib.sha256(copy.read_bytes()).hexdigest()
+            shutil.copyfile(ROOT / "server/backend/application-prod.properties", fixture / "application-prod.properties")
+            version, count = prepare(copy, fixture, evidence["baseline"])
+            if args.regressions:
+                progress.update(stage="regressions")
+                regressions(fixture)
+            final = upgrade(fixture, evidence["baseline"], version, count, progress)
+    except Exception as exc:
+        # Never include exception text, SQL, environment, log lines or unvalidated input.
+        details = exc.fields if isinstance(exc, UpgradeFailure) else {
+            "category": "verification" if isinstance(exc, GateError) else "environment",
+            "version": "unknown", "mysql": "unknown"}
+        save_report(failure_path, {**evidence, **progress, **details,
+                                   "format": "flyway-failure-v1", "ready": False}, started)
+        raise
+    save_report(args.output, {**evidence, "format": 2, "final": final, "profile": PROFILE,
+                              "ready": True}, started)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--java-image", action="store_true", help="Print the pinned offline Java runtime")
@@ -262,30 +407,7 @@ def main():
     if args.java_image:
         print(JAVA)
         return
-    require(not os.getenv("GITHUB_ACTIONS") or args.baseline, "CI requires a serving report")
-    baseline = json.loads(args.baseline.read_text()) if args.baseline else INITIAL
-    require(not args.output.exists(), "Use a fresh evidence path")
-    jar, = (ROOT / "target").glob("QuizMaker-*.jar")
-    started = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="flyway-upgrade-") as tmp:
-        fixture = Path(tmp)
-        copy = fixture / "app.jar"
-        shutil.copyfile(jar, copy)
-        shutil.copyfile(ROOT / "server/backend/application-prod.properties", fixture / "application-prod.properties")
-        version, count = prepare(copy, fixture, baseline)
-        if args.regressions:
-            regressions(fixture)
-        final = upgrade(fixture, baseline, version, count)
-        report = {"format": 1, "baseline": baseline, "final": final, "profile": PROFILE,
-                  "release": os.getenv("GITHUB_SHA") or subprocess.check_output(
-                      ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
-                  "run": int(os.getenv("GITHUB_RUN_ID", 0)), "attempt": int(os.getenv("GITHUB_RUN_ATTEMPT", 0)),
-                  "jar": hashlib.sha256(copy.read_bytes()).hexdigest(), "ready": True,
-                  "seconds": int(time.monotonic() - started)}
-        encoded = json.dumps(report, sort_keys=True)
-        require(len(encoded.encode()) < 4096, "Upgrade report exceeds 4 KiB")
-        print(encoded)
-        args.output.write_text(encoded + "\n")
+    run_check(args)
 
 
 if __name__ == "__main__":
@@ -293,5 +415,5 @@ if __name__ == "__main__":
         main()
     except GateError as exc:
         sys.exit(f"Flyway upgrade rejected: {exc}")
-    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+    except (BadZipFile, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
         sys.exit("Flyway upgrade failed: invalid input or unavailable sandbox")

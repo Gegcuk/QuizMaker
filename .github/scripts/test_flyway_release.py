@@ -121,9 +121,9 @@ class CandidateTest(unittest.TestCase):
         self.jar = Path(folder.name) / "sample.jar"
         self.jar.write_bytes(b"synthetic release")
         self.source = SourceRun("org/repo", 1, 5, 2, SHA)
-        self.report = {"format": 1, "ready": True, "profile": PROFILE, "baseline": INITIAL, "run": 5,
+        self.report = {"format": 2, "ready": True, "profile": PROFILE, "baseline": INITIAL, "run": 5,
                        "attempt": 2, "release": SHA, "jar": hashlib.sha256(self.jar.read_bytes()).hexdigest(),
-                       "final": {"version": 239, "history": "b" * 64, "count": 235}}
+                       "final": {"version": 239, "history": "b" * 64, "count": 235, "objects": "c" * 64}}
 
     def verify(self, **overrides):
         return release.verify({**self.report, **overrides}, self.source, INITIAL["release"], self.jar)
@@ -145,6 +145,25 @@ class CandidateTest(unittest.TestCase):
         with self.assertRaisesRegex(GateError, "digest"):
             self.verify()
 
+    def test_physical_drift_blocks_both_start_and_switch_with_matching_history(self):
+        for after, expected in ((False, INITIAL["schema"]), (True, self.report["final"])):
+            for value in ("0" * 64, "", None):
+                with self.subTest(after=after, value=value), self.assertRaises(GateError):
+                    schema.verify_stage(self.report, SHA, INITIAL["release"],
+                                        {**expected, "objects": value}, after=after)
+
+    def test_history_only_or_failure_evidence_never_authorizes_rollout(self):
+        for key in ("baseline", "final"):
+            report = copy.deepcopy(self.report)
+            target = report[key]["schema"] if key == "baseline" else report[key]
+            del target["objects"]
+            with self.assertRaises(GateError):
+                self.verify(**report)
+        with self.assertRaises(GateError):
+            self.verify(format="flyway-failure-v1", ready=False)
+        with self.assertRaises(GateError):
+            self.verify(format=1)
+
     def test_incorrect_live_history_even_at_same_version_refuses_start(self):
         observed = {**INITIAL["schema"], "history": "a" * 64}
         with self.assertRaises(GateError):
@@ -156,6 +175,29 @@ class CandidateTest(unittest.TestCase):
 
 
 class EnvironmentTest(unittest.TestCase):
+    def test_snapshot_observes_objects_and_distinguishes_fk_actions(self):
+        history = ["1\t1\tSQL\tV1__first.sql\tfirst\t11\t1"]
+        table = json.dumps(["table", "child", "BASE TABLE", "InnoDB", "utf8mb4_unicode_ci"])
+
+        def observe(update, delete, extra=()):
+            fk = json.dumps(["fk", "child", "fk_parent", "parent", "PRIMARY", update, delete, "NONE"])
+            rows = [table, fk, *extra]
+            with patch.object(schema, "profile"), patch.object(schema, "read_mysql", side_effect=[history, rows]) as sql:
+                result = schema.snapshot("fixture")
+                sql.assert_called_with("fixture", schema.OBJECT_SQL)
+            self.assertEqual(result["objects"], schema.physical_digest(schema.physical_rows(rows[::-1])))
+            return result["objects"]
+
+        original = observe("RESTRICT", "RESTRICT")
+        self.assertNotEqual(original, observe("CASCADE", "RESTRICT"))
+        self.assertNotEqual(original, observe("RESTRICT", "CASCADE"))
+        self.assertNotEqual(original, observe("RESTRICT", "RESTRICT", [table.replace("child", "extra")]))
+
+    def test_invisible_definitions_and_duplicate_metadata_fail_closed(self):
+        for rows in ([], ['["routine","r",null]'], ['["view","v",null]'], ['["table","t"]'] * 2):
+            with self.assertRaises(GateError):
+                schema.physical_rows(rows)
+
     def test_unknown_or_failed_history_is_never_repaired(self):
         row = "1\t1\tSQL\tV1__first.sql\tfirst\t11\t1"
         self.assertEqual(1, schema.fingerprint([row], installed=False)["version"])
@@ -210,6 +252,14 @@ class WorkflowTest(unittest.TestCase):
         self.assertNotIn("target/site/jacoco/**", ci)
         self.assertLess(ci.index("Verify packaged Flyway"), ci.index("Upload tested backend artifact"))
         self.assertLess(ci.index("Verify backend offline release gate"), ci.index("Verify packaged Flyway"))
+
+    def test_failure_artifact_is_separate_and_contains_only_the_bounded_report(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        step = ci.split("      - name: Upload bounded Flyway failure evidence", 1)[1].split("      - name:", 1)[0]
+        self.assertIn("if: failure() && steps.flyway-upgrade.outcome == 'failure'", step)
+        self.assertIn("path: target/flyway-upgrade-failed.json", step)
+        self.assertIn("retention-days: 7", step)
+        self.assertEqual(1, ci.count("target/flyway-upgrade-failed.json"))
 
     def test_cd_stages_trusted_scripts_and_publishes_report_only_after_rollout(self):
         deploy = (ROOT / ".github/workflows/deploy-backend.yml").read_text()

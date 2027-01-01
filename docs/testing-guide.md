@@ -5240,7 +5240,8 @@ access or production credentials. After merge the push runs the check again for
 the actual release commit and artifact.
 
 To repeat this on a developer machine, use JDK 17, Docker, Git history containing
-the serving commit and a fresh `target/QuizMaker-*.jar` from the verification gate.
+the serving commit and historical V44 (`acf2444d`), and a fresh
+`target/QuizMaker-*.jar` from the verification gate.
 Resolve the non-sensitive baseline with a GitHub CLI identity with Actions read
 access. The lookup and image pulls need network access. The test itself runs with
 no external network. Run from the repository root.
@@ -5256,19 +5257,32 @@ python3 -B -m unittest discover -s tools/testing -p 'test_*.py'
 ```
 
 An offline local run can reuse a previously verified report. Omitting `--baseline`
-locally exercises only the original V238 fixture. GitHub Actions requires explicit
+locally exercises both variants of the original V238. GitHub Actions requires explicit
 evidence. Missing commits, changed historical SQL bytes, duplicate versions and
 unresolved or expired reports block verification. See [baseline recovery](runbooks/backend-rollout.md#flyway-release-evidence-1131).
 
-The fixture checks the packaged SQL against Git objects from the serving SHA,
-then runs the bundled Flyway engine to the supported version as an administrator.
-It verifies the ordered version and checksum inventory, builds an independent
-clean-install control and seeds a synthetic category. Extend this fixture with
-affected pre-existing records and postconditions for data-dependent changes.
-The candidate starts twice with the production properties, disposable credentials,
-offline substitutes and the schema owner. Both launches must pass private readiness.
-The check compares the physical objects to the control, verifies the retained
-fixture, validates Flyway with no pending work and rejects a changed restart history.
+The fixture verifies the packaged SQL against Git objects from the serving SHA.
+In two separate disposable databases it bootstraps V238 as an administrator and
+checks the pinned clean and [installed variants](runbooks/backend-rollout.md#flyway-release-evidence-1131).
+The installed fixture uses only the historical V44 procedure definition and
+recreates the reviewed V108 definitions under their original session mode.
+The schema owner replays later migrations to the serving version. The fixture
+checks the ordered history and installed physical digest against serving evidence,
+then seeds a synthetic category. Extend this fixture with relevant pre-existing
+records and postconditions for data-dependent changes.
+
+The candidate starts twice on each variant with the production properties,
+disposable credentials, offline substitutes and the schema owner. Every launch
+must pass private readiness, retain the fixture and match the independent clean
+install plus exactly the reviewed differences for that variant. Flyway must
+validate with no pending work. Restart must preserve both history and structure.
+
+CI and CD hash sorted JSON rows from MySQL metadata. These cover tables, ordered
+columns, indexes, keys, FK actions, checks, triggers, routine bodies and parameters,
+views and events. Database-local references are normalized. Definer identities,
+statistics, timestamps and auto-increment counters are excluded. Missing routine
+definitions block verification. Regression probes add an unrecorded table and
+vary `ON DELETE` and `ON UPDATE` separately while preserving Flyway history.
 
 The regression run uses fresh disposable databases. V236 to V237 must install
 the scenario procedure under the restricted identity. V222, V236 and V238 must
@@ -5278,6 +5292,13 @@ fixtures. Any failure on the actual candidate fails the build. No database dump,
 raw application output or additional JAR is uploaded. The evidence records
 the CI attempt, SHA, JAR digest, starting release, initial and final schema identities,
 profile, elapsed time and readiness outcome.
+
+On upgrade failure the checker writes `flyway-upgrade-failed.json` next to the
+requested output. This diagnostic is limited to 4 KiB. It records the stage,
+variant, category, elapsed time and available migration version, MySQL code,
+JAR digest and baseline. CI retains it separately for seven days. It contains
+no raw SQL or exception text and cannot authorize rollout. The successful
+format 2 report includes the installed physical digest before and after upgrade.
 
 ### CI runner interruption diagnostics
 

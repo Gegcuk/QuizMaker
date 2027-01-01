@@ -1,5 +1,6 @@
 """Read-only Flyway facts shared by the offline upgrade and the production preflight."""
 from hashlib import sha256
+import json
 import re
 import subprocess
 
@@ -15,8 +16,10 @@ SQL_MODE = ("ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE
 # The reviewed SQL/DELETE pairs for retired V30/V31 occur only on the installed database.
 # Preserve their positions, checksums and exact history through the first release under this gate.
 INITIAL_HISTORY = "0a2bfad39135cbcc6445a813360c828b3c7bc786a34bed8cf8c36e78c0758f46"
+INSTALLED_V238 = "e53a55109b23bef23eefa44e69a7b15d9f654d8e6118a3fc5fe241a83be24a63"
 INITIAL = {"release": "39596c6f1f62fdd5cdb6c170aeb46efc8b873c07",
            "schema": {"version": 238, "count": 234,
+                      "objects": INSTALLED_V238,
                       "history": "7f7062c447e9912a4b590f1b1e6d05221813623332555f564b7ded3f4746035f"}}
 
 
@@ -54,7 +57,67 @@ SHOW GRANTS FOR CURRENT_USER();
     return PROFILE
 
 
+# Keep names, ordering within each object, FK actions and stored program bodies/modes.
+# Exclude per-installation identities, table statistics, timestamps and AUTO_INCREMENT counters.
+OBJECT_SQL = """
+SELECT JSON_ARRAY('table',table_name,table_type,engine,table_collation)
+FROM information_schema.tables WHERE table_schema=DATABASE();
+SELECT JSON_ARRAY('column',table_name,column_name,ordinal_position,column_type,is_nullable,
+                  column_default,extra,generation_expression,collation_name)
+FROM information_schema.columns WHERE table_schema=DATABASE();
+SELECT JSON_ARRAY('index',table_name,index_name,seq_in_index,non_unique,column_name,sub_part,
+                  index_type,expression,collation,is_visible)
+FROM information_schema.statistics WHERE table_schema=DATABASE();
+SELECT JSON_ARRAY('key',table_name,constraint_name,ordinal_position,column_name,
+                  IF(referenced_table_schema=DATABASE(),'local',referenced_table_schema),
+                  referenced_table_name,referenced_column_name)
+FROM information_schema.key_column_usage WHERE table_schema=DATABASE();
+SELECT JSON_ARRAY('fk',table_name,constraint_name,referenced_table_name,unique_constraint_name,
+                  update_rule,delete_rule,match_option)
+FROM information_schema.referential_constraints WHERE constraint_schema=DATABASE();
+SELECT JSON_ARRAY('check',t.table_name,c.constraint_name,t.enforced,c.check_clause)
+FROM information_schema.check_constraints c JOIN information_schema.table_constraints t
+  ON t.constraint_schema=c.constraint_schema AND t.constraint_name=c.constraint_name
+ AND t.constraint_type='CHECK' WHERE c.constraint_schema=DATABASE();
+SELECT JSON_ARRAY('trigger',event_object_table,trigger_name,action_timing,event_manipulation,
+                  action_order,action_statement,sql_mode)
+FROM information_schema.triggers WHERE trigger_schema=DATABASE();
+SELECT JSON_ARRAY('routine',routine_name,routine_type,dtd_identifier,security_type,is_deterministic,
+                  sql_data_access,sql_mode,routine_definition)
+FROM information_schema.routines WHERE routine_schema=DATABASE();
+SELECT JSON_ARRAY('parameter',specific_name,routine_type,ordinal_position,parameter_mode,
+                  parameter_name,dtd_identifier,collation_name)
+FROM information_schema.parameters WHERE specific_schema=DATABASE();
+SELECT JSON_ARRAY('view',table_name,check_option,security_type,view_definition)
+FROM information_schema.views WHERE table_schema=DATABASE();
+SELECT JSON_ARRAY('event',event_name,event_type,interval_value,interval_field,status,event_definition)
+FROM information_schema.events WHERE event_schema=DATABASE();
+"""
+
+
+def physical_digest(rows):
+    return sha256("\n".join(sorted(rows)).encode()).hexdigest()
+
+
+def physical_rows(lines):
+    # JSON arrays retain position, embedded newlines and SQL NULLs without delimiters in SQL values.
+    rows = set()
+    for line in lines:
+        row = json.loads(line)
+        if row[0] in ("routine", "trigger", "view", "event"):
+            definition = row[6] if row[0] == "trigger" else row[-1]
+            require(definition is not None, "Object definition not visible")
+        rows.add(json.dumps(row, separators=(",", ":")))
+    require(rows and len(rows) == len(lines), "Empty or ambiguous physical schema")
+    return rows
+
+
 def snapshot(container, *, installed=False):
+    history = history_snapshot(container, installed=installed)
+    return {**history, "objects": physical_digest(physical_rows(read_mysql(container, OBJECT_SQL)))}
+
+
+def history_snapshot(container, *, installed=False):
     profile(container)
     rows = read_mysql(container, """
 SELECT installed_rank,version,type,script,description,checksum,success
@@ -99,18 +162,26 @@ def check_datasource(compose, mysql_environment):
 
 
 def verify_stage(report, release, active, observed, *, after=False):
-    require(report["format"] == 1 and report["ready"] is True and report["profile"] == PROFILE
+    require(report["format"] == 2 and report["ready"] is True and report["profile"] == PROFILE
             and report["release"] == release and report["baseline"]["release"] == active,
             "Release or environment changed since upgrade verification")
     expected = report["final"] if after else report["baseline"]["schema"]
-    require(observed == expected, "Unexpected migrated schema" if after else "Stale serving schema")
+    require(re.fullmatch("[a-f0-9]{64}", expected.get("objects", "")), "Missing physical schema evidence")
+    stage = "migrated" if after else "serving"
+    require(observed.get("objects") == expected["objects"], f"Unexpected {stage} physical schema")
+    require(observed == expected, f"Unexpected {stage} Flyway history")
 
 
-def diagnosis(logs):
+def diagnosis_fields(logs):
     """Never forward SQL text, stack traces or application log messages to Actions."""
     version = re.search(r"\bV(\d{1,9})__[\w-]+\.sql\b", logs)
     codes = re.findall(r"Error Code\s*:\s*(\d{1,5})\b", logs)
     category = next((label for marker, label in (
         ("FlywayValidateException", "flyway-validation"), ("FlywayMigrateException", "flyway-migration"),
         ("SchemaManagementException", "hibernate"), ("Flyway", "flyway")) if marker in logs), "startup")
-    return f"{category} version={version[1] if version else 'unknown'} mysql={codes[-1] if codes else 'unknown'}"
+    return {"category": category, "version": version[1] if version else "unknown",
+            "mysql": codes[-1] if codes else "unknown"}
+
+
+def diagnosis(logs):
+    return "{category} version={version} mysql={mysql}".format(**diagnosis_fields(logs))

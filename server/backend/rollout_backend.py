@@ -529,7 +529,7 @@ def main():
                     raise RolloutError("Loaded JAR differs from the CI upgrade candidate")
             observed = snapshot(mysql, installed=True)
             verify_stage(report, release, expected_active, observed, after=after)
-            print(f"Verified {'final' if after else 'serving'} Flyway history V{observed['version']}", flush=True)
+            print(f"Verified {'final' if after else 'serving'} physical schema and Flyway history V{observed['version']}", flush=True)
         except GateError as exc:
             raise RolloutError(f"Flyway release gate: {exc}") from None
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
