@@ -136,9 +136,23 @@ def failure(db, logs):
     return UpgradeFailure(logs, failed)
 
 
-def check_flyway(result):
-    if result.returncode:
-        raise UpgradeFailure(result.stdout + result.stderr)
+def combined_logs(result):
+    # Keep a filename at the end of stdout separate from the first word of stderr.
+    return result.stdout + "\n" + result.stderr
+
+
+def check_flyway(result, *, db=None):
+    if not result.returncode:
+        return
+    logs = combined_logs(result)
+    if db is None:
+        raise UpgradeFailure(logs)
+    try:
+        reason = failure(db, logs)
+    except (GateError, OSError, subprocess.SubprocessError):
+        # Bootstrap may have failed before Flyway created its history table.
+        raise UpgradeFailure(logs) from None
+    raise reason
 
 
 def start(db, env, fixture):
@@ -166,7 +180,7 @@ def start(db, env, fixture):
                 return
             if docker("inspect", "-f", "{{.State.Running}}", name).stdout.strip() != "true":
                 logs = docker("logs", "--tail", "600", name)
-                raise failure(db, logs.stdout + logs.stderr)
+                raise failure(db, combined_logs(logs))
             time.sleep(2)
         raise GateError("Readiness timed out")
     finally:
@@ -393,11 +407,10 @@ def historical_upgrade(fixture, version, table):
     with database() as (db, env):
         view = view_probe(db)
         start_version = 236 if version == 238 else version - 1
-        require(flyway(db, fixture, env, start_version, admin=True).returncode == 0,
-                "Historical fixture failed")
+        check_flyway(flyway(db, fixture, env, start_version, admin=True), db=db)
         if version == 238:
-            require(flyway(db, fixture, env, 237).returncode == 0 and history_snapshot(db)["version"] == 237,
-                    "Compatible upgrade V236 to V237 failed")
+            check_flyway(flyway(db, fixture, env, 237), db=db)
+            require(history_snapshot(db)["version"] == 237, "Compatible upgrade V236 to V237 failed")
             require(read_mysql(db, "SELECT COUNT(*) FROM information_schema.routines "
                                "WHERE routine_schema=DATABASE() AND routine_type='PROCEDURE' AND "
                                "routine_name='scenario_insert_questions_with_topics';") == ["1"],
@@ -405,30 +418,44 @@ def historical_upgrade(fixture, version, table):
             drift_regressions(db)
             print("V236 to V237: schema owner upgrade succeeded", flush=True)
         failure_result = flyway(db, fixture, env, version)
-        logs = failure_result.stdout + failure_result.stderr
+        require(failure_result.returncode, f"V{version} unexpectedly succeeded")
+        logs = combined_logs(failure_result)
         reason = failure(db, logs)
-        line = re.search(r"Line\s*:\s*(\d+)", logs)
+        line = re.search(r"Line\s*:\s*(\d{1,9})\b", logs)
         script, = (fixture / "migrations").glob(f"V{version}__*.sql")
-        require(failure_result.returncode and f"V{version} " in str(reason) and "mysql=1419 " in str(reason)
-                and line and script.read_text().splitlines()[int(line[1]) - 1].startswith("CREATE TRIGGER "),
-                f"V{version} trigger regression mismatch: {reason}, line {line[1] if line else 'unknown'}")
+        lines = script.read_text().splitlines()
+        position = int(line[1]) if line else 0
+        if not (reason.fields["failed_history"] and reason.fields["version"] == str(version)
+                and reason.fields["mysql"] == "1419" and 1 <= position <= len(lines)
+                and lines[position - 1].startswith("CREATE TRIGGER ")):
+            reason.fields["line"] = position or "unknown"
+            raise reason
         require(read_mysql(db, f"""
 SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='{table}';
 SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema=DATABASE() AND event_object_table='{table}';
 """) == ["1", "0"], "Expected committed table and missing trigger")
         retry = flyway(db, fixture, env, version)
-        require(retry.returncode and "FlywayValidateException" in retry.stdout + retry.stderr,
-                "Failed history did not prevent retry")
+        require(retry.returncode, "Failed history did not prevent retry")
+        if "FlywayValidateException" not in combined_logs(retry):
+            check_flyway(retry, db=db)
         print(f"Expected rejection: {reason}, partial DDL confirmed, retry refused", flush=True)
         return view
 
 
-def regressions(fixture):
+def regressions(fixture, progress=None):
     cases = ((222, "assignment_accommodation_grant_versions"),
              (236, "topic_tags"), (238, "quiz_adaptive_configurations"))
     with ThreadPoolExecutor(max_workers=3) as pool:
-        jobs = [pool.submit(historical_upgrade, fixture, version, table) for version, table in cases]
-        views = {job.result() for job in jobs}
+        jobs = {version: pool.submit(historical_upgrade, fixture, version, table) for version, table in cases}
+        views = set()
+        for version, job in jobs.items():
+            try:
+                views.add(job.result())
+            except Exception:
+                # Only the collector identifies the failing case. Workers never share diagnostics.
+                if progress is not None:
+                    progress["scenario"] = f"V{version}"
+                raise
     require(len(views) == 1, "Identical views differ across isolated MySQL containers")
     print("Matched identical views across containers and detected changed definitions", flush=True)
 
@@ -467,7 +494,7 @@ def run_check(args):
             if args.regressions:
                 progress.update(stage="regressions")
                 regression_start = time.monotonic()
-                regressions(fixture)
+                regressions(fixture, progress)
                 print(f"Historical regressions completed in {time.monotonic() - regression_start:.1f}s", flush=True)
             final = upgrade(fixture, evidence["baseline"], version, count, progress)
     except Exception as exc:

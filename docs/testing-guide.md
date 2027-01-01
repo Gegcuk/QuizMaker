@@ -5333,9 +5333,13 @@ The timer excludes image pulls and baseline resolution.
 On upgrade failure the checker writes `flyway-upgrade-failed.json` next to the
 requested output. This diagnostic is limited to 4 KiB. It records the stage,
 variant, category, elapsed time and available migration version, MySQL code,
-JAR digest and baseline. CI retains it separately for seven days. It contains
-no raw SQL or exception text and cannot authorize rollout. The successful
-format 2 report includes the installed physical digest before and after upgrade.
+JAR digest and baseline. For a failed historical case, `scenario` identifies
+the parallel test and `version` identifies the migration that actually failed.
+For example, `scenario=V236` and `version=108` with `mysql=1419` means setup
+stopped at V108 before reaching the V236 trigger. CI retains the diagnostic
+separately for seven days. It contains no raw SQL or exception text and cannot
+authorize rollout. The successful format 2 report includes the installed
+physical digest before and after upgrade.
 
 ### CI runner interruption diagnostics
 

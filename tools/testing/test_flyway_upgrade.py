@@ -79,6 +79,17 @@ class UpgradeFixtureTest(unittest.TestCase):
                 self.assertRaisesRegex(gate.GateError, "invisible on restart"):
             gate.run_candidate("db", {}, None, 239, 235, rows, (set(), set()), {"variant": "installed"})
 
+    def test_unavailable_history_keeps_bounded_flyway_diagnostics(self):
+        result = SimpleNamespace(returncode=1, stdout="FlywayMigrateException V108__fixture.sql",
+                                 stderr="Error Code : 1419\nprivate text")
+        with patch.object(gate, "read_mysql", side_effect=gate.GateError("history unavailable")), \
+                self.assertRaises(gate.UpgradeFailure) as caught:
+            gate.check_flyway(result, db="fixture")
+        fields = caught.exception.fields
+        self.assertEqual(("flyway-migration", "108", "1419"),
+                         (fields["category"], fields["version"], fields["mysql"]))
+        self.assertNotIn("private text", str(caught.exception))
+
     def test_historical_ddl_is_limited_to_disposable_containers(self):
         with patch.object(gate, "admin_query") as query, self.assertRaises(gate.GateError):
             gate.installed_fixture("existing-mysql", Path("."))
@@ -210,6 +221,44 @@ class FailureReportTest(unittest.TestCase):
                          tuple(report[key] for key in ("stage", "variant", "category", "version", "mysql")))
         self.assertTrue(report["failed_history"])
         self.assertGreaterEqual(report["seconds"], 0)
+
+    def test_parallel_fixture_reports_the_failed_migration_separately_from_the_case(self):
+        self.args.regressions = True
+        historical = gate.historical_upgrade
+        ready = Barrier(3, timeout=5)
+
+        def exercise(fixture, version, table):
+            ready.wait()
+            if version == 236:
+                return historical(fixture, version, table)
+            return "same view"
+
+        result = SimpleNamespace(returncode=1, stdout="private text" * 2000,
+                                 stderr="FlywayMigrateException V108__fixture.sql\nError Code : 1419")
+        with patch.object(gate, "historical_upgrade", exercise), \
+                patch.object(gate, "database", return_value=nullcontext(("db", {}))), \
+                patch.object(gate, "view_probe", return_value="same view"), \
+                patch.object(gate, "flyway", return_value=result) as migrate, \
+                patch.object(gate, "read_mysql", return_value=["108"]):
+            report = self.rejected(AssertionError("candidate must not start"))
+        self.assertEqual(235, migrate.call_args.args[3])
+        self.assertEqual(("regressions", "V236", "flyway-migration", "108", "1419"),
+                         tuple(report.get(key) for key in ("stage", "scenario", "category", "version", "mysql")))
+        self.assertTrue(report["failed_history"])
+        self.assertEqual("possible", report["partial_ddl"])
+
+    def test_unexpected_trigger_error_retains_its_own_code_and_line(self):
+        result = SimpleNamespace(returncode=1, stdout="FlywayMigrateException V222__example.sql",
+                                 stderr="Line : 1\nError Code : 1061")
+        (self.root / "migrations").mkdir()
+        (self.root / "migrations/V222__example.sql").write_text("CREATE TRIGGER example")
+        with patch.object(gate, "database", return_value=nullcontext(("db", {}))), \
+                patch.object(gate, "view_probe"), patch.object(gate, "read_mysql", return_value=["222"]), \
+                patch.object(gate, "flyway", side_effect=[SimpleNamespace(returncode=0), result]), \
+                self.assertRaises(gate.UpgradeFailure) as caught:
+            gate.historical_upgrade(self.root, 222, "table")
+        fields = caught.exception.fields
+        self.assertEqual(("222", "1061", 1), (fields["version"], fields["mysql"], fields["line"]))
 
     def test_no_raw_exception_or_unverified_baseline_is_published(self):
         self.args.baseline.write_text(json.dumps({**gate.INITIAL, "other": "private text"}))
