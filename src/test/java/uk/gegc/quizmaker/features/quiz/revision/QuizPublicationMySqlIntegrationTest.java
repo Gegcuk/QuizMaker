@@ -7968,10 +7968,11 @@ class QuizPublicationMySqlIntegrationTest {
         var opened = rounds.openNext(roundCommand(session, 1));
         UUID id = UUID.fromString(outboxEventIds(session.id()).get(0));
         var exactEvent = new LiveEventTransport.Event(id, opened.version(), 1, LiveEventTransport.Type.ROUND_STATE_CHANGED);
+        var publisher = new AtomicReference<Thread>();
         var commitEntered = new CountDownLatch(1);
-        var finishTransaction = new java.util.concurrent.CompletableFuture<Void>();
-        var transactionFinished = new java.util.concurrent.CompletableFuture<Void>();
-        var delayed = delayedSseAcceptance(id, committed, commitEntered, finishTransaction, transactionFinished);
+        var finishTransaction = new CompletableFuture<Void>();
+        var cancelledAtCommit = new CompletableFuture<Boolean>();
+        var delayed = delayedSseAcceptance(id, committed, commitEntered, finishTransaction, cancelledAtCommit);
         var acceptances = Executors.newFixedThreadPool(2);
         try (var workers = new TestWorkers()) {
             var transport = newLiveSse(delayed, acceptances);
@@ -7979,11 +7980,21 @@ class QuizPublicationMySqlIntegrationTest {
             var registry = new SimpleMeterRegistry();
             var delivery = new LiveEventDeliveryImpl(liveOutbox, (route, event) -> {
                 attempts.add(event);
-                return transport.publish(route, event);
+                if (attempts.size() > 1) return transport.publish(route, event);
+                publisher.set(Thread.currentThread());
+                try {
+                    return transport.publish(route, event);
+                } finally {
+                    // Verify and clear the restored interrupt before the outbox opens its next transaction.
+                    assertThat(Thread.interrupted()).as("publisher interrupted during acceptance").isTrue();
+                }
             }, transactions, registry);
             var first = workers.executor.submit(() -> delivery.deliverBatch(1));
             try {
                 await(commitEntered);
+                // The exhausted-pool case exercises the real deadline. Trigger the same cancellation
+                // here only after MySQL has the uncommitted write, for both durable outcomes.
+                publisher.get().interrupt();
                 assertThat(first.get(LiveEventTransport.CLAIM_LEASE_SECONDS, TimeUnit.SECONDS)).isOne();
                 // Keep the written acceptance uncommitted for every retry in the current budget.
                 for (int retry = 0; retry < 3; retry++) {
@@ -7999,7 +8010,7 @@ class QuizPublicationMySqlIntegrationTest {
             } finally {
                 finishTransaction.complete(null);
             }
-            transactionFinished.get(5, TimeUnit.SECONDS);
+            assertThat(cancelledAtCommit.get(5, TimeUnit.SECONDS)).as("acceptance worker interrupted").isTrue();
             assertThat(sseAcceptances(id)).isEqualTo(committed ? 1 : 0);
             assertThat(outboxDeadLetter(session.id())).isEqualTo("UNKNOWN_OUTCOME");
             assertThat(delivery.deliverBatch(1)).isZero();
@@ -8010,11 +8021,12 @@ class QuizPublicationMySqlIntegrationTest {
         } finally {
             finishTransaction.complete(null);
             acceptances.shutdownNow();
+            assertThat(acceptances.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
         }
     }
 
     private PlatformTransactionManager delayedSseAcceptance(UUID eventId, boolean committed, CountDownLatch entered,
-            java.util.concurrent.CompletableFuture<Void> release, java.util.concurrent.CompletableFuture<Void> finished) {
+            CompletableFuture<Void> release, CompletableFuture<Boolean> cancelledAtCommit) {
         var delegate = new DataSourceTransactionManager(dataSource);
         var first = new AtomicBoolean(true);
         return new PlatformTransactionManager() {
@@ -8036,9 +8048,9 @@ class QuizPublicationMySqlIntegrationTest {
                 try {
                     if (committed) delegate.commit(status);
                     else delegate.rollback(status);
-                    finished.complete(null);
+                    cancelledAtCommit.complete(interrupted);
                 } catch (RuntimeException failure) {
-                    finished.completeExceptionally(failure);
+                    cancelledAtCommit.completeExceptionally(failure);
                     throw failure;
                 } finally {
                     if (interrupted) Thread.currentThread().interrupt();
@@ -8237,6 +8249,7 @@ class QuizPublicationMySqlIntegrationTest {
             org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(3)).untilAsserted(() ->
                     assertThat(hikari.getHikariPoolMXBean().getThreadsAwaitingConnection()).isPositive());
             assertThat(attempt.get(LiveEventTransport.CLAIM_LEASE_SECONDS, TimeUnit.SECONDS))
+                    .isGreaterThanOrEqualTo(Duration.ofSeconds(28))
                     .isLessThan(Duration.ofSeconds(LiveEventTransport.CLAIM_LEASE_SECONDS));
             // Cancellation signals the worker, but it can still compete for a just-returned connection.
             // Keep the pool exhausted until that worker has actually stopped.

@@ -2462,9 +2462,12 @@ all pool connections are borrowed, and retry of the original event. Finish with 
 four-worker clean verification and the dedicated local Postman scenario.
 The close tests hold the first HTTP flush after a rejected write or an
 uncertain acceptance and observe the neighboring room through its original
-stream. They also check a close retried by the heartbeat. The delayed
-transaction tests retain an uncommitted acceptance through all four attempts,
-then observe commit and rollback separately and check `UNKNOWN_OUTCOME`.
+stream. They also check a close retried by the heartbeat. The exhausted-pool
+test measures the real 28-second acceptance timeout against the 30-second claim
+lease. The delayed transaction tests interrupt the publisher once the worker
+has written the acceptance and entered commit. They verify cancellation on both
+threads, hold the write uncommitted through all four attempts, then observe
+commit and rollback separately and check `UNKNOWN_OUTCOME`.
 
 ## Raw Live event retention (#1007)
 
@@ -6750,6 +6753,28 @@ database preparation took 1,510.86 s before and 1,490.67 s after, excluding
 warmup and the separate packaged Flyway check. All 13,808 original invocations
 ran, plus one Maven contract. With identical application bytecode, no source
 line lost covered instructions or branches. Runner timings may differ.
+
+### MySQL fixtures and SSE waits (#1160)
+
+The follow-up used the same machine and compared against `00cd3dc7`. For a
+sequential comparison, select `QuizPublicationHttpMySqlIntegrationTest`,
+`QuizPublicationMySqlIntegrationTest`, `ResponseAcceptanceMySqlIntegrationTest`
+and `ImmediateResultReleaseMySqlIntegrationTest` together on a fresh MySQL server.
+Both runs used temporary local timers around the same fixture methods.
+
+| Local measurement | Before | After |
+| --- | ---: | ---: |
+| Four classes, sum of Surefire durations | 575.88 s | 509.29 s |
+| Setup and teardown in the three changed classes | 27.37 s | 18.10 s |
+| Delayed acceptance, commit and rollback combined | 56.32 s | 0.22 s |
+| Exhausted pool, actual acceptance deadline | 28.34 s | 28.28 s |
+| Full four-worker verification including database setup | 1,490.67 s | 1,474.02 s |
+
+The full runs used the ordinary build without timers. All 13,809 prior invocations
+and the new rollback case passed. Application bytecode matched. Three more lines
+were covered in `LiveSseTransport`, with no instruction or branch losses on any
+source line. The four workers overlapped different classes in the two runs, so
+the sequential savings do not directly predict CI wall time.
 
 ### Live worker progress and fixed-plan diagnostics
 
