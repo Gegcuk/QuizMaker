@@ -6933,6 +6933,75 @@ All 13,820 prior invocations and five new checks passed. Application
 bytecode and the instruction and branch counts on every covered line
 matched across the two merged JaCoCo reports.
 
+### Media conversions and MySQL storage (#1160)
+
+`AudioVideoTranscribingConverterTest` can run independent invocations in
+the existing four-thread JUnit pool. Each invocation has its own temporary
+directory, clock and transport. Large WAVs and long recordings share the
+`quizmaker.large-recording` resource lock. Keep the real FFmpeg and FFprobe
+checks and the temporary file cleanup assertions. For class timings run
+the class alone. When classes overlap, Surefire can put cases in another
+suite's XML file. Compare all `testcase` class names, names and multiplicities
+across the entire report directory.
+
+The default MySQL storage is `disk`. To compare the two profiles locally,
+run them in sequence with fresh output directories outside the checkout.
+
+```bash
+output=$(mktemp -d)
+python3 -B tools/testing/context_benchmark.py verify --workers 4 \
+  --mysql-storage disk --output "$output/disk"
+python3 -B tools/testing/context_benchmark.py verify --workers 4 \
+  --mysql-storage hybrid --output "$output/hybrid"
+```
+
+`--mysql-storage hybrid` requires two or four workers. The exclusive lane
+reuses worker 1 for the 2,048-answer concurrency test. Its MySQL directory
+reached 3.34 GiB locally, so keep that server on disk. Each other worker
+uses a 1 GiB tmpfs at `/var/lib/mysql`, allocated on demand. Budget for up
+to 3 GiB of data in addition to MySQL and JVM memory on a four-worker host.
+The harness checks the filesystem type and capacity before Maven starts.
+An unexpected mount fails the run. See `resources.json` for the worker
+numbers and capacity.
+
+Both profiles set `MALLOC_ARENA_MAX=2` inside each disposable MySQL
+container to limit memory retained by glibc. Both use the same image,
+server settings, migrations, isolation checks and merged coverage gate.
+The packaged JAR upgrade and readiness checks keep their own disk storage
+and process settings.
+
+Local results with JDK 17, MySQL 8.4.13 and four workers on one machine.
+The two final runs used the same source and image. Each profile was
+measured once. Docker Desktop had 7.75 GiB of memory.
+
+| Measurement | Before (`fa887fd0`) | Disk | Hybrid |
+| --- | ---: | ---: | ---: |
+| First test execution | 113.84 s | 49.80 s | 52.32 s |
+| Four context workers | 1,054.66 s | 1,046.68 s | 870.50 s |
+| Exclusive suites | 119.03 s | 120.43 s | 116.87 s |
+| Maven clean verify | 1,357.12 s | 1,284.22 s | 1,109.65 s |
+| Total including database setup and evidence checks | 1,368.13 s | 1,294.48 s | 1,120.34 s |
+| Peak combined MySQL container memory | — | 4,198 MiB | 5,400 MiB |
+| Peak after subtracting inactive file cache | — | 3,642 MiB | 4,812 MiB |
+| Peak shared memory including tmpfs | — | 0 MiB | 1,141 MiB |
+| Minimum available Docker VM memory | — | 1,963 MiB | 856 MiB |
+| Peak sum of Java process RSS on the host | — | 7,643 MiB | 7,558 MiB |
+
+Sampled cgroup v2 memory every three seconds and Java RSS every two
+seconds. Each peak is independent. Short spikes may be missed and RSS
+can count shared pages more than once. Neither final run recorded swap
+use or OOM events in the test containers. Hybrid saved 174 s over disk
+and used about 1.14 GiB more memory after subtracting inactive file cache.
+Measure on the target runner before enabling it for ordinary builds.
+
+All 105 media cases took 71.72 s alone before the change and 29.81 s and
+29.97 s in two concurrent runs. An intermediate full run missed eight lines
+that relied on a ten-minute scheduling boundary. `TokenCleanupSchedulersTest`
+now exercises both expiry cutoffs directly. Both final runs passed all
+13,825 original cases and those two checks. Their application bytecode
+matched the baseline. The final JaCoCo reports agreed on instruction and
+branch counts for every line, with no losses against the baseline.
+
 ### Live worker progress and fixed-plan diagnostics
 
 With isolated context workers, the verification step keeps the detailed Maven output in the
@@ -7143,6 +7212,12 @@ run never publishes a deployment artifact. After repeated full-run evidence demo
 improvement without lost tests/coverage, the repository variable `CONTEXT_TEST_WORKERS` may
 select the measured 1/2/4 configuration for ordinary PR and post-merge runs. Do not infer that
 four local workers are optimal on a smaller CI machine.
+
+With two or four isolated workers, use the manual `context_mysql_storage`
+input to compare `disk` and `hybrid`. Ordinary runs use the repository
+variable `CONTEXT_MYSQL_STORAGE` when set and default to `disk`. Keep
+`disk` if memory headroom or the time saving is insufficient. The serial
+service database is unaffected by this setting.
 
 The accelerated CI path provisions independent MySQL instances, bridges only their loopback
 ports into the offline namespace, runs one full Maven `clean verify`, and validates context
