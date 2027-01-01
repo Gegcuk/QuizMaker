@@ -5151,6 +5151,15 @@ The `test` and `test-mysql` profiles share schemas within one test JVM. A Spring
 - `DatabaseTestExecutionTagTest` enforces this policy against compiled test classes, including nested Spring contexts.
 - Preserve the existing `@DirtiesContext`, transaction, and cleanup conventions in the test being changed. The serial lane protects schema lifecycle, not test data that a scenario intentionally commits.
 
+In `QuizPublicationMySqlIntegrationTest` and `ResponseAcceptanceMySqlIntegrationTest`,
+commit the initial owner, grants and quiz together before exercising the application.
+These suites and `ImmediateResultReleaseMySqlIntegrationTest` use `MySqlFixtureCleanup`
+for ordered teardown in their disposable catalogs. Each batch uses one dedicated
+connection and one transaction. Keep the SQL fixed, preserve foreign-key order and
+leave batch rewriting off the application pool. Keep DDL such as `TRUNCATE` outside
+the batch. The rollback case forces a duplicate key on the final statement and
+checks the original row from the application pool.
+
 `AttemptSubjectSchemaMySqlIntegrationTest` compares Flyway/`validate` and controlled `create-drop`
 in separate, generated `quizmaker_535_schema_<id>` catalogs. It never drops shared test catalogs.
 Its test-only administrative connection uses `TEST_MYSQL_PORT` and optional
