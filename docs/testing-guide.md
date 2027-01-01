@@ -5174,6 +5174,29 @@ The release-quality command is `./mvnw verify`. It runs the bounded parallel lan
 - Test profiles disable automatic Stripe pack synchronization. A test that needs pack synchronization must provide a fake `StripePackSyncService` or explicitly opt into the live-provider lane; a real-looking key must never activate background network access.
 - When CI fails, the `surefire-reports` artifact includes Maven timing and bounded failing suite summaries. Inspect the failing step and reproduce locally for complete XML, logs, fork dumps or detailed coverage.
 
+#### Maven dependency preparation (#1160)
+
+CI runs the following two commands while dependency repositories are reachable.
+
+```bash
+./mvnw -B -DskipTests dependency:go-offline
+./mvnw -B -Pci-warmup -DskipTests=false -Dtest=MavenVerificationContractTest clean test
+```
+
+The second command skips main compilation and compiles only the file-based
+contract into `target/ci-warmup`. Test compilation resolves the project's actual
+annotation processors. Surefire runs the contract with the normal provider and
+agents. Keep that class independent of application and other test classes.
+The profile requires the exact selector and fails before packaging. Both
+commands run even on a cache hit. Any resolution failure stops the job.
+
+To exercise a cold cache, use the same fresh `-Dmaven.repo.local` directory
+for both commands and the subsequent offline build. For a partial cache,
+withhold a processor JAR from that disposable directory. The offline probe
+must fail, then the ordinary preparation must restore it. The release gate
+always starts a separate offline `clean verify` without `ci-warmup` or a test
+selector. Never retain compiled classes between preparation and verification.
+
 #### Local verification evidence
 
 Run `tools/agent/verify.py` from a backend checkout on macOS or Linux with Python 3,
@@ -6622,8 +6645,9 @@ on loopback port `33901`–`33904`. Classes remain sequential inside that JVM; t
 transactions created by individual concurrency tests are unchanged. The default Maven
 commands still use the existing fast and shared-database serial executions.
 
-Two suites run in a separate JVM after the pool finishes, reusing the first isolated MySQL
-server. `LearningScheduleMySqlIntegrationTest` runs there so its database work cannot
+Three suites run in a separate JVM after the pool finishes, reusing the first isolated MySQL
+server. They include `LearningRetentionMySqlIntegrationTest`.
+`LearningScheduleMySqlIntegrationTest` runs there so its database work cannot
 overlap with `QuestionRevisionContractsMySqlIntegrationTest` in the pool.
 `LegacyAnswerMembershipMySqlIntegrationTest` retains its concurrent participants,
 2,048-answer fixture and rollback checks. The separate execution avoids other suites competing
@@ -6663,6 +6687,60 @@ annotations, cleanup, or `@DirtiesContext` to improve timings. For example, a ch
 Anna's attempt completion must still prove that Boris can write independently and that caller
 rollback undoes every participating write. Preserve legacy old-REPEATABLE_READ tests; v2 has
 explicit RC participation and unsupported-isolation refusal tests.
+
+### Grouped Spring test selectors (#1160)
+
+These suites share a Spring context only within one top-level class. Run a
+whole group by its outer name or quote an individual nested selector in the shell.
+
+```bash
+./mvnw -o test '-Dtest=QuizHttpIntegrationTest$Reviews'
+./mvnw -o test '-Dtest=QuizHttpIntegrationTest,OAuthAccountIntegrationTest,QuizGroupPersistenceTest,AuthTokenPersistenceTest,AnonymousAttemptIntegrationTest'
+```
+
+| Previous selector | Current selector |
+| --- | --- |
+| `AttemptControllerIntegrationTest` | `QuizHttpIntegrationTest$Attempts` |
+| `AttemptReviewSimpleIntegrationTest` | `QuizHttpIntegrationTest$Reviews` |
+| `QuizControllerIntegrationTest` | `QuizHttpIntegrationTest$Quizzes` |
+| `QuestionControllerIntegrationTest` | `QuizHttpIntegrationTest$Questions` |
+| `OAuthAccountControllerIntegrationTest` | `OAuthAccountIntegrationTest$Controller` |
+| `OAuthAccountServiceIntegrationTest` | `OAuthAccountIntegrationTest$Service` |
+| `QuizGroupRepositoryTest` | `QuizGroupPersistenceTest$Groups` |
+| `QuizGroupMembershipRepositoryTest` | `QuizGroupPersistenceTest$Memberships` |
+| `PasswordResetTokenRepositoryTest` | `AuthTokenPersistenceTest$PasswordReset` |
+| `EmailVerificationTokenRepositoryTest` | `AuthTokenPersistenceTest$EmailVerification` |
+| `AnonymousAttemptAnswerIntegrationTest` | `AnonymousAttemptIntegrationTest#anonymousSubmitAnswer*` |
+
+The anonymous start and answer tests use the same setup before each method.
+The other ten original classes supply inherited cases for four JUnit containers.
+The HTTP and OAuth groups use `OVERRIDE` so nested classes obtain the same
+transactional configuration without inheriting the outer class's shutdown
+callback. The JPA groups keep their distinct schema modes and explicitly
+mark each set of cases transactional. `SharedRollbackContext` checks context
+identity and rollback status before every test body. Outer cleanup, worker
+isolation and the three resource-sensitive exclusive suites remain in place.
+
+Keep differing mocks, profiles, properties, committed writes and independent
+schema changes in separate suites. Register each nested selector in
+`grouped_contexts`. A successful sibling or an empty parent report cannot
+satisfy the evidence check. Compare invocations using the table above and
+preserve every method name and parameter occurrence.
+
+For a local comparison, time the preparation command separately on the same
+populated Maven repository. Run the four-worker full verification below on each
+revision with fresh output paths. Compare `verify/result.json` and the number of
+Spring startup messages in `verify/maven.log`. Count the outer Surefire
+containers once because their durations include their children.
+
+Against `5e321be3` on one machine with JDK 17 and MySQL 8.4.13, warm preparation
+took 66.96 s before and 4.59 s after. The same 233 test invocations used five
+Spring startups instead of twelve. Their aggregate outer class duration fell
+from 141.96 s to 67.09 s across four workers. The full benchmark including
+database preparation took 1,510.86 s before and 1,490.67 s after, excluding
+warmup and the separate packaged Flyway check. All 13,808 original invocations
+ran, plus one Maven contract. With identical application bytecode, no source
+line lost covered instructions or branches. Runner timings may differ.
 
 ### Live worker progress and fixed-plan diagnostics
 
