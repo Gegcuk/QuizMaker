@@ -163,6 +163,22 @@ class MavenVerificationContractTest {
     }
 
     @Test
+    void dependencyPreparationCompilesOnlyThisContractAndCannotPackage() throws Exception {
+        Element profile = findElementWithDirectChildText(readPom().getDocumentElement(), "profile", "id", "ci-warmup")
+                .orElseThrow();
+        Element compiler = findElementWithDirectChildText(profile, "plugin", "artifactId", "maven-compiler-plugin")
+                .orElseThrow();
+        assertThat(textOfDescendant(profile, "directory")).isEqualTo("${project.basedir}/target/ci-warmup");
+        assertThat(textOfDescendant(compiler, "skipMain")).isEqualTo("true");
+        assertThat(compiler.getElementsByTagName("testInclude").getLength()).isOne();
+        assertThat(textOfDescendant(compiler, "testInclude")).isEqualTo(getClass().getName().replace('.', '/') + ".java");
+        assertThat(compiler.getElementsByTagName("annotationProcessorPaths").getLength()).isZero();
+        Element guard = findElementWithDirectChildText(profile, "execution", "id", "reject-warmup-package").orElseThrow();
+        assertThat(textOfDescendant(guard, "phase")).isEqualTo("prepare-package");
+        assertThat(guard.getElementsByTagName("alwaysFail").getLength()).isOne();
+    }
+
+    @Test
     @DisplayName("CI runs Maven offline inside a network namespace with only MySQL reachable")
     void ciVerification_deniesExternalNetworkAndUsesFakeProviderCredentials() throws Exception {
         String workflow = Files.readString(projectDirectory().resolve(".github/workflows/ci.yml"));
@@ -171,7 +187,7 @@ class MavenVerificationContractTest {
                 projectDirectory().resolve("src/test/resources/application-test-mysql.properties")
         );
         String mavenRuntimeWarmup =
-                "./mvnw -B -DskipTests=false -Dtest=MavenVerificationContractTest test";
+                "./mvnw -B -Pci-warmup -DskipTests=false -Dtest=MavenVerificationContractTest clean test";
         String isolatedVerification = "./mvnw -o -B -T 1C -DskipTests=false clean verify";
 
         assertThat(workflow)

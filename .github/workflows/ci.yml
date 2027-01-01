@@ -166,8 +166,8 @@ jobs:
         run: |
           ./mvnw -B -DskipTests dependency:go-offline
           # go-offline misses annotationProcessorPaths and the configured provider's runtime closure.
-          # This pure contract test uses no Spring context, database, or external provider client.
-          ./mvnw -B -DskipTests=false -Dtest=MavenVerificationContractTest test
+          # Exercise both with a single source file. The offline gate rebuilds the entire project.
+          ./mvnw -B -Pci-warmup -DskipTests=false -Dtest=MavenVerificationContractTest clean test
 
       - name: Ensure network namespace and recording conversion tools are available
         run: |
