@@ -5172,7 +5172,7 @@ The release-quality command is `./mvnw verify`. It runs the bounded parallel lan
 - Every test capable of contacting OpenAI, Stripe, Stripe CLI, or another live provider must use the test-only `@RealProviderTest` annotation. It assigns the `db-serial` and `real-provider` tags and disables direct IDE/class execution unless the manual Maven profile sets the explicit opt-in property.
 - `live-provider-tests` is an explicit human-only Maven profile for tagged provider smoke tests. It is never enabled in CI and requires non-production credentials supplied securely in the local environment. It is not required for normal verification and must not use production user content.
 - Test profiles disable automatic Stripe pack synchronization. A test that needs pack synchronization must provide a fake `StripePackSyncService` or explicitly opt into the live-provider lane; a real-looking key must never activate background network access.
-- When CI fails, download the `surefire-reports` artifact. It includes Surefire/Failsafe reports, fork dumps, and JaCoCo output, subject to the workflow retention policy.
+- When CI fails, the `surefire-reports` artifact includes Maven timing and bounded failing suite summaries. Inspect the failing step and reproduce locally for complete XML, logs, fork dumps or detailed coverage.
 
 #### Local verification evidence
 
@@ -5228,6 +5228,56 @@ passes. `check` also compares the current working tree to the tested tree.
 The wrapper uses the checkout's normal `target/` directory and starts with `clean` so
 reports are from the current run. Allow other builds using that checkout to finish before
 starting. Run launcher regression tests with `python3 -B -m unittest discover -s tools/agent`.
+
+### Required Flyway upgrade check (#1131)
+
+For every build that runs `build-and-test`, including PRs, CI resolves one serving
+release from verified CD evidence. The existing administrative migration check on
+an empty MySQL schema stays in place. After offline verification, the required
+upgrade step exercises the packaged JAR. A failure prevents the JAR upload. The
+documentation-only path continues to skip the build. The PR check has no host
+access or production credentials. After merge the push runs the check again for
+the actual release commit and artifact.
+
+To repeat this on a developer machine, use JDK 17, Docker, Git history containing
+the serving commit and a fresh `target/QuizMaker-*.jar` from the verification gate.
+Resolve the non-sensitive baseline with a GitHub CLI identity with Actions read
+access. The lookup and image pulls need network access. The test itself runs with
+no external network. Run from the repository root.
+
+```bash
+out=$(mktemp -d)
+GITHUB_REPOSITORY=Gegcuk/QuizMaker python3 -B .github/scripts/flyway_release.py baseline "$out/serving.json"
+docker pull "$(python3 -B tools/testing/flyway_upgrade.py --java-image)"
+docker pull "$(python3 -B -c 'import sys; sys.path.insert(0, ".github/scripts"); from verify_production_mysql import MYSQL_IMAGE; print(MYSQL_IMAGE)')"
+python3 -B tools/testing/flyway_upgrade.py --baseline "$out/serving.json" --regressions --output "$out/upgrade.json"
+python3 -B -m unittest discover -s .github/scripts -p 'test_*.py'
+python3 -B -m unittest discover -s tools/testing -p 'test_*.py'
+```
+
+An offline local run can reuse a previously verified report. Omitting `--baseline`
+locally exercises only the original V238 fixture. GitHub Actions requires explicit
+evidence. Missing commits, changed historical SQL bytes, duplicate versions and
+unresolved or expired reports block verification. See [baseline recovery](runbooks/backend-rollout.md#flyway-release-evidence-1131).
+
+The fixture checks the packaged SQL against Git objects from the serving SHA,
+then runs the bundled Flyway engine to the supported version as an administrator.
+It verifies the ordered version and checksum inventory, builds an independent
+clean-install control and seeds a synthetic category. Extend this fixture with
+affected pre-existing records and postconditions for data-dependent changes.
+The candidate starts twice with the production properties, disposable credentials,
+offline substitutes and the schema owner. Both launches must pass private readiness.
+The check compares the physical objects to the control, verifies the retained
+fixture, validates Flyway with no pending work and rejects a changed restart history.
+
+The regression run uses fresh disposable databases. V236 to V237 must install
+the scenario procedure under the restricted identity. V222, V236 and V238 must
+each reach the first trigger, return MySQL error 1419, leave a committed table and
+failed history, and refuse a retry. The expected failures belong only to those
+fixtures. Any failure on the actual candidate fails the build. No database dump,
+raw application output or additional JAR is uploaded. The evidence records
+the CI attempt, SHA, JAR digest, starting release, initial and final schema identities,
+profile, elapsed time and readiness outcome.
 
 ### CI runner interruption diagnostics
 
@@ -6767,8 +6817,9 @@ The accelerated CI path provisions independent MySQL instances, bridges only the
 ports into the offline namespace, runs one full Maven `clean verify`, and validates context
 evidence before uploading the tested JAR. Required checks, migration smoke, post-merge
 verification, and deployment's exact successful-run/SHA artifact binding remain unchanged.
-`context-verification` artifacts include assignments, server identities, reports, coverage,
-resource ownership/cleanup evidence, and the verification log.
+`context-verification` retains assignments, server identities, aggregate test and coverage
+summaries and resource ownership/cleanup evidence. Detailed coverage, test reports and
+the full verification log remain local to the runner.
 
 To revert the optimization, set `CONTEXT_TEST_WORKERS` to `0` and use the ordinary full Maven
 command locally. No application-data rollback is involved. If cleanup cannot reach Docker,

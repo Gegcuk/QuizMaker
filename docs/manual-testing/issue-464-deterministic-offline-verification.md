@@ -127,7 +127,7 @@ Verify that the backend release gate uses JDK 17, keeps database tests serial, b
 
 1. In a failed GitHub Actions run, download the `surefire-reports` artifact.
 
-   Verification: it contains Surefire/Failsafe reports and, where present, JVM fork dumps and JaCoCo output. Artifacts must not contain secrets or raw user content.
+   Check that the artifact contains a timing summary and bounded failing suite counts. Reproduce locally for full Surefire/Failsafe reports, JVM fork dumps or detailed JaCoCo output. Artifacts must not contain secrets or raw user content.
 
 ## Rollback
 

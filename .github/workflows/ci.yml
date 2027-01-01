@@ -60,6 +60,9 @@ jobs:
           (needs.classify-changes.result != 'success' ||
            needs.classify-changes.outputs.docs_only != 'true') }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
 
     env:
       # Manual worker selections override the repository setting.
@@ -137,6 +140,14 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve the last serving backend release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/scripts/flyway_release.py baseline "$RUNNER_TEMP/serving.json"
 
       - name: Verify CI helper scripts
         run: |
@@ -621,6 +632,12 @@ jobs:
           python3 tools/testing/context_benchmark.py check --workers "$CONTEXT_TEST_WORKERS" \
             --scope full --output target/context-evidence \
             --verification-log "${RUNNER_TEMP}/quizmaker-verify.log"
+          python3 -B - <<'PY'
+          import json, pathlib
+          folder = pathlib.Path("target/context-evidence")
+          data = json.loads((folder / "evidence.json").read_text())
+          (folder / "summary.json").write_text(json.dumps({k: data[k] for k in ("totals", "coverage")}))
+          PY
 
       - name: Clean up isolated context databases
         if: always() && env.CONTEXT_TEST_WORKERS != '0'
@@ -636,12 +653,21 @@ jobs:
           python3 -B .github/scripts/summarize_tests.py \
             "${RUNNER_TEMP}/quizmaker-verify.log" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Verify packaged Flyway upgrade and readiness
+        run: |
+          set -euo pipefail
+          java_image=$(python3 -B tools/testing/flyway_upgrade.py --java-image)
+          docker pull "$java_image"
+          python3 -B tools/testing/flyway_upgrade.py --baseline "$RUNNER_TEMP/serving.json" --regressions
+
       - name: Upload tested backend artifact
         if: github.event_name == 'push' && github.ref == 'refs/heads/master'
         uses: actions/upload-artifact@v4
         with:
           name: quizmaker-backend-jar-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
-          path: target/QuizMaker-*.jar
+          path: |
+            target/QuizMaker-*.jar
+            target/flyway-upgrade.json
           if-no-files-found: error
           retention-days: 1
 
@@ -651,15 +677,12 @@ jobs:
         with:
           name: context-verification
           path: |
-            target/context-evidence/**
-            target/context-workers/**
-            target/context-exclusive-worker/**
-            target/jacoco-context/**
-            target/jacoco-merged.exec
-            target/site/jacoco/**
-            target/surefire-reports/**
-            ${{ runner.temp }}/context-resources/**
-            ${{ runner.temp }}/quizmaker-verify.log
+            target/context-evidence/summary.json
+            target/context-workers/**/*.json
+            target/context-workers/**/*.classes
+            target/context-exclusive-worker/**/*.json
+            target/context-exclusive-worker/**/*.classes
+            ${{ runner.temp }}/context-resources/*.json
           retention-days: 7
 
       - name: Summarize test resource evidence
@@ -712,16 +735,19 @@ jobs:
           echo "=== Summary of error types ==="
           find . -name "*.txt" -path "*/surefire-reports/*" -type f -exec grep -h "Caused by:" {} \; | sort | uniq -c | sort -rn | head -10
 
+      - name: Collect bounded failure summaries
+        if: failure()
+        run: |
+          python3 -B .github/scripts/summarize_tests.py "${RUNNER_TEMP}/quizmaker-verify.log" > "$RUNNER_TEMP/failures.txt"
+          # Keep failure counts and suite names, without XML, heap dumps or raw application output.
+          find target -type f -name '*.txt' \( -path '*/surefire-reports/*' -o -path '*/failsafe-reports/*' \) \
+            -exec grep -hE '^Tests run: .*([Ff]ailures|[Ee]rrors): [1-9]' {} + 2>/dev/null \
+            | head -c 262144 >> "$RUNNER_TEMP/failures.txt" || true
+
       - name: Upload surefire reports on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: surefire-reports
-          path: |
-            **/target/surefire-reports/**
-            **/target/failsafe-reports/**
-            **/target/*.dump
-            **/target/*.dumpstream
-            **/target/site/jacoco/jacoco.xml
-            ${{ runner.temp }}/quizmaker-verify.log
+          path: ${{ runner.temp }}/failures.txt
           retention-days: 7
