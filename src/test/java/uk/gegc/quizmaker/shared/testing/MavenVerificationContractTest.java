@@ -231,7 +231,8 @@ class MavenVerificationContractTest {
                 .contains("exit $TEST_EXIT_CODE")
                 .contains("continue-on-error: false");
         assertThat(workflow.substring(summary, artifact))
-                .contains("if: always() && !cancelled() && env.RESOURCE_DIAGNOSTICS == 'true'")
+                .contains("if: always() && !cancelled()\n")
+                .doesNotContain("env.RESOURCE_DIAGNOSTICS")
                 .contains("continue-on-error: true")
                 .contains("python3 -B .github/scripts/summarize_tests.py")
                 .contains("$GITHUB_STEP_SUMMARY");

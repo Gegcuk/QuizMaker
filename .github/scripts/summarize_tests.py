@@ -11,14 +11,21 @@ MESSAGE = re.compile(r"^\s*(\d+)\s+\[(?:INFO|WARNING|WARN|ERROR)\]\s+(.*)$")
 PLUGIN = re.compile(r"^--- .* \(([^)]+)\) @ .* ---$")
 COUNTS = r"Tests run: (\d+), Failures: (\d+), Errors: (\d+), Skipped: (\d+)"
 TOTAL = re.compile(COUNTS + r"\s*$")
-SUITE = re.compile(COUNTS + r", Time elapsed: ([\d.,]+) s.*? -- in ([A-Za-z0-9_.$]+)\s*$")
+SUITE = re.compile(COUNTS + r", Time elapsed: ([\d.,]+) s.*? -- in ([A-Za-z0-9_.$]{1,240})\s*$")
+PHASES = re.compile(r"\[test-phases\] (uk\.gegc\.quizmaker\.[A-Za-z0-9_.$]{1,220})"
+                    r" (\d{1,6}) (\d{1,10}) (\d{1,10}) (\d{1,10}) (\d{1,10})")
 
 
 def summarize(lines):
-    lanes, suites = {}, []
+    lanes, suites, phases = {}, [], {}
     active, last_ms, outcome = None, 0, "not recorded"
     for line in lines:
-        match = MESSAGE.match(ANSI.sub("", line).strip())
+        line = ANSI.sub("", line).strip()
+        phase = PHASES.fullmatch(line)
+        if phase and active:
+            phases[active, phase[1]] = tuple(map(int, phase.groups()[1:]))
+            continue
+        match = MESSAGE.match(line)
         if not match:
             continue
         last_ms, message = int(match[1]), match[2].strip()
@@ -63,10 +70,21 @@ def summarize(lines):
 
     output += ["", "### Slowest Surefire classes/containers", "",
                "| Class/container | Execution | Reported time, s |", "|---|---|---:|"]
-    for seconds, name, lane in sorted(suites, key=lambda item: (-item[0], item[1]))[:20]:
+    ranked = sorted(suites, key=lambda item: (-item[0], item[1]))
+    for seconds, name, lane in ranked[:20]:
         output.append(f"| {name} | {lane} | {seconds:.3f} |")
     if not suites:
         output.append("| No class timing records found | — | — |")
+    measured = [(name, phases[lane, name]) for _, name, lane in ranked if (lane, name) in phases]
+    if measured:
+        output += ["", "### Database test phases", "",
+                   "| Class | Cases | Setup, s | Body, s | Cleanup, s | Of body spent building fixtures, s |",
+                   "|---|---:|---:|---:|---:|---:|"]
+        for name, (count, setup, body, cleanup, fixtures) in measured[:20]:
+            output.append(f"| {name} | {count} | {setup / 1000:.3f} | {body / 1000:.3f} | "
+                          f"{cleanup / 1000:.3f} | {fixtures / 1000:.3f} |")
+        output += ["", "Only complete method windows in instrumented suites are shown. Class startup and",
+                   "shutdown are excluded. Fixture time measures selected builders within the test body."]
     output += ["", "Execution time includes Surefire startup and shutdown. An unfinished execution",
                "shows only the observed interval. Class/container times may overlap, especially",
                "for nested or parallel tests; do not sum them as wall-clock time.",

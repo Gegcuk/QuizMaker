@@ -78,6 +78,13 @@ class CiWorkflowContractTest(unittest.TestCase):
         self.assertEqual("!cancelled() && (needs.classify-changes.result != 'success' || "
                          "needs.classify-changes.outputs.docs_only != 'true')", value(build, "if", 4))
 
+    def test_timings_are_available_on_ordinary_and_failed_verifications_without_a_new_artifact(self):
+        summary = block(self.ci, "      - name: Publish test timing summary")
+        self.assertEqual("always() && !cancelled()", value(summary, "if", 8))
+        self.assertEqual("true", value(summary, "continue-on-error", 8))
+        self.assertIn('"${RUNNER_TEMP}/quizmaker-verify.log" >> "$GITHUB_STEP_SUMMARY"', summary)
+        self.assertNotIn("upload-artifact", summary)
+
     def test_flyway_command_always_checks_the_jar_and_defaults_to_extended_coverage(self):
         classifier = block(self.ci, "  classify-changes:")
         self.assertEqual("steps.changes.outcome != 'success' || steps.changes.outputs.flyway_regressions != 'false'",
