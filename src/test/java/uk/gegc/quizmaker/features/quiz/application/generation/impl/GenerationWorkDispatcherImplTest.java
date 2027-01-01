@@ -1,7 +1,10 @@
 package uk.gegc.quizmaker.features.quiz.application.generation.impl;
 
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import uk.gegc.quizmaker.features.quiz.application.generation.GenerationWorkDispatcher.Admission;
 import uk.gegc.quizmaker.features.quiz.application.generation.GenerationWorkExecutor;
 import uk.gegc.quizmaker.features.quiz.config.QuizJobProperties;
 import uk.gegc.quizmaker.shared.config.AsyncConfig;
@@ -13,6 +16,28 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class GenerationWorkDispatcherImplTest {
+    @Test
+    void rejectionDefersOnlyWhenNoWorkerWasAcceptedInThisDispatch() {
+        var properties = new QuizJobProperties();
+        properties.getExecution().setMaxActiveJobs(2);
+        var executor = mock(Executor.class);
+        var worker = mock(GenerationWorkExecutor.class);
+        // Accept exactly one worker, then stay full regardless of thread scheduling.
+        doNothing().doThrow(new RejectedExecutionException()).when(executor).execute(any(Runnable.class));
+        var metrics = new SimpleMeterRegistry();
+        try {
+            var dispatcher = new GenerationWorkDispatcherImpl(worker, executor, properties, metrics);
+
+            assertThat(dispatcher.dispatch()).isEqualTo(Admission.DISPATCHED);
+            assertThat(dispatcher.dispatch()).isEqualTo(Admission.DEFERRED);
+            verify(executor, times(3)).execute(any(Runnable.class));
+            verifyNoInteractions(worker);
+            assertThat(metrics.get("quiz.generation.admission.deferred").counter().count()).isEqualTo(2);
+        } finally {
+            metrics.close();
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(ints = {1, 5, 25})
     void drainsSyntheticJobsWithoutExceedingFourWorkersOrRunningOnTheCaller(int jobs) throws Exception {
@@ -42,13 +67,12 @@ class GenerationWorkDispatcherImplTest {
             }
             return true;
         });
-        var dispatcher = new GenerationWorkDispatcherImpl(worker, executor, properties, new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+        var dispatcher = new GenerationWorkDispatcherImpl(worker, executor, properties, new SimpleMeterRegistry());
         try {
             dispatcher.dispatch();
             assertThat(occupied.await(5, TimeUnit.SECONDS)).isTrue();
             var admission = dispatcher.dispatch(); // Saturation never runs work inline.
-            if (jobs >= 4) assertThat(admission).isEqualTo(
-                    uk.gegc.quizmaker.features.quiz.application.generation.GenerationWorkDispatcher.Admission.DEFERRED);
+            if (jobs >= 4) assertThat(admission).isEqualTo(Admission.DEFERRED);
             assertThat(executor.getThreadPoolExecutor().getQueue()).isEmpty();
             release.countDown();
             assertThat(completed.await(5, TimeUnit.SECONDS)).isTrue();
