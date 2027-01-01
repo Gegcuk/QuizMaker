@@ -22,6 +22,10 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = ROOT / 'tools/testing/context-test-manifest.json'
 LABEL = 'quizmaker.context-run'
+MYSQL_STORAGE = ('disk', 'hybrid')
+TMPFS_BYTES = 1024 ** 3  # Per disposable worker, allocated on demand.
+# Limit retained glibc arenas in the disposable MySQL processes equally for both storage profiles.
+MYSQL_MALLOC_ARENAS = 2
 MYSQL_IMAGE = 'mysql:8.4.13@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea'
 
 
@@ -143,11 +147,20 @@ def cleanup(state_path):
     write_json(state_path.with_name('cleanup.json'), {'run_id': run_id, 'complete': True})
 
 
-def prepare(workers, output, image, port_base=33900):
+def prepare(workers, output, image, port_base=33900, mysql_storage='disk'):
+    if mysql_storage not in MYSQL_STORAGE:
+        raise ValueError('Invalid MySQL storage mode')
+    if mysql_storage == 'hybrid' and workers < 2:
+        raise ValueError('Hybrid storage requires at least two isolated MySQL workers')
+    # The exclusive lane reuses worker 1. Its 2,048-answer case needs several GiB on disk.
+    tmpfs_workers = list(range(2, workers + 1)) if mysql_storage == 'hybrid' else []
     output.mkdir(parents=True, exist_ok=False)
     state_path = output / 'resources.json'
     run_id = uuid.uuid4().hex
-    state = {'run_id': run_id, 'containers': [], 'workers': workers}
+    state = {'run_id': run_id, 'containers': [], 'workers': workers, 'mysql_storage': mysql_storage,
+             'malloc_arena_max': MYSQL_MALLOC_ARENAS}
+    if tmpfs_workers:
+        state.update(tmpfs_workers=tmpfs_workers, tmpfs_bytes_per_worker=TMPFS_BYTES)
     write_json(state_path, state)
     started = time.monotonic()
     # Use one resolved local image for every worker; pulling is a separate explicit prerequisite.
@@ -158,12 +171,22 @@ def prepare(workers, output, image, port_base=33900):
         name = f'qm-context-{run_id}-{index}'
         state['containers'].append(name)
         write_json(state_path, state)  # Record ownership before a possibly interrupted create.
+        mount = []
+        if index in tmpfs_workers:
+            mount = ['--tmpfs', f'/var/lib/mysql:rw,noexec,nosuid,nodev,size={TMPFS_BYTES},mode=0750']
         command(['docker', 'run', '-d', '--name', name, '--label', f'{LABEL}={run_id}',
-                 '-p', f'127.0.0.1:{port_base + index}:3306',
+                 '-p', f'127.0.0.1:{port_base + index}:3306', *mount,
+                 '-e', f'MALLOC_ARENA_MAX={MYSQL_MALLOC_ARENAS}',
                  '-e', 'MYSQL_ROOT_PASSWORD=root', '-e', 'MYSQL_DATABASE=quizmaker_test',
                  '-e', 'MYSQL_USER=bestuser', '-e', 'MYSQL_PASSWORD=bestuser', image_id])
     servers = []
-    for name in state['containers']:
+    for index, name in enumerate(state['containers'], start=1):
+        if index in tmpfs_workers:
+            # Check the actual filesystem before accepting a benchmark with a different storage profile.
+            kind, block_size, blocks = command(
+                ['docker', 'exec', name, 'stat', '-f', '-c', '%T %S %b', '/var/lib/mysql']).split()
+            if kind != 'tmpfs' or int(block_size) * int(blocks) != TMPFS_BYTES:
+                raise RuntimeError('MySQL tmpfs mount or capacity does not match the requested profile')
         sql = ['docker', 'exec', name, 'mysql', '-h127.0.0.1', '-uroot', '-proot', '-Nse']
         deadline = time.monotonic() + 120
         while True:
@@ -182,11 +205,11 @@ def prepare(workers, output, image, port_base=33900):
 
 
 @contextmanager
-def databases(workers, output, image, port_base=33900):
+def databases(workers, output, image, port_base=33900, mysql_storage='disk'):
     if output.exists():
         raise ValueError('Database state directory already exists')
     try:
-        yield prepare(workers, output, image, port_base)
+        yield prepare(workers, output, image, port_base, mysql_storage)
     finally:
         state = output / 'resources.json'
         if state.exists():
@@ -339,11 +362,11 @@ def context_only_maven_arguments(output):
     return args + ['jacoco:merge@merge-context-coverage', 'jacoco:report@report-context-coverage']
 
 
-def run(workers, output, image, scope, serial=False, resource_diagnostics=False):
+def run(workers, output, image, scope, serial=False, resource_diagnostics=False, mysql_storage='disk'):
     env = safe_environment()
     before = fingerprint()
     started = time.monotonic()
-    with databases(workers, output, image) as state:
+    with databases(workers, output, image, mysql_storage=mysql_storage) as state:
         args = ['-DskipTests=false', '-Dorg.slf4j.simpleLogger.showDateTime=true']
         if resource_diagnostics:
             args += ['-Dquizmaker.tests.resources.enabled=true',
@@ -362,7 +385,7 @@ def run(workers, output, image, scope, serial=False, resource_diagnostics=False)
         result = check_evidence(workers, scope, not serial)
         if before != fingerprint():
             raise ValueError('Source/configuration changed during verification')
-        result.update(commit=command(['git', 'rev-parse', 'HEAD'], cwd=ROOT), source=before,
+        result.update(commit=command(['git', 'rev-parse', 'HEAD'], cwd=ROOT), source=before, mysql_storage=mysql_storage,
                       bytecode=fingerprint(ROOT / 'target/classes'), workers=workers, scope=scope, serial=serial,
                       setup_seconds=state['setup_seconds'], test_seconds=elapsed, total_seconds=time.monotonic()-started)
         for name in ('surefire-reports', 'context-workers', 'context-exclusive-worker', 'jacoco-context', 'site/jacoco'):
@@ -395,6 +418,8 @@ def main():
     parser.add_argument('--scope', choices=['contexts', 'full'], default='contexts')
     parser.add_argument('--output', type=Path, default=Path('target/context-benchmark'))
     parser.add_argument('--image', default=MYSQL_IMAGE)
+    parser.add_argument('--mysql-storage', choices=MYSQL_STORAGE, default='disk',
+                        help='Hybrid keeps MySQL worker 1 on disk and uses up to 1 GiB of tmpfs per other worker')
     parser.add_argument('--serial', action='store_true')
     parser.add_argument('--resource-diagnostics', action='store_true',
                         help='collect test JVM resource data during verify or compare')
@@ -419,7 +444,7 @@ def main():
         if output.exists():
             raise ValueError('Database state directory already exists')
         try:
-            prepare(workers[0], output, args.image)
+            prepare(workers[0], output, args.image, mysql_storage=args.mysql_storage)
         except BaseException:
             if (output / 'resources.json').exists():
                 cleanup(output / 'resources.json')
@@ -444,13 +469,13 @@ def main():
             try:
                 if args.action == 'verify':
                     run(workers[0], staging / 'verify', args.image, 'full', args.serial,
-                        resource_diagnostics=args.resource_diagnostics)
+                        resource_diagnostics=args.resource_diagnostics, mysql_storage=args.mysql_storage)
                 else:
                     maven(['-DskipTests', 'process-test-classes'], staging / 'compile.log', safe_environment())
                     baseline = None
                     for index, count in enumerate(workers + [workers[-1]] * args.repeat_selected):
                         result = run(count, staging / f'run-{index+1}-{count}', args.image, args.scope,
-                                     resource_diagnostics=args.resource_diagnostics)
+                                     resource_diagnostics=args.resource_diagnostics, mysql_storage=args.mysql_storage)
                         if baseline is None:
                             baseline = result
                         else:
