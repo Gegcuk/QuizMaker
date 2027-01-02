@@ -7101,6 +7101,104 @@ JaCoCo coverage. The only additional branch was in unrelated AI cancellation
 handling. Run the two certificate suites with a different JUnit method order
 to check fixture independence. With random seed 1163 all 81 invocations passed.
 
+### MySQL worker writes and per-class measurements (#1163)
+
+The CI context workers use `disposable` writes on disk. This setting applies
+only to the containers started by `context_benchmark.py prepare`. The ordinary
+MySQL service, application, packaged Flyway checks and deployment retain
+their settings. Local commands default to `durable`. To compare both profiles
+on the same checkout, use fresh output directories and run sequentially.
+
+```bash
+output=$(mktemp -d)
+python3 -B tools/testing/context_benchmark.py verify --workers 4 \
+  --mysql-storage disk --mysql-writes durable --output "$output/durable"
+python3 -B tools/testing/context_benchmark.py verify --workers 4 \
+  --mysql-storage disk --mysql-writes disposable --output "$output/disposable"
+```
+
+| Profile | innodb_flush_log_at_trx_commit | sync_binlog |
+| --- | ---: | ---: |
+| durable | 1 | 1 |
+| disposable | 2 | 0 |
+
+The launcher checks both values, binary logging and disabled creator trust
+on every worker before Maven starts. A mismatch fails preparation. See
+`write_settings` in `resources.json`. The disposable profile defers disk
+synchronization and can lose recent commits in a server or host crash.
+Always select `durable` for tests of database crash recovery. To restore
+durable writes in CI, use the `context_mysql_writes` dispatch input or set
+the `CONTEXT_MYSQL_WRITES` repository variable for ordinary runs.
+Storage selection is independent of log sync.
+
+The **Isolated MySQL workers** summary shows the 20 slowest measured
+classes. Each top-level class whose name contains `MySql` runs alone on its
+worker. A separate observation connection samples Performance Schema
+before setup and after teardown. The delta of `Questions` covers client
+commands, including session management, less the sampling query. Transactions
+count instrumented transaction events. Rollbacks count explicit SQL rollback
+commands. Connections count server connection attempts. DDL counts create,
+alter, drop, rename and truncate statements. Written bytes and accumulated
+file wait time include InnoDB and binary log activity on that server.
+Background work can cross class boundaries. Wait time can overlap across
+threads and workers. Flyway counts and elapsed seconds come from successful
+migration records for the same JVM during the class window. Missing or
+incomplete measurements are omitted. No query text or arguments are collected.
+
+Use `MySqlFixtureCleanup` for fixed, ordered teardown statements only.
+Keep real command transactions, SQL observation, independent readers,
+lock contenders and injected faults on their original data sources. Reset
+fault hooks before cleanup. Retain the existing DDL boundary for immutable
+rows. Skip a truncate only after checking the table is empty and has no
+auto-increment column. The statement that checks the tables and the DDL
+run on one connection in a quiescent private catalog. Do not share this
+state between classes.
+
+The structured form fixture binds at most 100 questions per group. Each
+group inserts questions, source authorities and quiz links in parent-first
+order. All groups commit together. The rollback control fails the sixth
+statement for 102 questions and verifies the complete membership after retry.
+The certificate fixture reads insertable columns once per private catalog.
+Each capture still measures current row counts. Permission setup checks the
+number of rows inserted against the number of requested names. An unknown
+or repeated name rolls back the synthetic role.
+
+Local measurements used the same diagnostics, JDK 17 and four disk-backed
+MySQL 8.4.13 workers. The first two runs used the same test cases. The third
+includes three fixture controls and one extra cancellation test.
+
+| Measurement | Durable, `c3e251d6` | Disposable, `5710e376` | Disposable with batches, `60d90f0a` |
+| --- | ---: | ---: | ---: |
+| Clean verify including database setup, s | 1,318.49 | 1,189.26 | 1,171.67 |
+| Maven, s | 1,307.60 | 1,178.11 | 1,160.75 |
+| Four-worker phase, s | 1,068.19 | 938.59 | 922.99 |
+| Exclusive phase, s | 123.33 | 123.76 | 122.20 |
+| Applied migrations | 15,474 | 15,474 | 15,474 |
+| Sum of Flyway execution times, s | 822.48 | 671.92 | 672.98 |
+| Client commands across 82 classes | 2,679,348 | 2,679,177 | 2,664,778 |
+| Connection attempts across 82 classes | 28,278 | 28,279 | 25,664 |
+| DDL statements across 82 classes | 55,463 | 55,461 | 54,168 |
+| File waits across 82 classes, s | 1,127.47 | 503.20 | 485.34 |
+| Teardown across seven timed suites, s | 119.80 | 99.42 | 66.83 |
+| Peak combined MySQL memory, MiB | 4,139 | 4,074 | 4,069 |
+| Peak after subtracting inactive file cache, MiB | 3,578 | 3,689 | 3,808 |
+
+The write profile accounted for 129.23 s of the observed 146.82 s difference.
+The additional 17.59 s is a single local observation and may vary with
+scheduling. Independent cleanup connections increased connection counts
+in the start and submission suites. Structured form preparation alone
+saved 1,352 connections. The measurements include worker background I/O.
+Memory was sampled every three seconds. There were no worker OOM kills or
+swap activity. Measure end-to-end time separately on the target runner.
+
+The durable run missed one previously observed cancellation branch. The
+batched run missed three lines handling an AI tracking read failure. Targeted
+tests now exercise both outcomes directly. A separate final verification
+on `3c83d9ef` took 1,146.82 s. All 13,832 invocations from `c1557b39` and
+six additional checks passed. Application bytecode matched and no line lost
+covered instructions or branches against the starting point or any of the
+three measurements.
+
 ### Media conversions and MySQL storage (#1160)
 
 `AudioVideoTranscribingConverterTest` can run independent invocations in
