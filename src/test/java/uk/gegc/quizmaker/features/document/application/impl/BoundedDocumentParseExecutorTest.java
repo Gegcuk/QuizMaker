@@ -17,6 +17,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.Queue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -26,7 +27,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.assertj.core.api.Assertions.fail;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.verify;
@@ -113,8 +113,15 @@ class BoundedDocumentParseExecutorTest {
 
     @Test
     @DisplayName("Keeps capacity unavailable until the reaper confirms a late worker exit")
-    void retainsCapacityUntilReaperConfirmsLateWorkerExit() throws InterruptedException {
+    void retainsCapacityUntilReaperConfirmsLateWorkerExit() throws Exception {
         ControllableWorker unkillable = ControllableWorker.blocking(successfulDocument());
+        Thread caller = Thread.currentThread();
+        var reaperWaiting = new CompletableFuture<Thread>();
+        unkillable.onAwait = () -> {
+            if (Thread.currentThread() != caller) {
+                reaperWaiting.complete(Thread.currentThread());
+            }
+        };
         ControllableWorker replacement = ControllableWorker.completed(successfulDocument());
         executor = executor(1, 1, Duration.ofMillis(10), new QueueWorkerFactory(unkillable, replacement));
 
@@ -122,22 +129,21 @@ class BoundedDocumentParseExecutorTest {
                 .isInstanceOf(DocumentProcessingException.class)
                 .hasMessage("Document parser could not be terminated safely");
 
-        assertThat(unkillable.isAlive()).isTrue();
-        verify(metrics).record(DocumentParserWorkerMetrics.Outcome.KILL_FAILED);
-        assertThatThrownBy(() -> executor.execute("user-b", request()))
-                .isInstanceOf(DocumentProcessingCapacityExceededException.class);
-
-        unkillable.exit();
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
-        while (System.nanoTime() < deadline) {
-            try {
-                assertThat(executor.execute("user-b", request())).isSameAs(replacement.result);
-                return;
-            } catch (DocumentProcessingCapacityExceededException notReapedYet) {
-                Thread.sleep(25);
-            }
+        Thread reaper;
+        try {
+            // Hold the worker alive until the background wait has actually begun.
+            reaper = reaperWaiting.get(3, TimeUnit.SECONDS);
+            assertThat(unkillable.isAlive()).isTrue();
+            verify(metrics).record(DocumentParserWorkerMetrics.Outcome.KILL_FAILED);
+            assertThatThrownBy(() -> executor.execute("user-b", request()))
+                    .isInstanceOf(DocumentProcessingCapacityExceededException.class);
+        } finally {
+            unkillable.exit();
         }
-        fail("Parser capacity was not reclaimed after the worker exit was confirmed");
+        reaper.join(3_000);
+        assertThat(reaper.isAlive()).isFalse();
+        assertThat(unkillable.closed).isTrue();
+        assertThat(executor.execute("user-b", request())).isSameAs(replacement.result);
     }
 
     @Test
@@ -283,6 +289,7 @@ class BoundedDocumentParseExecutorTest {
     private static final class ControllableWorker implements DocumentParserWorker {
 
         private final CountDownLatch exited = new CountDownLatch(1);
+        private Runnable onAwait = () -> { };
         private final ConvertedDocument result;
         private volatile boolean alive;
         private volatile boolean terminateOnRequest;
@@ -310,6 +317,7 @@ class BoundedDocumentParseExecutorTest {
 
         @Override
         public boolean await(Duration timeout) throws InterruptedException {
+            onAwait.run();
             exited.await(Math.max(1, timeout.toMillis()), TimeUnit.MILLISECONDS);
             return !alive;
         }
