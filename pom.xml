@@ -529,6 +529,10 @@
                         <goals>
                             <goal>prepare-agent</goal>
                         </goals>
+                        <!-- Scope the agents only. Reports and thresholds must still see every application class. -->
+                        <configuration>
+                            <includes><include>uk.gegc.quizmaker.*</include></includes>
+                        </configuration>
                     </execution>
 
                     <execution>
@@ -570,6 +574,57 @@
     </build>
 
     <profiles>
+        <!-- Resolve the real compiler processors and Surefire provider before going offline.
+             Isolate the output so a previous full build cannot satisfy this probe. -->
+        <profile>
+            <id>ci-warmup</id>
+            <build>
+                <directory>${project.basedir}/target/ci-warmup</directory>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-compiler-plugin</artifactId>
+                        <configuration>
+                            <skipMain>true</skipMain>
+                            <testIncludes>
+                                <testInclude>uk/gegc/quizmaker/shared/testing/MavenVerificationContractTest.java</testInclude>
+                            </testIncludes>
+                        </configuration>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-enforcer-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>require-warmup-selector</id>
+                                <phase>validate</phase>
+                                <goals><goal>enforce</goal></goals>
+                                <configuration>
+                                    <rules>
+                                        <requireProperty>
+                                            <property>test</property>
+                                            <regex>^MavenVerificationContractTest$</regex>
+                                        </requireProperty>
+                                    </rules>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>reject-warmup-package</id>
+                                <phase>prepare-package</phase>
+                                <goals><goal>enforce</goal></goals>
+                                <configuration>
+                                    <rules>
+                                        <alwaysFail>
+                                            <message>ci-warmup only prepares dependencies. Run clean verify without this profile.</message>
+                                        </alwaysFail>
+                                    </rules>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
         <profile>
             <id>local-verification-evidence</id>
             <build>
@@ -719,6 +774,7 @@
                                 <configuration>
                                     <propertyName>contextArgLine</propertyName>
                                     <destFile>${project.build.directory}/jacoco-context/${context.worker.id}.exec</destFile>
+                                    <includes><include>uk.gegc.quizmaker.*</include></includes>
                                 </configuration>
                             </execution>
                             <execution>
@@ -727,6 +783,7 @@
                                 <configuration>
                                     <propertyName>contextExclusiveArgLine</propertyName>
                                     <destFile>${project.build.directory}/jacoco-context/exclusive.exec</destFile>
+                                    <includes><include>uk.gegc.quizmaker.*</include></includes>
                                 </configuration>
                             </execution>
                             <execution>

@@ -1,15 +1,13 @@
 package uk.gegc.quizmaker.features.quizgroup.domain.repository;
 
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
 import org.springframework.boot.test.autoconfigure.orm.jpa.TestEntityManager;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
-import org.springframework.test.context.ActiveProfiles;
 import uk.gegc.quizmaker.features.category.domain.model.Category;
 import uk.gegc.quizmaker.features.document.domain.model.Document;
 import uk.gegc.quizmaker.features.quiz.domain.model.Quiz;
@@ -39,16 +37,9 @@ import static org.assertj.core.api.Assertions.*;
  * - Soft delete filtering
  * - Document linkage queries
  */
-@Tag("db-serial")
-@DataJpaTest
-@ActiveProfiles("test-mysql")
-@org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabase(replace = org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabase.Replace.NONE)
-@org.springframework.test.context.TestPropertySource(properties = {
-        "spring.flyway.enabled=false",
-        "spring.jpa.hibernate.ddl-auto=create"
-})
 @DisplayName("QuizGroupRepository Tests")
-class QuizGroupRepositoryTest {
+@Transactional
+abstract class QuizGroupRepositoryTest {
 
     @Autowired
     private QuizGroupRepository quizGroupRepository;

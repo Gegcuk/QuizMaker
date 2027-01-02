@@ -2462,9 +2462,12 @@ all pool connections are borrowed, and retry of the original event. Finish with 
 four-worker clean verification and the dedicated local Postman scenario.
 The close tests hold the first HTTP flush after a rejected write or an
 uncertain acceptance and observe the neighboring room through its original
-stream. They also check a close retried by the heartbeat. The delayed
-transaction tests retain an uncommitted acceptance through all four attempts,
-then observe commit and rollback separately and check `UNKNOWN_OUTCOME`.
+stream. They also check a close retried by the heartbeat. The exhausted-pool
+test measures the real 28-second acceptance timeout against the 30-second claim
+lease. The delayed transaction tests interrupt the publisher once the worker
+has written the acceptance and entered commit. They verify cancellation on both
+threads, hold the write uncommitted through all four attempts, then observe
+commit and rollback separately and check `UNKNOWN_OUTCOME`.
 
 ## Raw Live event retention (#1007)
 
@@ -5151,6 +5154,22 @@ The `test` and `test-mysql` profiles share schemas within one test JVM. A Spring
 - `DatabaseTestExecutionTagTest` enforces this policy against compiled test classes, including nested Spring contexts.
 - Preserve the existing `@DirtiesContext`, transaction, and cleanup conventions in the test being changed. The serial lane protects schema lifecycle, not test data that a scenario intentionally commits.
 
+In `QuizPublicationMySqlIntegrationTest` and `ResponseAcceptanceMySqlIntegrationTest`,
+commit the initial owner, grants and quiz together before exercising the application.
+These suites and `ImmediateResultReleaseMySqlIntegrationTest` use `MySqlFixtureCleanup`
+for ordered teardown in their disposable catalogs. Each batch uses one dedicated
+connection and one transaction. Keep the SQL fixed, preserve foreign-key order and
+leave batch rewriting off the application pool. Keep DDL such as `TRUNCATE` outside
+the batch. The rollback case forces a duplicate key on the final statement and
+checks the original row from the application pool.
+
+`QuestionRevisionContractsMySqlIntegrationTest`, `FixedFormMySqlIntegrationTest`
+and `PolicySnapshotMySqlIntegrationTest` also batch their fixture writes before
+and after each case. Reset fault hooks first. Keep the post-commit legacy marker
+and constraint checks on the original datasource so they observe committed state.
+The application writers, fault injection and competing transactions still use
+their own connections.
+
 `AttemptSubjectSchemaMySqlIntegrationTest` compares Flyway/`validate` and controlled `create-drop`
 in separate, generated `quizmaker_535_schema_<id>` catalogs. It never drops shared test catalogs.
 Its test-only administrative connection uses `TEST_MYSQL_PORT` and optional
@@ -5173,6 +5192,29 @@ The release-quality command is `./mvnw verify`. It runs the bounded parallel lan
 - `live-provider-tests` is an explicit human-only Maven profile for tagged provider smoke tests. It is never enabled in CI and requires non-production credentials supplied securely in the local environment. It is not required for normal verification and must not use production user content.
 - Test profiles disable automatic Stripe pack synchronization. A test that needs pack synchronization must provide a fake `StripePackSyncService` or explicitly opt into the live-provider lane; a real-looking key must never activate background network access.
 - When CI fails, the `surefire-reports` artifact includes Maven timing and bounded failing suite summaries. Inspect the failing step and reproduce locally for complete XML, logs, fork dumps or detailed coverage.
+
+#### Maven dependency preparation (#1160)
+
+CI runs the following two commands while dependency repositories are reachable.
+
+```bash
+./mvnw -B -DskipTests dependency:go-offline
+./mvnw -B -Pci-warmup -DskipTests=false -Dtest=MavenVerificationContractTest clean test
+```
+
+The second command skips main compilation and compiles only the file-based
+contract into `target/ci-warmup`. Test compilation resolves the project's actual
+annotation processors. Surefire runs the contract with the normal provider and
+agents. Keep that class independent of application and other test classes.
+The profile requires the exact selector and fails before packaging. Both
+commands run even on a cache hit. Any resolution failure stops the job.
+
+To exercise a cold cache, use the same fresh `-Dmaven.repo.local` directory
+for both commands and the subsequent offline build. For a partial cache,
+withhold a processor JAR from that disposable directory. The offline probe
+must fail, then the ordinary preparation must restore it. The release gate
+always starts a separate offline `clean verify` without `ci-warmup` or a test
+selector. Never retain compiled classes between preparation and verification.
 
 #### Local verification evidence
 
@@ -6622,8 +6664,9 @@ on loopback port `33901`–`33904`. Classes remain sequential inside that JVM; t
 transactions created by individual concurrency tests are unchanged. The default Maven
 commands still use the existing fast and shared-database serial executions.
 
-Two suites run in a separate JVM after the pool finishes, reusing the first isolated MySQL
-server. `LearningScheduleMySqlIntegrationTest` runs there so its database work cannot
+Three suites run in a separate JVM after the pool finishes, reusing the first isolated MySQL
+server. They include `LearningRetentionMySqlIntegrationTest`.
+`LearningScheduleMySqlIntegrationTest` runs there so its database work cannot
 overlap with `QuestionRevisionContractsMySqlIntegrationTest` in the pool.
 `LegacyAnswerMembershipMySqlIntegrationTest` retains its concurrent participants,
 2,048-answer fixture and rollback checks. The separate execution avoids other suites competing
@@ -6657,12 +6700,307 @@ companions. It is mirrored by `context-exclusive-suites.txt` and
 A context-only comparison selects Spring suites from both lanes. Separate reports, assignment
 records and JaCoCo evidence prove the selected assignments are complete and disjoint.
 
+All three JaCoCo agents instrument `uk.gegc.quizmaker.*` to avoid instrumenting
+third-party libraries in each JVM. The merge still includes every execution.
+The reports and coverage checks still use all application classes.
+`MavenVerificationContractTest` checks the agent settings even during warmup.
+`ContextTestManifestTest` also checks that every compiled production class,
+including generated code, falls within the agent scope. Extend the agent scope
+and both checks if a new production package is introduced outside this namespace.
+
 Read `BaseIntegrationTest`, `DatabaseTestExecutionTagTest`, and
 `MavenVerificationContractTest` before changing test isolation. Do not remove transaction
 annotations, cleanup, or `@DirtiesContext` to improve timings. For example, a change to
 Anna's attempt completion must still prove that Boris can write independently and that caller
 rollback undoes every participating write. Preserve legacy old-REPEATABLE_READ tests; v2 has
 explicit RC participation and unsupported-isolation refusal tests.
+
+### Grouped Spring test selectors (#1160)
+
+These suites share a Spring context only within one top-level class. Run a
+whole group by its outer name or quote an individual nested selector in the shell.
+
+```bash
+./mvnw -o test '-Dtest=QuizHttpIntegrationTest$Reviews'
+./mvnw -o test '-Dtest=TransactionalFeaturesIntegrationTest$Articles'
+./mvnw -o test '-Dtest=QuizHttpIntegrationTest,OAuthAccountIntegrationTest,QuizGroupPersistenceTest,AuthTokenPersistenceTest,AnonymousAttemptIntegrationTest'
+```
+
+| Previous selector | Current selector |
+| --- | --- |
+| `AttemptControllerIntegrationTest` | `QuizHttpIntegrationTest$Attempts` |
+| `AttemptReviewSimpleIntegrationTest` | `QuizHttpIntegrationTest$Reviews` |
+| `QuizControllerIntegrationTest` | `QuizHttpIntegrationTest$Quizzes` |
+| `QuestionControllerIntegrationTest` | `QuizHttpIntegrationTest$Questions` |
+| `OAuthAccountControllerIntegrationTest` | `OAuthAccountIntegrationTest$Controller` |
+| `OAuthAccountServiceIntegrationTest` | `OAuthAccountIntegrationTest$Service` |
+| `QuizGroupRepositoryTest` | `QuizGroupPersistenceTest$Groups` |
+| `QuizGroupMembershipRepositoryTest` | `QuizGroupPersistenceTest$Memberships` |
+| `PasswordResetTokenRepositoryTest` | `AuthTokenPersistenceTest$PasswordReset` |
+| `EmailVerificationTokenRepositoryTest` | `AuthTokenPersistenceTest$EmailVerification` |
+| `ArticleRepositoryTest` | `TransactionalFeaturesIntegrationTest$Articles` |
+| `BillingIntegrationTest` | `TransactionalFeaturesIntegrationTest$Billing` |
+| `QuizAnalyticsSnapshotRepositoryTest` | `TransactionalFeaturesIntegrationTest$QuizAnalytics` |
+| `QuizExportControllerIntegrationTest` | `TransactionalFeaturesIntegrationTest$QuizExport` |
+| `QuizSingleChunkGenerationIntegrationTest` | `TransactionalFeaturesIntegrationTest$QuizGeneration` |
+| `QuizGroupIntegrationTest` | `TransactionalFeaturesIntegrationTest$QuizGroups` |
+| `RepetitionControllerQueryIntegrationTest` | `TransactionalFeaturesIntegrationTest$Repetition` |
+| `AnonymousAttemptAnswerIntegrationTest` | `AnonymousAttemptIntegrationTest#anonymousSubmitAnswer*` |
+
+The anonymous start and answer tests use the same setup before each method.
+The other seventeen classes supply inherited cases for five JUnit containers.
+The HTTP, OAuth and transactional feature groups use `OVERRIDE` so nested classes obtain the same
+transactional configuration without inheriting the outer class's shutdown
+callback. The JPA groups keep their distinct schema modes and explicitly
+mark each set of cases transactional. `SharedRollbackContext` checks context
+identity and rollback status before every test body. Outer cleanup, worker
+isolation and the three resource-sensitive exclusive suites remain in place.
+
+Keep differing mocks, profiles, properties, committed writes and independent
+schema changes in separate suites. Register each nested selector in
+`grouped_contexts`. A successful sibling or an empty parent report cannot
+satisfy the evidence check. Compare invocations using the table above and
+preserve every method name and parameter occurrence.
+
+When combining a group with a `Class#method` selector, include the nested
+classes explicitly, for example
+`'-Dtest=TransactionalFeaturesIntegrationTest*,MavenVerificationContractTest#coverageScope_isLimitedToAgentExecutions'`.
+Surefire applies the method filter to the nested class names and can silently
+omit the group if only its outer name is listed. Check the per-class reports.
+
+The article repository test restores Hibernate statistics in a `finally` block
+because the session factory is shared. Keep `ArticleServiceImplIntegrationTest`
+separate because some cases suspend the test transaction. The share link
+controller also needs its own context for its test properties.
+
+For a local comparison, time the preparation command separately on the same
+populated Maven repository. Run the four-worker full verification below on each
+revision with fresh output paths. Compare `verify/result.json` and the number of
+Spring startup messages in `verify/maven.log`. Count the outer Surefire
+containers once because their durations include their children.
+
+Against `5e321be3` on one machine with JDK 17 and MySQL 8.4.13, warm preparation
+took 66.96 s before and 4.59 s after. The same 233 test invocations used five
+Spring startups instead of twelve. Their aggregate outer class duration fell
+from 141.96 s to 67.09 s across four workers. The full benchmark including
+database preparation took 1,510.86 s before and 1,490.67 s after, excluding
+warmup and the separate packaged Flyway check. All 13,808 original invocations
+ran, plus one Maven contract. With identical application bytecode, no source
+line lost covered instructions or branches. Runner timings may differ.
+
+### MySQL fixtures and SSE waits (#1160)
+
+The follow-up used the same machine and compared against `00cd3dc7`. For a
+sequential comparison, select `QuizPublicationHttpMySqlIntegrationTest`,
+`QuizPublicationMySqlIntegrationTest`, `ResponseAcceptanceMySqlIntegrationTest`
+and `ImmediateResultReleaseMySqlIntegrationTest` together on a fresh MySQL server.
+Both runs used temporary local timers around the same fixture methods.
+
+| Local measurement | Before | After |
+| --- | ---: | ---: |
+| Four classes, sum of Surefire durations | 575.88 s | 509.29 s |
+| Setup and teardown in the three changed classes | 27.37 s | 18.10 s |
+| Delayed acceptance, commit and rollback combined | 56.32 s | 0.22 s |
+| Exhausted pool, actual acceptance deadline | 28.34 s | 28.28 s |
+| Full four-worker verification including database setup | 1,490.67 s | 1,474.02 s |
+
+The full runs used the ordinary build without timers. All 13,809 prior invocations
+and the new rollback case passed. Application bytecode matched. Three more lines
+were covered in `LiveSseTransport`, with no instruction or branch losses on any
+source line. The four workers overlapped different classes in the two runs, so
+the sequential savings do not directly predict CI wall time.
+
+### Agent scope and transactional feature tests (#1160)
+
+Against `27bd4cad`, one local four-worker run on JDK 17 and MySQL 8.4.13
+gave the following timings. The full run includes database setup and
+`clean verify`. Warmup and the packaged Flyway check run separately.
+
+| Local measurement | Before | After |
+| --- | ---: | ---: |
+| 92 grouped cases, sum of outer Surefire durations | 71.81 s | 34.51 s |
+| Spring startups across the full run | 199 | 193 |
+| Four-worker phase, ending at the start of the exclusive phase | 1,154.81 s | 1,107.67 s |
+| Full verification including database setup | 1,474.02 s | 1,421.49 s |
+
+The worker assignments varied. Compare the elapsed pool time separately
+from the sum of class durations. All 13,810 prior invocations passed, along
+with two checks on the agent scope and two additional corrupt option cases.
+The delivery tests now delete a specific first or last choice to exercise
+both a position gap and a short contiguous list. Application bytecode and
+coverage denominators matched. No line lost covered instructions or branches.
+
+### Reusing MySQL test data (#1160)
+
+In `LearningConformanceMySqlIntegrationTest`, four reversible corruption
+scenarios can reuse one released incorrect answer. Each can create it through
+the real writers. Its automatic result and history evidence must match before
+use and after restoration. The case holds the fixture exclusively until its
+cleanup checks pass. Multi-attempt, timing and other history scenarios still
+create their own data. Each checksum comparison queries the current catalog
+and reads all checksums again in one statement per table set.
+
+In `QuizPublicationHttpMySqlIntegrationTest`, the first ordinary formal exam
+creates all 40 true/false questions through HTTP. Subsequent exams retain only
+the immutable question content and difficulty from that example. Each teacher
+creates a fresh quiz and the first question via HTTP. The fixture persists the
+remaining 39 questions in one transaction with new IDs and source authorities.
+Check the ordered bank and ownership after commit. Publication, release and
+assignment requests still run over HTTP. Custom and mixed banks keep their
+original creation paths.
+
+Run the two fixture controls independently on disposable MySQL.
+
+```bash
+./mvnw -o test '-Dtest=LearningConformanceMySqlIntegrationTest#groupedChecksumsMatchIndividualReadsForBothTableSets'
+./mvnw -o test '-Dtest=QuizPublicationHttpMySqlIntegrationTest#formalExamDraftsKeepSeparateQuestionsAndOwnersForIdenticalContent'
+```
+
+One local sequential `clean test` run of these two suites and the three
+cleanup suites above used JDK 17 and a fresh MySQL 8.4.13 instance on each
+side of the comparison. All 409 invocations from `2f709ba2` passed along
+with the two new controls. The connection count is the change in the MySQL
+global `Connections` counter across each Maven run.
+
+| Local measurement | Before | After |
+| --- | ---: | ---: |
+| Three cleanup suites, sum of Surefire durations | 65.81 s | 53.87 s |
+| Learning conformance | 75.39 s | 58.50 s |
+| Publication HTTP | 133.73 s | 114.45 s |
+| Five suites, elapsed time including clean compilation | 344.91 s | 292.28 s |
+| MySQL connections | 5,866 | 3,415 |
+
+In the full four-worker verification the sum of those five class times
+fell from 345.51 s to 290.21 s. Elapsed time including database setup
+was effectively unchanged at 1,421.49 s and 1,421.23 s. In the final run,
+the last worker to finish spent 665.61 s in `AttemptStartMySqlIntegrationTest`.
+Classes moved between workers across runs. All 13,814 original invocations
+and six new cases passed. Application bytecode matched, and no source line
+lost covered instructions or branches in the merged JaCoCo report.
+
+Three other sources of coverage depended on timing. The OAuth exchange test
+invokes scheduled cleanup directly so crossing a particular minute is
+irrelevant. The cancellation tests use a dependent future to exercise both
+persisted job cancellation and a cancelled chunk in an active job. The
+concurrent cancellation tests still run. The formal retake test advances
+the test clock between grades. It verifies that the certificate references
+the winning release even when an invalid, unpublished score and a lower
+published score precede it. This makes the order independent of random IDs.
+
+### Preparing exam attempts and certificates (#1160)
+
+`AttemptStartMySqlIntegrationTest` runs sequentially within one worker and
+owns one disposable catalog. The fixture saves a question bank in one
+transaction. The 5- and 40-question controls verify one quiz read and one
+commit, then check membership, type and owner from committed rows.
+Formal exams still accept 20 answers and execute 19 navigation commands.
+The next command uses the cursor and state version returned by the previous
+command. The comparable-form retake test cross-checks all 20 deliveries.
+
+Use `@FromIssuedExam` only when an already issued certificate is the starting
+point of a test. The first use of each variant (one attempt, ordinary retake,
+risk retake) builds the exam through the real services. `IssuedExamRows`
+captures committed rows inside the same catalog. Each reuse restores them
+in a transaction with active foreign keys and triggers. When a new table
+contributes to issuance, check the parent-before-child order and whether a
+trigger already recreates its rows. Keep the ordinary setup for tests that
+exercise the actual issue process. Run the controls on disposable MySQL.
+
+```bash
+./mvnw -o test '-Dtest=AttemptStartMySqlIntegrationTest#draftBanksCommitOnceAndLoadTheQuizOnceRegardlessOfSize+restoringIssuedExamDiscardsCorrectionsAndTheirAuthority+rollingBackAnExamRestoreLeavesNoPartialFixtureAndAllowsRetry+realCertificateRetakesKeepTheComparableFormAndRestoreOnlyTheCurrentRiskPredecessor'
+```
+
+Local comparison with `57079862` on JDK 17 and MySQL 8.4.13. Each standalone
+run used a fresh server and `clean test`. The method groups count the same
+362 invocations. The class duration also includes setup, shutdown and the
+five new checks. MySQL counters cover the entire standalone Maven run.
+
+| Local measurement | Before | After |
+| --- | ---: | ---: |
+| 49 certificate lifecycle cases | 190.53 s | 31.33 s |
+| 45 formal exam cases | 160.17 s | 127.79 s |
+| Other 268 cases | 107.16 s | 96.44 s |
+| Standalone class | 477.82 s | 278.50 s |
+| Standalone Maven including compilation | 546.60 s | 346.59 s |
+| MySQL `Com_select` | 497,461 | 246,972 |
+| MySQL `Com_commit` | 36,266 | 18,433 |
+
+With four isolated workers the class took 665.61 s before and 405.24 s
+after. The parallel phase took 1,118.04 s and 1,054.66 s respectively.
+The full verification including database setup went from 1,421.23 s to
+1,368.13 s. Work on the other three workers overlapped the class.
+All 13,820 prior invocations and five new checks passed. Application
+bytecode and the instruction and branch counts on every covered line
+matched across the two merged JaCoCo reports.
+
+### Media conversions and MySQL storage (#1160)
+
+`AudioVideoTranscribingConverterTest` can run independent invocations in
+the existing four-thread JUnit pool. Each invocation has its own temporary
+directory, clock and transport. Large WAVs and long recordings share the
+`quizmaker.large-recording` resource lock. Keep the real FFmpeg and FFprobe
+checks and the temporary file cleanup assertions. For class timings run
+the class alone. When classes overlap, Surefire can put cases in another
+suite's XML file. Compare all `testcase` class names, names and multiplicities
+across the entire report directory.
+
+The default MySQL storage is `disk`. To compare the two profiles locally,
+run them in sequence with fresh output directories outside the checkout.
+
+```bash
+output=$(mktemp -d)
+python3 -B tools/testing/context_benchmark.py verify --workers 4 \
+  --mysql-storage disk --output "$output/disk"
+python3 -B tools/testing/context_benchmark.py verify --workers 4 \
+  --mysql-storage hybrid --output "$output/hybrid"
+```
+
+`--mysql-storage hybrid` requires two or four workers. The exclusive lane
+reuses worker 1 for the 2,048-answer concurrency test. Its MySQL directory
+reached 3.34 GiB locally, so keep that server on disk. Each other worker
+uses a 1 GiB tmpfs at `/var/lib/mysql`, allocated on demand. Budget for up
+to 3 GiB of data in addition to MySQL and JVM memory on a four-worker host.
+The harness checks the filesystem type and capacity before Maven starts.
+An unexpected mount fails the run. See `resources.json` for the worker
+numbers and capacity.
+
+Both profiles set `MALLOC_ARENA_MAX=2` inside each disposable MySQL
+container to limit memory retained by glibc. Both use the same image,
+server settings, migrations, isolation checks and merged coverage gate.
+The packaged JAR upgrade and readiness checks keep their own disk storage
+and process settings.
+
+Local results with JDK 17, MySQL 8.4.13 and four workers on one machine.
+The two final runs used the same source and image. Each profile was
+measured once. Docker Desktop had 7.75 GiB of memory.
+
+| Measurement | Before (`fa887fd0`) | Disk | Hybrid |
+| --- | ---: | ---: | ---: |
+| First test execution | 113.84 s | 49.80 s | 52.32 s |
+| Four context workers | 1,054.66 s | 1,046.68 s | 870.50 s |
+| Exclusive suites | 119.03 s | 120.43 s | 116.87 s |
+| Maven clean verify | 1,357.12 s | 1,284.22 s | 1,109.65 s |
+| Total including database setup and evidence checks | 1,368.13 s | 1,294.48 s | 1,120.34 s |
+| Peak combined MySQL container memory | — | 4,198 MiB | 5,400 MiB |
+| Peak after subtracting inactive file cache | — | 3,642 MiB | 4,812 MiB |
+| Peak shared memory including tmpfs | — | 0 MiB | 1,141 MiB |
+| Minimum available Docker VM memory | — | 1,963 MiB | 856 MiB |
+| Peak sum of Java process RSS on the host | — | 7,643 MiB | 7,558 MiB |
+
+Sampled cgroup v2 memory every three seconds and Java RSS every two
+seconds. Each peak is independent. Short spikes may be missed and RSS
+can count shared pages more than once. Neither final run recorded swap
+use or OOM events in the test containers. Hybrid saved 174 s over disk
+and used about 1.14 GiB more memory after subtracting inactive file cache.
+Measure on the target runner before enabling it for ordinary builds.
+
+All 105 media cases took 71.72 s alone before the change and 29.81 s and
+29.97 s in two concurrent runs. An intermediate full run missed eight lines
+that relied on a ten-minute scheduling boundary. `TokenCleanupSchedulersTest`
+now exercises both expiry cutoffs directly. Both final runs passed all
+13,825 original cases and those two checks. Their application bytecode
+matched the baseline. The final JaCoCo reports agreed on instruction and
+branch counts for every line, with no losses against the baseline.
 
 ### Live worker progress and fixed-plan diagnostics
 
@@ -6874,6 +7212,12 @@ run never publishes a deployment artifact. After repeated full-run evidence demo
 improvement without lost tests/coverage, the repository variable `CONTEXT_TEST_WORKERS` may
 select the measured 1/2/4 configuration for ordinary PR and post-merge runs. Do not infer that
 four local workers are optimal on a smaller CI machine.
+
+With two or four isolated workers, use the manual `context_mysql_storage`
+input to compare `disk` and `hybrid`. Ordinary runs use the repository
+variable `CONTEXT_MYSQL_STORAGE` when set and default to `disk`. Keep
+`disk` if memory headroom or the time saving is insufficient. The serial
+service database is unaffected by this setting.
 
 The accelerated CI path provisions independent MySQL instances, bridges only their loopback
 ports into the offline namespace, runs one full Maven `clean verify`, and validates context

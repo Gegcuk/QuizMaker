@@ -1,5 +1,6 @@
 package uk.gegc.quizmaker.features.quiz.revision;
 
+import uk.gegc.quizmaker.shared.testing.MySqlFixtureCleanup;
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
@@ -324,6 +325,7 @@ import static uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationE
 class QuizPublicationMySqlIntegrationTest {
     static final String SCHEMA = "publication_" + UUID.randomUUID().toString().replace("-", "");
     static JdbcTemplate admin;
+    private static MySqlFixtureCleanup cleanupBatch;
     static boolean schemaCreated;
     private static DriverManagerDataSource databaseSource(String catalog) {
         String port = System.getenv().getOrDefault("TEST_MYSQL_PORT", "3306");
@@ -340,6 +342,7 @@ class QuizPublicationMySqlIntegrationTest {
         admin.execute("CREATE DATABASE " + SCHEMA + " CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci");
         schemaCreated = true;
         var source = databaseSource(SCHEMA);
+        cleanupBatch = new MySqlFixtureCleanup(source.getUrl(), source.getUsername(), source.getPassword());
         properties.add("spring.datasource.url", source::getUrl);
         properties.add("spring.datasource.username", source::getUsername);
         properties.add("spring.datasource.password", source::getPassword);
@@ -475,48 +478,63 @@ class QuizPublicationMySqlIntegrationTest {
 
     @BeforeEach void fixture() {
         tx = new TransactionTemplate(transactions); storage.reset(); faults.reset(); control.reset();
-        sql.update("UPDATE live_scoring_backfill SET after_response_id=NULL, rescan_required=FALSE, complete=FALSE WHERE id=1");
         username = "pub-" + UUID.randomUUID().toString().substring(0, 12);
-        ownerId = user(username, true);
+        // Commit the backfill reset, owner, permissions and draft together before any service call.
         quizId = tx.execute(status -> {
-            var category = new Category(); category.setName(username); categories.saveAndFlush(category);
+            sql.update("UPDATE live_scoring_backfill SET after_response_id=NULL, rescan_required=FALSE, complete=FALSE WHERE id=1");
+            ownerId = user(username, true);
+            var category = new Category(); category.setName(username); categories.save(category);
             var quiz = new Quiz(); quiz.setCreator(users.findById(ownerId).orElseThrow()); quiz.setCategory(category);
             quiz.setTitle("Original quiz"); quiz.setDescription("Synthetic publication"); quiz.setDifficulty(Difficulty.EASY);
             quiz.setStatus(QuizStatus.DRAFT); quiz.setVisibility(Visibility.PRIVATE); quiz.setEstimatedTime(5);
             quiz.setIsTimerEnabled(false); quiz.setIsRepetitionEnabled(false);
-            return quizzes.saveAndFlush(quiz).getId();
+            return quizzes.save(quiz).getId();
         });
         authenticate(username);
     }
     @AfterEach void cleanup() {
         SecurityContextHolder.clearContext(); faults.reset(); CountingSource.enabled = false;
-        tx.executeWithoutResult(status -> {
-            // Owned schema only, in FK order. All durability assertions run before cleanup.
-            sql.update("DELETE FROM auth_rate_limits WHERE dimension='live-join'");
-            sql.update("UPDATE learning_schedule_slot SET active_cycle_id=NULL,cycle_version=0");
-            sql.update("""
-                    UPDATE live_event_retention_cursor
-                    SET after_queued_at=NULL,after_event_id=NULL,through_queued_at=NULL WHERE id=1
-                    """);
-            for (String table : List.of("live_retention_receipts", "live_restore_progress", "execution_audit_fact",
-                    "live_event_retention_hold_audit", "live_event_retention_holds",
-                    "live_round_outbox_streams", "live_round_outbox_events",
-                    "live_standings_score_revisions", "live_standings_publications",
-                    "live_team_receipts", "live_team_assignments", "live_team_rosters",
-                    "live_round_scores", "live_round_responses", "live_round_transitions",
-                    "live_memberships", "live_join_grants", "live_sessions",
-                    "learning_enrollment_item", "learning_enrollment", "learning_prepared_publication",
-                    "learning_session_response", "learning_session_start", "learning_cycle_session", "learning_review_event", "learning_fsrs_state",
-                    "learning_schedule_receipt", "learning_schedule_cycle", "learning_schedule_slot", "learning_form_option", "learning_form_item", "learning_form", "learning_session_create_receipt",
-                    "learning_session", "question_revision_contract_bindings", "attempt_form_item", "attempt_form", "quiz_publication_receipts", "quiz_publication_heads",
-                    "quiz_revision_images", "quiz_publications", "quiz_revision_items", "question_option_revisions",
-                    "question_revisions", "quiz_revisions", "saved_image_bindings", "saved_image_versions", "quiz_questions",
-                    "question_tags", "question_source_confirmations", "questions", "quizzes", "categories", "media_assets", "user_roles", "users"))
-                sql.update("DELETE FROM " + table);
-            sql.update("DELETE rp FROM role_permissions rp JOIN roles r ON r.role_id=rp.role_id WHERE r.role_name LIKE 'pub-%'");
-            sql.update("DELETE FROM roles WHERE role_name LIKE 'pub-%'");
-            sql.update("DELETE FROM tags WHERE tag_name LIKE 'bulk90-%'");
-        });
+        var statements = new ArrayList<String>();
+        statements.add("DELETE FROM auth_rate_limits WHERE dimension='live-join'");
+        statements.add("UPDATE learning_schedule_slot SET active_cycle_id=NULL,cycle_version=0");
+        statements.add("""
+                UPDATE live_event_retention_cursor
+                SET after_queued_at=NULL,after_event_id=NULL,through_queued_at=NULL WHERE id=1
+                """);
+        for (String table : List.of("live_retention_receipts", "live_restore_progress", "execution_audit_fact",
+                "live_event_retention_hold_audit", "live_event_retention_holds",
+                "live_round_outbox_streams", "live_round_outbox_events",
+                "live_standings_score_revisions", "live_standings_publications",
+                "live_team_receipts", "live_team_assignments", "live_team_rosters",
+                "live_round_scores", "live_round_responses", "live_round_transitions",
+                "live_memberships", "live_join_grants", "live_sessions",
+                "learning_enrollment_item", "learning_enrollment", "learning_prepared_publication",
+                "learning_session_response", "learning_session_start", "learning_cycle_session", "learning_review_event", "learning_fsrs_state",
+                "learning_schedule_receipt", "learning_schedule_cycle", "learning_schedule_slot", "learning_form_option", "learning_form_item", "learning_form", "learning_session_create_receipt",
+                "learning_session", "question_revision_contract_bindings", "attempt_form_item", "attempt_form", "quiz_publication_receipts", "quiz_publication_heads",
+                "quiz_revision_images", "quiz_publications", "quiz_revision_items", "question_option_revisions",
+                "question_revisions", "quiz_revisions", "saved_image_bindings", "saved_image_versions", "quiz_questions",
+                "question_tags", "question_source_confirmations", "questions", "quizzes", "categories", "media_assets", "user_roles", "users"))
+            statements.add("DELETE FROM " + table);
+        statements.add("DELETE rp FROM role_permissions rp JOIN roles r ON r.role_id=rp.role_id WHERE r.role_name LIKE 'pub-%'");
+        statements.add("DELETE FROM roles WHERE role_name LIKE 'pub-%'");
+        statements.add("DELETE FROM tags WHERE tag_name LIKE 'bulk90-%'");
+        cleanupBatch.execute(statements);
+    }
+
+    @Test void fixtureCleanupRollsBackEarlierStatementsWhenABatchFails() {
+        // Exercise a multi-statement batch and observe the rollback from the application pool.
+        assertThatThrownBy(() -> cleanupBatch.execute(List.of(
+                "DELETE FROM live_scoring_backfill",
+                "INSERT INTO live_scoring_backfill (id) VALUES (1)",
+                "UPDATE live_scoring_backfill SET rescan_required=TRUE WHERE id=1",
+                "UPDATE live_scoring_backfill SET complete=TRUE WHERE id=1",
+                "INSERT INTO live_scoring_backfill (id) VALUES (1)")))
+                .isInstanceOf(org.springframework.dao.DuplicateKeyException.class);
+        assertThat(sql.queryForObject("""
+                SELECT COUNT(*) FROM live_scoring_backfill
+                WHERE id=1 AND NOT complete AND NOT rescan_required AND after_response_id IS NULL
+                """, Integer.class)).isOne();
     }
 
     @Test void bulkQuestionDeletesOwnedDraftsAndDetachedQuestionsWithBoundedStatements() {
@@ -7950,10 +7968,11 @@ class QuizPublicationMySqlIntegrationTest {
         var opened = rounds.openNext(roundCommand(session, 1));
         UUID id = UUID.fromString(outboxEventIds(session.id()).get(0));
         var exactEvent = new LiveEventTransport.Event(id, opened.version(), 1, LiveEventTransport.Type.ROUND_STATE_CHANGED);
+        var publisher = new AtomicReference<Thread>();
         var commitEntered = new CountDownLatch(1);
-        var finishTransaction = new java.util.concurrent.CompletableFuture<Void>();
-        var transactionFinished = new java.util.concurrent.CompletableFuture<Void>();
-        var delayed = delayedSseAcceptance(id, committed, commitEntered, finishTransaction, transactionFinished);
+        var finishTransaction = new CompletableFuture<Void>();
+        var cancelledAtCommit = new CompletableFuture<Boolean>();
+        var delayed = delayedSseAcceptance(id, committed, commitEntered, finishTransaction, cancelledAtCommit);
         var acceptances = Executors.newFixedThreadPool(2);
         try (var workers = new TestWorkers()) {
             var transport = newLiveSse(delayed, acceptances);
@@ -7961,11 +7980,21 @@ class QuizPublicationMySqlIntegrationTest {
             var registry = new SimpleMeterRegistry();
             var delivery = new LiveEventDeliveryImpl(liveOutbox, (route, event) -> {
                 attempts.add(event);
-                return transport.publish(route, event);
+                if (attempts.size() > 1) return transport.publish(route, event);
+                publisher.set(Thread.currentThread());
+                try {
+                    return transport.publish(route, event);
+                } finally {
+                    // Verify and clear the restored interrupt before the outbox opens its next transaction.
+                    assertThat(Thread.interrupted()).as("publisher interrupted during acceptance").isTrue();
+                }
             }, transactions, registry);
             var first = workers.executor.submit(() -> delivery.deliverBatch(1));
             try {
                 await(commitEntered);
+                // The exhausted-pool case exercises the real deadline. Trigger the same cancellation
+                // here only after MySQL has the uncommitted write, for both durable outcomes.
+                publisher.get().interrupt();
                 assertThat(first.get(LiveEventTransport.CLAIM_LEASE_SECONDS, TimeUnit.SECONDS)).isOne();
                 // Keep the written acceptance uncommitted for every retry in the current budget.
                 for (int retry = 0; retry < 3; retry++) {
@@ -7981,7 +8010,7 @@ class QuizPublicationMySqlIntegrationTest {
             } finally {
                 finishTransaction.complete(null);
             }
-            transactionFinished.get(5, TimeUnit.SECONDS);
+            assertThat(cancelledAtCommit.get(5, TimeUnit.SECONDS)).as("acceptance worker interrupted").isTrue();
             assertThat(sseAcceptances(id)).isEqualTo(committed ? 1 : 0);
             assertThat(outboxDeadLetter(session.id())).isEqualTo("UNKNOWN_OUTCOME");
             assertThat(delivery.deliverBatch(1)).isZero();
@@ -7992,11 +8021,12 @@ class QuizPublicationMySqlIntegrationTest {
         } finally {
             finishTransaction.complete(null);
             acceptances.shutdownNow();
+            assertThat(acceptances.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
         }
     }
 
     private PlatformTransactionManager delayedSseAcceptance(UUID eventId, boolean committed, CountDownLatch entered,
-            java.util.concurrent.CompletableFuture<Void> release, java.util.concurrent.CompletableFuture<Void> finished) {
+            CompletableFuture<Void> release, CompletableFuture<Boolean> cancelledAtCommit) {
         var delegate = new DataSourceTransactionManager(dataSource);
         var first = new AtomicBoolean(true);
         return new PlatformTransactionManager() {
@@ -8018,9 +8048,9 @@ class QuizPublicationMySqlIntegrationTest {
                 try {
                     if (committed) delegate.commit(status);
                     else delegate.rollback(status);
-                    finished.complete(null);
+                    cancelledAtCommit.complete(interrupted);
                 } catch (RuntimeException failure) {
-                    finished.completeExceptionally(failure);
+                    cancelledAtCommit.completeExceptionally(failure);
                     throw failure;
                 } finally {
                     if (interrupted) Thread.currentThread().interrupt();
@@ -8219,6 +8249,7 @@ class QuizPublicationMySqlIntegrationTest {
             org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(3)).untilAsserted(() ->
                     assertThat(hikari.getHikariPoolMXBean().getThreadsAwaitingConnection()).isPositive());
             assertThat(attempt.get(LiveEventTransport.CLAIM_LEASE_SECONDS, TimeUnit.SECONDS))
+                    .isGreaterThanOrEqualTo(Duration.ofSeconds(28))
                     .isLessThan(Duration.ofSeconds(LiveEventTransport.CLAIM_LEASE_SECONDS));
             // Cancellation signals the worker, but it can still compete for a just-returned connection.
             // Keep the pool exhausted until that worker has actually stopped.

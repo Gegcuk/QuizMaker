@@ -4,7 +4,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import uk.gegc.quizmaker.BaseIntegrationTest;
+import uk.gegc.quizmaker.TransactionalIntegrationFixture;
 import uk.gegc.quizmaker.features.category.domain.model.Category;
 import uk.gegc.quizmaker.features.category.domain.repository.CategoryRepository;
 import uk.gegc.quizmaker.features.document.domain.model.Document;
@@ -38,7 +38,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * verifying that single-chunk documents generate only one consolidated quiz.
  */
 @DisplayName("Single-Chunk Quiz Generation Integration Tests")
-class QuizSingleChunkGenerationIntegrationTest extends BaseIntegrationTest {
+public abstract class QuizSingleChunkGenerationIntegrationTest extends TransactionalIntegrationFixture {
 
     @Autowired
     private QuizServiceImpl quizService;

@@ -10,10 +10,15 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.lang.annotation.ElementType;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
+import java.lang.annotation.Target;
 import java.lang.reflect.*;
 import java.sql.SQLException;
 import java.sql.*;
 import java.time.*;
+import java.util.function.IntFunction;
 import java.util.function.Supplier;
 import java.util.*;
 import java.util.concurrent.*;
@@ -95,6 +100,7 @@ import uk.gegc.quizmaker.features.assignment.infra.repository.JdbcAssignmentPubl
 import uk.gegc.quizmaker.features.assignment.infra.repository.JdbcAssignmentStopRepository;
 import uk.gegc.quizmaker.features.attempt.audit.application.ExecutionAuditService;
 import uk.gegc.quizmaker.features.attempt.audit.application.impl.ExecutionAuditServiceImpl;
+import uk.gegc.quizmaker.features.attempt.support.AttemptQuestionBank;
 import uk.gegc.quizmaker.features.attempt.support.OfflineRetentionTestInstallation;
 import uk.gegc.quizmaker.features.attempt.audit.infra.JdbcExecutionAuditRepository;
 import uk.gegc.quizmaker.features.attempt.api.FormalExamOpportunityController;
@@ -333,6 +339,7 @@ class AttemptStartMySqlIntegrationTest {
     @EnableMethodSecurity
     static class Config {
         @Bean StartClock clock() { return new StartClock(); }
+        @Bean IssuedExams issuedExams() { return new IssuedExams(); }
         @Bean AccommodationInspectionAuthority inspectionAuthority(JdbcTemplate sql, Clock clock) {
             var installation = UUID.randomUUID();
             return (actor, permission, target) -> {
@@ -520,6 +527,7 @@ class AttemptStartMySqlIntegrationTest {
     @Autowired QuizRevisionRepository revisions;
     @Autowired QuizRepository quizzes;
     @Autowired QuestionRepository questions;
+    @Autowired IssuedExams issuedExams;
     @Autowired UserRepository users;
     @Autowired CategoryRepository categories;
     @Autowired JdbcTemplate sql;
@@ -579,12 +587,23 @@ class AttemptStartMySqlIntegrationTest {
     UUID ownerId, quizId;
 
 
-    @BeforeEach void setup() {
+    // These cases restore their original author and quiz together with the issued certificate.
+    @Target(ElementType.METHOD)
+    @Retention(RetentionPolicy.RUNTIME)
+    private @interface FromIssuedExam { }
+
+    @BeforeEach void setup(TestInfo test) {
         clock.at(StartClock.INITIAL);
         tx = new TransactionTemplate(manager); tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED); observer().reset();
+        if (!test.getTestMethod().orElseThrow().isAnnotationPresent(FromIssuedExam.class)) createOwnerAndQuiz();
+    }
+
+    private void createOwnerAndQuiz() {
         username = "start-" + UUID.randomUUID().toString().substring(0, 12);
-        ownerId = user(username, true);
-        quizId = newQuiz();
+        tx.executeWithoutResult(status -> {
+            ownerId = user(username, true);
+            quizId = newQuiz();
+        });
         authenticate(username);
     }
 
@@ -592,6 +611,10 @@ class AttemptStartMySqlIntegrationTest {
         observer().reset(); SecurityContextHolder.clearContext();
         correctionAuthority.corrections.clear();
         correctionAuthority.clarifications.clear();
+        // Committed audit evidence belongs to the same isolated exam as the subject and release.
+        if (count("execution_audit_fact") > 0) {
+            truncateFixtureTables("execution_audit_delivery", "execution_audit_fact");
+        }
         sql.update("DELETE FROM formal_exam_certificate_work");
         sql.update("DELETE FROM formal_certificate_unchanged_receipts");
         if (count("formal_certificate_transitions") > 0) {
@@ -1177,7 +1200,7 @@ class AttemptStartMySqlIntegrationTest {
         for (int size : List.of(5, 10, 20)) {
             authenticate(username);
             quizId = newQuiz();
-            UUID revision = publish(0, IntStream.range(0, size).mapToObj(i -> draft(QuestionType.TRUE_FALSE)).toList());
+            UUID revision = publish(0, drafts(Collections.nCopies(size, QuestionType.TRUE_FALSE)));
             binding.bind(quizId, revision);
             var publication = publishAssignment(revision, participant.id(), personal(), new Availability(null, null), null);
             var command = assignmentCommand(publication, "measure-assignment-" + size);
@@ -2872,7 +2895,8 @@ class AttemptStartMySqlIntegrationTest {
         var command = assignmentCommand(publication, "certificate-first");
         authenticate(participant.name());
         var first = randomStarts().startFormalExam(command, true);
-        var predecessor = gradeFormal(first, 16);
+        // Cross-check every cursor used by the fixture against an independent delivery read.
+        var predecessor = grades.finalizeSubmission(submitAnswers(first, 16, true));
         clock.at(clock.instant().plusSeconds(30));
         var normal = randomStarts().startFormalExam(assignmentCommand(publication, "certificate-normal"), true);
         assertThat(sourceOccurrences(normal.formId())).containsExactlyElementsOf(sourceOccurrences(first.formId()));
@@ -3066,16 +3090,31 @@ class AttemptStartMySqlIntegrationTest {
     }
 
     private UUID submitFormal(AttemptStartService.Result start, int correct) {
-        long version = start.stateVersion();
+        return submitAnswers(start, correct, false);
+    }
+
+    private UUID submitAnswers(AttemptStartService.Result start, int correct, boolean checkEveryDelivery) {
+        var first = delivery.read(start.attemptId());
+        var cursor = first.navigation();
+        long version = first.stateVersion();
         for (int item = 0; item < 20; item++) {
-            var view = delivery.read(start.attemptId());
-            var question = view.form().items().get(0);
-            var accepted = responseAcceptance.accept(new ResponseAcceptanceService.Command(start.attemptId(), question.id(),
-                    view.stateVersion(), CommandReceipt.Key.from(UUID.randomUUID().toString()), QuestionType.TRUE_FALSE,
-                    JSON.createObjectNode().put("answer", item < correct)));
+            if (checkEveryDelivery) {
+                var view = item == 0 ? first : delivery.read(start.attemptId());
+                assertThat(view.stateVersion()).isEqualTo(version);
+                assertThat(view.navigation()).isEqualTo(cursor);
+                assertThat(view.form().items()).singleElement()
+                        .extracting(delivered -> delivered.id()).isEqualTo(cursor.currentFormItemId());
+            }
+            var accepted = responseAcceptance.accept(new ResponseAcceptanceService.Command(start.attemptId(),
+                    cursor.currentFormItemId(), version, CommandReceipt.Key.from(UUID.randomUUID().toString()),
+                    QuestionType.TRUE_FALSE, JSON.createObjectNode().put("answer", item < correct)));
             version = accepted.stateVersion();
-            if (item < 19) version = navigation.next(new NavigationService.NextCommand(start.attemptId(), version,
-                    view.navigation().version(), CommandReceipt.Key.from(UUID.randomUUID().toString()), null)).stateVersion();
+            if (item < 19) {
+                var next = navigation.next(new NavigationService.NextCommand(start.attemptId(), version,
+                        cursor.version(), CommandReceipt.Key.from(UUID.randomUUID().toString()), null));
+                version = next.stateVersion();
+                cursor = next.cursor();
+            }
         }
         var submission = submissions.submit(new AttemptSubmissionService.Command(start.attemptId(), version, true,
                 CommandReceipt.Key.from(UUID.randomUUID().toString())));
@@ -3110,6 +3149,87 @@ class AttemptStartMySqlIntegrationTest {
         }
     }
 
+    // One set per Spring context and disposable catalog. No test instance or open connection is cached.
+    static final class IssuedExams {
+        final Template<CertificateLifecycleRepository.Certificate> single = new Template<>(IssuedExamRows.Variant.SINGLE);
+        final Template<IssuedRetakes> ordinary = new Template<>(IssuedExamRows.Variant.RETAKE);
+        final Template<IssuedRetakes> risk = new Template<>(IssuedExamRows.Variant.RISK);
+    }
+
+    private static final class Template<T> {
+        final IssuedExamRows.Variant variant;
+        SavedExam<T> saved;
+        Template(IssuedExamRows.Variant variant) { this.variant = variant; }
+    }
+
+    private record SavedExam<T>(T issued, String author, UUID owner, UUID quiz, IssuedExamRows rows) { }
+
+    private <T> T issuedExam(Template<T> template, Supplier<T> issue) {
+        assertThat(count("quizzes")).as("An issued exam requires an empty fixture catalog").isZero();
+        if (template.saved == null) {
+            createOwnerAndQuiz();
+            T issued = issue.get();
+            template.saved = new SavedExam<>(issued, username, ownerId, quizId, new IssuedExamRows(sql, template.variant));
+        } else {
+            var saved = template.saved;
+            saved.rows().restore(sql, tx);
+            username = saved.author();
+            ownerId = saved.owner();
+            quizId = saved.quiz();
+            clock.at(formalClose());
+            if (template.variant == IssuedExamRows.Variant.SINGLE) SecurityContextHolder.clearContext();
+            else authenticate(username);
+        }
+        return template.saved.issued();
+    }
+
+    @FromIssuedExam
+    @ParameterizedTest
+    @EnumSource(IssuedExamRows.Variant.class)
+    void restoringIssuedExamDiscardsCorrectionsAndTheirAuthority(IssuedExamRows.Variant variant, TestInfo test) {
+        var initial = certificateFor(variant);
+        boolean single = variant == IssuedExamRows.Variant.SINGLE;
+        var correction = projectCertificateCorrection(initial, 2, single ? 6500 : 8500);
+        assertThat(certificateLifecycle.apply(correction).outcome()).isEqualTo(single
+                ? CertificateLifecycleService.Outcome.REVOKED : CertificateLifecycleService.Outcome.SUPERSEDED);
+        var current = certificateHistory.current(initial.binding());
+        if (single) assertThat(current).isEmpty();
+        else assertThat(current).get().extracting(certificate -> certificate.id()).isNotEqualTo(initial.id());
+
+        // Exercise restoration even if this invocation is the only one selected.
+        cleanup();
+        setup(test);
+        assertThat(certificateFor(variant)).isEqualTo(initial);
+        assertThat(count("attempt_accepted_response")).isEqualTo(single ? 20 : 40);
+        assertThat(count("attempt_result_release")).isEqualTo(single ? 1 : 2);
+        assertThat(count("result_selection_risk")).isEqualTo(variant == IssuedExamRows.Variant.RISK ? 1 : 0);
+        assertThat(count("formal_certificate_transitions")).isZero();
+        assertThat(certificateHistory.transition(correction.resultEventId())).isEmpty();
+        assertLifecycleRejection(() -> certificateLifecycle.apply(correction), CertificateLifecycleService.Rejection.DENIED);
+    }
+
+    private CertificateLifecycleRepository.Certificate certificateFor(IssuedExamRows.Variant variant) {
+        return variant == IssuedExamRows.Variant.SINGLE ? issuedLifecycleCertificate()
+                : issuedRetakes(variant == IssuedExamRows.Variant.RISK).certificate();
+    }
+
+    @FromIssuedExam
+    @Test void rollingBackAnExamRestoreLeavesNoPartialFixtureAndAllowsRetry(TestInfo test) {
+        var initial = issuedLifecycleCertificate();
+        cleanup();
+        setup(test);
+        tx.executeWithoutResult(status -> {
+            issuedExams.single.saved.rows().restore(sql, tx);
+            assertThat(count("formal_exam_certificates")).isOne();
+            status.setRollbackOnly();
+        });
+        assertThat(count("users")).isZero();
+        assertThat(count("attempt_accepted_response")).isZero();
+        assertThat(count("formal_exam_certificates")).isZero();
+        assertThat(issuedLifecycleCertificate()).isEqualTo(initial);
+    }
+
+    @FromIssuedExam
     @ParameterizedTest
     @CsvSource({"6500,REVOKED", "7500,SUPERSEDED"})
     void certificateLifecycleUsesCurrentReleasedCorrectionAndPreservesIssuance(
@@ -3155,6 +3275,7 @@ class AttemptStartMySqlIntegrationTest {
         }
     }
 
+    @FromIssuedExam
     @ParameterizedTest
     @CsvSource(value = {
             "6500|UPDATE formal_exam_certificates SET current_slot",
@@ -3191,6 +3312,7 @@ class AttemptStartMySqlIntegrationTest {
         assertThat(count("formal_certificate_transitions")).isOne();
     }
 
+    @FromIssuedExam
     @Test void concurrentCertificateCorrectionsReturnTheSameCommittedTransition() throws Exception {
         var initial = issuedLifecycleCertificate();
         var command = projectCertificateCorrection(initial, 2, 7500);
@@ -3222,6 +3344,7 @@ class AttemptStartMySqlIntegrationTest {
         assertThat(count("formal_exam_certificates")).isEqualTo(2);
     }
 
+    @FromIssuedExam
     @Test void technicalInvalidationRecoversTheCommittedRevocationAfterLosingTheAcknowledgement() {
         var initial = issuedLifecycleCertificate();
         var fact = examSelection.projectVersion(new ResultSelection.Version(UUID.randomUUID(), initial.resultId(),
@@ -3253,6 +3376,7 @@ class AttemptStartMySqlIntegrationTest {
         assertThat(count("formal_exam_certificates")).isOne();
     }
 
+    @FromIssuedExam
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void latestPassingCorrectionIssuesOneCertificateRegardlessOfRevocationDeliveryOrder(boolean revokeFirst) {
@@ -3297,6 +3421,7 @@ class AttemptStartMySqlIntegrationTest {
         assertThat(count("formal_exam_certificates")).isEqualTo(2);
     }
 
+    @FromIssuedExam
     @ParameterizedTest
     @CsvSource({"6500,7500,2", "7500,6500,2", "6500,7500,3"})
     void certificateCorrectionRequiresProjectionToMatchLatestImmutableVersion(int authoritativeScore, int projectedScore,
@@ -3330,6 +3455,7 @@ class AttemptStartMySqlIntegrationTest {
         assertThat(count("formal_certificate_transitions")).isOne();
     }
 
+    @FromIssuedExam
     @Test void certificateCorrectionRejectsDriftInDispositionAtTheSameVersion() {
         var original = issuedLifecycleCertificate();
         var invalidation = certificateCorrection(original, 2, ResultSelection.Disposition.INVALID, null);
@@ -3343,6 +3469,7 @@ class AttemptStartMySqlIntegrationTest {
         assertThat(certificateLifecycle.apply(invalidation).outcome()).isEqualTo(CertificateLifecycleService.Outcome.REVOKED);
     }
 
+    @FromIssuedExam
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void riskRetakeSettlementDriftBlocksCorrectionUntilRebuild(boolean corruptBeforeVersionWrite) {
@@ -3393,6 +3520,7 @@ class AttemptStartMySqlIntegrationTest {
         assertThat(count("formal_certificate_transitions")).isOne();
     }
 
+    @FromIssuedExam
     @ParameterizedTest
     @EnumSource(value = ResultSelection.Disposition.class, names = {"TECHNICALLY_INVALID", "INVALID"})
     void confirmedTechnicalRiskInvalidationUsesTheReleasedPredecessorsCurrentVersion(ResultSelection.Disposition disposition) {
@@ -3422,6 +3550,7 @@ class AttemptStartMySqlIntegrationTest {
         assertThat(count("formal_certificate_transitions")).isOne();
     }
 
+    @FromIssuedExam
     @ParameterizedTest
     @CsvSource({"true,false,6500", "true,true,6500", "false,false,6500", "true,false,8500", "true,true,8500", "false,false,8500"})
     void laterRiskRetakeCorrectionReevaluatesTheCertificateInEitherDeliveryOrder(
@@ -3458,6 +3587,7 @@ class AttemptStartMySqlIntegrationTest {
         assertThat(count("formal_certificate_transitions")).isEqualTo(applyInvalidationFirst ? 2 : 1);
     }
 
+    @FromIssuedExam
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void correctedRiskPredecessorEarnsACertificateInEitherDeliveryOrder(boolean applyInvalidationFirst) {
@@ -3486,6 +3616,7 @@ class AttemptStartMySqlIntegrationTest {
                         : CertificateLifecycleRepository.Status.SUPERSEDED);
     }
 
+    @FromIssuedExam
     @ParameterizedTest
     @CsvSource(value = {"RELEASED,8500,false", "RELEASED,7500,true", "RELEASED,6500,true",
             "INVALID,NULL,true", "TECHNICALLY_INVALID,NULL,true"}, nullValues = "NULL")
@@ -3503,6 +3634,7 @@ class AttemptStartMySqlIntegrationTest {
         assertThat(count("formal_certificate_transitions")).isOne();
     }
 
+    @FromIssuedExam
     @Test void relatedNonWinningCorrectionDoesNotReplaceTheCertificate() {
         var retakes = issuedRetakes(false);
         var original = retakes.certificate();
@@ -3512,6 +3644,7 @@ class AttemptStartMySqlIntegrationTest {
         assertThat(count("formal_certificate_transitions")).isZero();
     }
 
+    @FromIssuedExam
     @ParameterizedTest
     @CsvSource({"false,false,false", "false,true,false", "false,false,true", "false,true,true",
             "true,false,false", "true,true,false", "true,false,true", "true,true,true"})
@@ -3580,6 +3713,7 @@ class AttemptStartMySqlIntegrationTest {
         }
     }
 
+    @FromIssuedExam
     @Test void onlyTheLastCorrectionCanClaimASelectionThatReturnedToTheSameVersion() {
         var retakes = issuedRetakes(false);
         var original = retakes.certificate();
@@ -3604,6 +3738,7 @@ class AttemptStartMySqlIntegrationTest {
         assertThat(count("formal_certificate_transitions")).isOne();
     }
 
+    @FromIssuedExam
     @Test void aLaterVersionOnTheSameAttemptCannotDisplaceACorrectionThatStillOwnsTheSelectionChange() {
         var retakes = issuedRetakes(false);
         var original = retakes.certificate();
@@ -3622,6 +3757,7 @@ class AttemptStartMySqlIntegrationTest {
         assertThat(certificateHistory.transition(noChange.resultEventId())).isEmpty();
     }
 
+    @FromIssuedExam
     @Test void correctionEvidenceAndUnchangedReceiptAreEachAtomicWithTheirOwningTransaction() {
         var retakes = issuedRetakes(false);
         var original = retakes.certificate();
@@ -3660,6 +3796,7 @@ class AttemptStartMySqlIntegrationTest {
         assertThat(count("formal_certificate_transitions")).isZero();
     }
 
+    @FromIssuedExam
     @Test void anUnprocessedCorrectionWithoutRecordedSelectionEvidenceDoesNotGuessAtCausality() {
         var original = issuedLifecycleCertificate();
         var correction = projectCertificateCorrection(original, 2, 6500);
@@ -3672,6 +3809,7 @@ class AttemptStartMySqlIntegrationTest {
         assertThat(count("formal_certificate_unchanged_receipts")).isZero();
     }
 
+    @FromIssuedExam
     @Test void correctionFromAnotherPublicationOfTheSameQuizCannotChangeTheCertificate() {
         var retakes = issuedRetakes(false);
         var original = retakes.certificate();
@@ -3709,6 +3847,13 @@ class AttemptStartMySqlIntegrationTest {
                                  UUID revisionId, UUID predecessorId, UUID predecessorReleaseId, UUID retakeReleaseId) { }
 
     private IssuedRetakes issuedRetakes(boolean riskEnabled) {
+        var template = riskEnabled ? issuedExams.risk : issuedExams.ordinary;
+        var result = issuedExam(template, () -> issueRetakes(riskEnabled));
+        assertThat(certificateHistory.current(result.certificate().binding())).contains(result.certificate());
+        return result;
+    }
+
+    private IssuedRetakes issueRetakes(boolean riskEnabled) {
         var participant = formalParticipant();
         var roster = List.of(participant.id());
         var organization = new Scope(ScopeKind.ORGANIZATION, UUID.randomUUID());
@@ -3754,6 +3899,7 @@ class AttemptStartMySqlIntegrationTest {
         return current;
     }
 
+    @FromIssuedExam
     @Test void certificateMigrationUpgradesARealV229IssuanceRow() throws Exception {
         var initial = issuedLifecycleCertificate();
         var tables = List.of("formal_certificate_reason_clarifications", "formal_certificate_transitions",
@@ -3824,6 +3970,7 @@ class AttemptStartMySqlIntegrationTest {
         });
     }
 
+    @FromIssuedExam
     @Test void replacementWaitsForGradedActivityEvidence() {
         var initial = issuedLifecycleCertificate();
         var command = projectCertificateCorrection(initial, 2, 7500);
@@ -3837,6 +3984,7 @@ class AttemptStartMySqlIntegrationTest {
         assertThat(certificateLifecycle.apply(command).outcome()).isEqualTo(CertificateLifecycleService.Outcome.SUPERSEDED);
     }
 
+    @FromIssuedExam
     @Test void retainedCertificateLifecycleAndClarificationDoNotRequireHolderLogin() {
         var initial = issuedLifecycleCertificate();
         var expiry = formalClose().plusSeconds(60);
@@ -3892,6 +4040,12 @@ class AttemptStartMySqlIntegrationTest {
     }
 
     private CertificateLifecycleRepository.Certificate issuedLifecycleCertificate() {
+        var issued = issuedExam(issuedExams.single, this::issueCertificate);
+        assertThat(certificateHistory.current(issued.binding())).contains(issued);
+        return issued;
+    }
+
+    private CertificateLifecycleRepository.Certificate issueCertificate() {
         var participant = formalParticipant();
         var publication = certificateExam(participant, new FormalExamPolicy.CertificateTerms(
                 FormalExamPolicy.CompletionMode.AUTOMATIC_SUCCESS, 3600, false, null, false), false, 1);
@@ -4096,6 +4250,40 @@ class AttemptStartMySqlIntegrationTest {
         assertThat(item.type()).isEqualTo(QuestionType.TRUE_FALSE);
         return new ResponseAcceptanceService.Command(view.attemptId(), item.id(), view.stateVersion(),
                 CommandReceipt.Key.from("formal-boolean-answer"), item.type(), JSON.createObjectNode().put("answer", true));
+    }
+
+    @Test
+    void formalRetakesCertifyOnlyTheBestValidReleasedGrade() {
+        var participant = formalParticipant();
+        var terms = new FormalExamPolicy.CertificateTerms(
+                FormalExamPolicy.CompletionMode.LEARNER_CHOICE, 7200, false, null, false);
+        var publication = certificateExam(participant, terms, true, 3);
+        var first = assignmentCommand(publication, "certificate-invalid-first");
+        authenticate(participant.name());
+        var invalid = gradeFormal(randomStarts().startFormalExam(first, true), 20);
+        assertThat(examOpportunities.read(first.publication()).currentScoreBasisPoints()).isEqualTo(10_000);
+        examSelection.projectVersion(new uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Version(
+                UUID.randomUUID(), invalid.id(), 2, uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Disposition.INVALID, null));
+
+        // Grading order is by creation time and then UUID. Keep the winner last regardless of generated IDs.
+        clock.at(StartClock.INITIAL.plusSeconds(1));
+        var lower = gradeFormal(randomStarts().startFormalExam(
+                assignmentCommand(publication, "certificate-lower"), true), 12);
+        clock.at(StartClock.INITIAL.plusSeconds(2));
+        var winner = gradeFormal(randomStarts().startFormalExam(
+                assignmentCommand(publication, "certificate-winner"), true), 18);
+        releaseFormalGrade(publication, lower);
+        assertThat(count("formal_exam_certificates")).isZero();
+        releaseFormalGrade(publication, winner);
+
+        assertThat(sql.queryForList("SELECT BIN_TO_UUID(result_id) FROM attempt_result_release", String.class))
+                .containsExactlyInAnyOrder(lower.id().toString(), winner.id().toString());
+        assertThat(count("formal_exam_certificates")).isOne();
+        assertThat(sql.queryForList("""
+                SELECT BIN_TO_UUID(c.result_id) FROM formal_exam_certificates c
+                JOIN attempt_result_release r ON r.id=c.release_id AND r.result_id=c.result_id
+                """, String.class))
+                .containsExactly(winner.id().toString());
     }
 
     @Test void formalPersonalLimitAndCooldownFollowTheAssignmentWhileEachAttemptKeepsItsVersion() {
@@ -5185,8 +5373,36 @@ class AttemptStartMySqlIntegrationTest {
         return participant;
     }
 
+    @Test
+    void draftBanksCommitOnceAndLoadTheQuizOnceRegardlessOfSize() {
+        for (int size : List.of(5, 40)) {
+            quizId = newQuiz();
+            var commits = new AtomicInteger();
+            observer().reset();
+            observer().afterCommit = connection -> commits.incrementAndGet();
+            List<UUID> ids;
+            try {
+                ids = mixedDrafts(size);
+                assertThat(commits.get()).isOne();
+                assertThat(observer().selects.stream()
+                        .filter(statement -> statement.toLowerCase(Locale.ROOT).contains(" from quizzes "))).hasSize(1);
+            } finally {
+                observer().reset();
+            }
+            assertThat(ids).hasSize(size).doesNotHaveDuplicates();
+            var saved = questions.findBatchQuestions(quizId, ids).stream()
+                    .collect(java.util.stream.Collectors.toMap(Question::getId, question -> question));
+            assertThat(saved).hasSize(size);
+            for (int i = 0; i < ids.size(); i++) {
+                var question = saved.get(ids.get(i));
+                assertThat(question.getType()).isEqualTo(FAMILIES.get(i % FAMILIES.size()));
+                assertThat(question.getSourceOwnerId()).isEqualTo(ownerId);
+            }
+        }
+    }
+
     private UUID formalBooleanBank() {
-        var revision = publish(0, IntStream.range(0, 40).mapToObj(i -> draft(QuestionType.TRUE_FALSE)).toList());
+        var revision = publish(0, drafts(Collections.nCopies(40, QuestionType.TRUE_FALSE)));
         binding.bind(quizId, revision);
         return revision;
     }
@@ -5445,7 +5661,7 @@ class AttemptStartMySqlIntegrationTest {
     }
 
     private UUID formalBank() {
-        var bank = IntStream.range(0, 40).mapToObj(i -> draft(FAMILIES.get(i % FAMILIES.size()))).toList();
+        var bank = mixedDrafts(40);
         var revision = publish(0, bank);
         binding.bind(quizId, revision);
         return revision;
@@ -5898,7 +6114,7 @@ class AttemptStartMySqlIntegrationTest {
         List<Integer> replayReads = new ArrayList<>();
         for (int size : List.of(5, 10, 20)) {
             quizId = newQuiz();
-            var ids = IntStream.range(0, size).mapToObj(i -> draft(FAMILIES.get(i % FAMILIES.size()))).toList();
+            var ids = mixedDrafts(size);
             UUID revision = publish(0, ids); binding.bind(quizId, revision);
             var command = command(revision, AnswerOrder.AUTHORED, "measure-" + size);
             observer().selects.clear();
@@ -5915,7 +6131,7 @@ class AttemptStartMySqlIntegrationTest {
     }
     @ParameterizedTest @CsvSource({"2,false", "2,true"})
     void freshPublicationIsVisibleToStartInsideExistingSnapshot(int isolation, boolean rollback) throws Exception {
-        var questions = FAMILIES.stream().map(this::draft).toList();
+        var questions = drafts(FAMILIES);
         UUID oldRevision = publish(0, questions); binding.bind(quizId, oldRevision);
         var pool = Executors.newSingleThreadExecutor();
         var outer = new TransactionTemplate(manager); outer.setIsolationLevel(isolation);
@@ -6141,22 +6357,22 @@ class AttemptStartMySqlIntegrationTest {
     }
 
     private UUID draft(QuestionType type) {
-        return draft(type, null);
+        return drafts(List.of(type)).get(0);
     }
 
-    private UUID draft(QuestionType type, Integer grade) {
-        return tx.execute(s -> {
-            var q = new Question(); q.setType(type); q.setDifficulty(Difficulty.EASY); q.setQuestionText("Frozen " + type);
-            if (grade != null) q.recordDifficulty(new uk.gegc.quizmaker.features.question.domain.model.DifficultyLevel(
-                    uk.gegc.quizmaker.features.question.domain.model.DifficultyLevel.V1, grade));
-            var content = (ObjectNode) QuestionContracts.example(type, QuestionContracts.View.AUTHOR);
-            if (type == QuestionType.FILL_GAP)
-                content.putArray("options").add("Paris").add("Rome").add("London").add("Berlin").add("Madrid").add("Lisbon").add("Vienna");
-            q.setContent(content.toString());
-            q.establishSourceOwner(ownerId); q.setQuizId(new ArrayList<>(List.of(quizzes.findById(quizId).orElseThrow())));
-            return questions.saveAndFlush(q).getId();
-        });
+    private List<UUID> mixedDrafts(int size) {
+        return drafts(IntStream.range(0, size).mapToObj(i -> FAMILIES.get(i % FAMILIES.size())).toList());
     }
+
+    private List<UUID> drafts(List<QuestionType> types) {
+        return drafts(types, index -> null);
+    }
+
+    private List<UUID> drafts(List<QuestionType> types, IntFunction<Integer> grades) {
+        return tx.execute(status -> new AttemptQuestionBank(questions, quizzes.findById(quizId).orElseThrow(), ownerId)
+                .save(types, null, grades));
+    }
+
     private UUID publish(long version, List<UUID> order) { return publications.publish(new Command(1, quizId, UUID.randomUUID(), version, order)).publication().revision().id(); }
     private UUID user(String name, boolean permission) {
         UUID id = tx.execute(s -> {
@@ -6183,7 +6399,7 @@ class AttemptStartMySqlIntegrationTest {
         });
     }
     private UUID prepared() {
-        var revision = publish(0, FAMILIES.stream().map(this::draft).toList());
+        var revision = publish(0, drafts(FAMILIES));
         binding.bind(quizId, revision);
         return revision;
     }
@@ -6260,7 +6476,7 @@ class AttemptStartMySqlIntegrationTest {
 
     @Test void topicQuotasUseOnlyPublishedIdsAndReplayAfterCatalogueChanges() throws Exception {
         grant(ownerId, "TAG_READ");
-        var bank = IntStream.range(0, 10).mapToObj(i -> draft(QuestionType.TRUE_FALSE, 2)).toList();
+        var bank = drafts(Collections.nCopies(10, QuestionType.TRUE_FALSE), index -> 2);
         var javaTopic = UUID.randomUUID();
         var spring = UUID.randomUUID();
         for (var topic : List.of(javaTopic, spring)) {
@@ -6471,7 +6687,7 @@ class AttemptStartMySqlIntegrationTest {
     }
 
     private UUID gradedBank() {
-        var bank = IntStream.range(0, 15).mapToObj(index -> draft(QuestionType.TRUE_FALSE, 2 + index / 5)).toList();
+        var bank = drafts(Collections.nCopies(15, QuestionType.TRUE_FALSE), index -> 2 + index / 5);
         var revision = publish(0, bank);
         binding.bind(quizId, revision);
         return revision;
@@ -6681,7 +6897,7 @@ class AttemptStartMySqlIntegrationTest {
         var counts = new ArrayList<Integer>();
         for (int size : List.of(5, 10, 20)) {
             quizId = newQuiz();
-            UUID revision = publish(0, IntStream.range(0, size).mapToObj(i -> draft(FAMILIES.get(i % 5))).toList()); binding.bind(quizId, revision);
+            UUID revision = publish(0, mixedDrafts(size)); binding.bind(quizId, revision);
             var command = selected(command(revision, AnswerOrder.AUTHORED, "selected-size-" + size), Configuration.randomCount(size / 2));
             observer().selects.clear(); var result = randomStarts().start(command); counts.add(observer().selects.size());
             assertThat(tx.execute(status -> formRepository.findSelection(ownerId, result.formId()).orElseThrow()).random().candidateCount()).isEqualTo(size);
@@ -7232,7 +7448,7 @@ class AttemptStartMySqlIntegrationTest {
         var selectCounts = new ArrayList<Integer>();
         for (int size : List.of(5, 10, 20)) {
             quizId = newQuiz();
-            var ids = IntStream.range(0, size).mapToObj(index -> draft(FAMILIES.get(index % FAMILIES.size()))).toList();
+            var ids = mixedDrafts(size);
             var revision = publish(0, ids);
             binding.bind(quizId, revision);
             var request = offlineCommand(starts.start(command(revision, AnswerOrder.AUTHORED, "download-rows-" + size)));
@@ -7832,7 +8048,7 @@ class AttemptStartMySqlIntegrationTest {
         var retryReads = new ArrayList<Integer>();
         for (int size : List.of(5, 10, 20)) {
             quizId = newQuiz();
-            var ids = IntStream.range(0, size).mapToObj(i -> draft(FAMILIES.get(i % FAMILIES.size()))).toList();
+            var ids = mixedDrafts(size);
             var revision = publish(0, ids);
             binding.bind(quizId, revision);
             var request = offlineCommand(starts.start(command(revision, AnswerOrder.AUTHORED, "offline-rows-" + size)));

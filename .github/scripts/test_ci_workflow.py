@@ -141,6 +141,19 @@ class CiWorkflowContractTest(unittest.TestCase):
         self.assertIn('docker inspect --type container --format \'{{.Image}}\' "$MYSQL_SERVICE_CONTAINER"', run)
         self.assertIn('--image "$mysql_image"', run)
 
+    def test_hybrid_storage_is_opt_in_and_only_for_isolated_mysql_workers(self):
+        selector = block(self.ci, "      context_mysql_storage:")
+        self.assertEqual("'disk'", value(selector, "default", 8))
+        self.assertEqual("['disk', 'hybrid']", value(selector, "options", 8))
+        prepare = block(self.ci, "      - name: Prepare isolated context databases")
+        self.assertEqual("env.CONTEXT_TEST_WORKERS != '0'", value(prepare, "if", 8))
+        self.assertEqual("inputs.context_mysql_storage || vars.CONTEXT_MYSQL_STORAGE || 'disk'",
+                         value(prepare, "CONTEXT_MYSQL_STORAGE", 10))
+        self.assertIn('--mysql-storage "$CONTEXT_MYSQL_STORAGE"', block(prepare, "        run: |"))
+        upgrade = block(self.ci, "      - name: Verify packaged Flyway upgrade and readiness")
+        self.assertNotIn("MYSQL_STORAGE", upgrade)
+        self.assertNotIn("--mysql-storage", upgrade)
+
     def test_mysql_preflight_runs_before_replacing_compose_and_environment(self):
         rollout = block(self.deploy, "      - name: Roll out CI-verified backend")
         script = block(rollout, "          script: |")

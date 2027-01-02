@@ -51,6 +51,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.receipt.CommandReceipt;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.QuestionSelection;
 import uk.gegc.quizmaker.features.auth.application.AuthSessionService;
 import uk.gegc.quizmaker.features.result.application.AutomaticResultService;
+import uk.gegc.quizmaker.features.result.domain.model.AutomaticResult;
 import uk.gegc.quizmaker.features.result.application.ImmediateResultReleaseService;
 import uk.gegc.quizmaker.features.learning.application.LearningHistorySelectionService;
 import uk.gegc.quizmaker.features.learning.application.impl.LearningActor;
@@ -179,6 +180,7 @@ class LearningConformanceMySqlIntegrationTest {
         @Override public int getOrder() { return 1000; }
 
         @Override public void afterTestClass(TestContext ignored) {
+            RELEASED_MISTAKE.set(null);
             admin().execute("DROP DATABASE IF EXISTS " + CATALOG);
         }
     }
@@ -231,6 +233,11 @@ class LearningConformanceMySqlIntegrationTest {
             sql.update("UPDATE learning_schedule_slot SET active_cycle_id=NULL,cycle_version=0");
             for (String table : LEARNING_TABLES) sql.update("DELETE FROM " + table);
         });
+        if (borrowedMistake != null) {
+            // Only return the fixture after the scenario's own finally blocks restored its committed facts.
+            verifyReleasedMistake(borrowedMistake);
+            RELEASED_MISTAKE.set(borrowedMistake);
+        }
     }
 
     @Test
@@ -1917,10 +1924,45 @@ class LearningConformanceMySqlIntegrationTest {
         assertThat(history(anna,source,Mode.INCORRECT_ONLY,20,null).items()).containsExactlyElementsOf(superseding.items());
     }
 
+    // Only the four reversible grade/result corruption tests share this catalog-local precondition.
+    // No tokens or open transactions are retained. Any one selector can build it from scratch.
+    private static final AtomicReference<ReleasedMistake> RELEASED_MISTAKE = new AtomicReference<>();
+    private ReleasedMistake borrowedMistake;
+
+    private record ReleasedMistake(UUID userId, String username, Source source, AutomaticResult result) {
+        Persona learner() { return new Persona(userId, username, null); }
+    }
+
+    private ReleasedMistake releasedMistake() {
+        var fixture = RELEASED_MISTAKE.getAndSet(null);
+        if (fixture == null) {
+            var learner = persona("history", "QUIZ_UPDATE", "ATTEMPT_READ", "ATTEMPT_CREATE");
+            var source = publishedQuiz(learner, "First");
+            var attempt = historyAttempt(learner, source, List.of(false), true);
+            var result = automaticResults.finalizeSubmission(historySubmissionId(attempt));
+            fixture = new ReleasedMistake(learner.id(), learner.name(), source, result);
+        }
+        verifyReleasedMistake(fixture);
+        borrowedMistake = fixture;
+        return fixture;
+    }
+
+    private void verifyReleasedMistake(ReleasedMistake fixture) {
+        var result = fixture.result();
+        assertThat(automaticResults.finalizeSubmission(result.submissionId())).isEqualTo(result);
+        assertThat(history(fixture.learner(), fixture.source(), Mode.INCORRECT_ONLY, 20, null).items())
+                .singleElement().satisfies(item -> {
+                    assertThat(item.evidence().attemptId()).isEqualTo(result.attemptId());
+                    assertThat(item.evidence().resultId()).isEqualTo(result.id());
+                });
+    }
+
     @Test
     void historyContradictoryGradesFailBeforeFilteringAndRecoverWithoutRepair() {
-        Persona anna=persona("history", "QUIZ_UPDATE", "ATTEMPT_READ", "ATTEMPT_CREATE");
-        Source source=publishedQuiz(anna,"First"); UUID attempt=historyAttempt(anna,source,List.of(false),true);
+        var fixture = releasedMistake();
+        Persona anna = fixture.learner();
+        Source source = fixture.source();
+        UUID attempt = fixture.result().attemptId();
         var baseline=history(anna,source,Mode.INCORRECT_ONLY,20,null);
         assertThat(baseline.items()).hasSize(1);
         UUID submission=historySubmissionId(attempt);
@@ -1990,8 +2032,10 @@ class LearningConformanceMySqlIntegrationTest {
 
     @Test
     void historyGradeContractsMustMatchQuestionRevisionBindings() {
-        Persona anna=persona("history", "QUIZ_UPDATE", "ATTEMPT_READ", "ATTEMPT_CREATE");
-        Source source=publishedQuiz(anna,"First"); UUID attempt=historyAttempt(anna,source,List.of(false),true);
+        var fixture = releasedMistake();
+        Persona anna = fixture.learner();
+        Source source = fixture.source();
+        UUID attempt = fixture.result().attemptId();
         var baseline=history(anna,source,Mode.INCORRECT_ONLY,20,null);
         assertThat(baseline.items()).hasSize(1);
         UUID result=baseline.items().get(0).evidence().resultId(); UUID submission=historySubmissionId(attempt);
@@ -2031,8 +2075,10 @@ class LearningConformanceMySqlIntegrationTest {
 
     @Test
     void historyContractIdentifiersCompareAllBytes() {
-        Persona anna=persona("history", "QUIZ_UPDATE", "ATTEMPT_READ", "ATTEMPT_CREATE");
-        Source source=publishedQuiz(anna,"First"); UUID attempt=historyAttempt(anna,source,List.of(false),true);
+        var fixture = releasedMistake();
+        Persona anna = fixture.learner();
+        Source source = fixture.source();
+        UUID attempt = fixture.result().attemptId();
         var baseline=history(anna,source,Mode.INCORRECT_ONLY,20,null); assertThat(baseline.items()).hasSize(1);
         UUID result=baseline.items().get(0).evidence().resultId(); UUID submission=historySubmissionId(attempt);
         var original=sql.queryForMap("SELECT * FROM attempt_automatic_grade WHERE result_id=UUID_TO_BIN(?)",result.toString());
@@ -2065,8 +2111,10 @@ class LearningConformanceMySqlIntegrationTest {
 
     @Test
     void historyResultThresholdMustMatchCapturedPolicy() {
-        Persona anna=persona("history", "QUIZ_UPDATE", "ATTEMPT_READ", "ATTEMPT_CREATE");
-        Source source=publishedQuiz(anna,"First"); UUID attempt=historyAttempt(anna,source,List.of(false),true);
+        var fixture = releasedMistake();
+        Persona anna = fixture.learner();
+        Source source = fixture.source();
+        UUID attempt = fixture.result().attemptId();
         var baseline=history(anna,source,Mode.INCORRECT_ONLY,20,null); assertThat(baseline.items()).hasSize(1);
         UUID result=baseline.items().get(0).evidence().resultId(); UUID submission=historySubmissionId(attempt);
         var original=automaticResults.finalizeSubmission(submission);
@@ -3016,13 +3064,31 @@ class LearningConformanceMySqlIntegrationTest {
     }
 
     private Map<String, Long> checksums(boolean learning) {
+        // Re-read the catalog and every checksum for each observation, including after failed commands.
+        var names = tables(learning);
+        assertThat(names).isNotEmpty().allMatch(name -> name.matches("[A-Za-z0-9_]+"));
         Map<String, Long> result = new TreeMap<>();
-        for (String table : tables(learning)) {
-            Map<String, Object> row = sql.queryForMap("CHECKSUM TABLE `" + table + "`");
-            Object checksum = row.get("Checksum");
-            result.put(table, checksum == null ? -1L : ((Number) checksum).longValue());
-        }
+        String prefix = CATALOG + ".";
+        sql.query("CHECKSUM TABLE `" + String.join("`,`", names) + "`", row -> {
+            String qualified = row.getString("Table");
+            assertThat(qualified).startsWith(prefix);
+            long checksum = row.getLong("Checksum");
+            assertThat(row.wasNull()).as("Checksum unavailable for %s", qualified).isFalse();
+            assertThat(result.put(qualified.substring(prefix.length()), checksum)).isNull();
+        });
+        assertThat(result.keySet()).containsExactlyInAnyOrderElementsOf(names);
         return result;
+    }
+
+    @Test
+    void groupedChecksumsMatchIndividualReadsForBothTableSets() {
+        for (boolean learning : List.of(false, true)) {
+            var grouped = checksums(learning);
+            for (String table : tables(learning)) {
+                var row = sql.queryForMap("CHECKSUM TABLE `" + table + "`");
+                assertThat(grouped.get(table)).as(table).isEqualTo(((Number) row.get("Checksum")).longValue());
+            }
+        }
     }
 
     private Map<String, Long> checksumsOutsideLearning() { return checksums(false); }

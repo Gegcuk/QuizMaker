@@ -29,6 +29,7 @@ import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcPolicySnapshotRep
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRevisionRepository;
 import uk.gegc.quizmaker.features.quiz.infra.repository.JdbcQuizRevisionRepository;
+import uk.gegc.quizmaker.shared.testing.MySqlFixtureCleanup;
 
 import java.sql.SQLException;
 import java.time.Instant;
@@ -48,6 +49,7 @@ class PolicySnapshotMySqlIntegrationTest {
     private static final String SNAPSHOT_HISTORY = "flyway_policy_snapshot_history";
     private static SnapshotDataSource source;
     private static JdbcTemplate sql;
+    private static MySqlFixtureCleanup cleanup;
     private static DataSourceTransactionManager transactions;
     private static QuizRevisionRepository revisions;
     private static List<Map<String, Object>> snapshotChecks;
@@ -58,10 +60,12 @@ class PolicySnapshotMySqlIntegrationTest {
     static void connect() {
         String port = System.getenv().getOrDefault("TEST_MYSQL_PORT", "3306");
         if (!port.matches("[0-9]{1,5}")) throw new IllegalArgumentException("Invalid test MySQL port");
-        source = new SnapshotDataSource(new DriverManagerDataSource("jdbc:mysql://127.0.0.1:" + port
-                + "/quizmaker_test_mysql?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC",
-                System.getenv().getOrDefault("SPRING_DATASOURCE_USERNAME", "bestuser"),
-                System.getenv().getOrDefault("SPRING_DATASOURCE_PASSWORD", "bestuser")));
+        String url = "jdbc:mysql://127.0.0.1:" + port
+                + "/quizmaker_test_mysql?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC";
+        String user = System.getenv().getOrDefault("SPRING_DATASOURCE_USERNAME", "bestuser");
+        String password = System.getenv().getOrDefault("SPRING_DATASOURCE_PASSWORD", "bestuser");
+        source = new SnapshotDataSource(new DriverManagerDataSource(url, user, password));
+        cleanup = new MySqlFixtureCleanup(url, user, password);
         sql = new JdbcTemplate(source);
         transactions = new DataSourceTransactionManager(source);
         revisions = proxy(new JdbcQuizRevisionRepository(new NamedParameterJdbcTemplate(source)), transactions);
@@ -94,11 +98,14 @@ class PolicySnapshotMySqlIntegrationTest {
 
     private static void resetData() {
         source.reset(); // Clear fault hooks before cleanup opens a connection or executes SQL.
-        for (String table : List.of("attempt_policy_snapshot", "quiz_revision_items", "question_option_revisions",
-                "quiz_revisions", "question_revisions")) {
-            sql.update("DELETE FROM " + table);
-        }
-        sql.update("UPDATE snapshot_legacy_fixture SET marker='legacy' WHERE id=1");
+        // Commit cleanup on one independent connection, children first, with FK checks enabled.
+        cleanup.execute(List.of(
+                "DELETE FROM attempt_policy_snapshot",
+                "DELETE FROM quiz_revision_items",
+                "DELETE FROM question_option_revisions",
+                "DELETE FROM quiz_revisions",
+                "DELETE FROM question_revisions",
+                "UPDATE snapshot_legacy_fixture SET marker='legacy' WHERE id=1"));
         assertThat(sql.queryForObject("SELECT marker FROM snapshot_legacy_fixture WHERE id=1", String.class)).isEqualTo("legacy");
         assertThat(checkConstraints())
                 .as("Corruption scenarios must restore every migrated CHECK constraint and its enforcement")
