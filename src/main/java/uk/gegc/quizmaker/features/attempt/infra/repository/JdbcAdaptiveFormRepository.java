@@ -6,11 +6,13 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import uk.gegc.quizmaker.features.attempt.domain.model.selection.AdaptiveHistory;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AdaptiveFormRepository;
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.PublicationException;
 import uk.gegc.quizmaker.shared.util.PrivateSqlText;
 
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 @Repository
@@ -19,7 +21,7 @@ public class JdbcAdaptiveFormRepository implements AdaptiveFormRepository {
     private final JdbcTemplate sql;
     public JdbcAdaptiveFormRepository(JdbcTemplate sql) { this.sql = sql; }
 
-    @Override public void create(UUID formId, UUID revisionId, UUID configurationId) {
+    @Override public void create(UUID formId, UUID revisionId, UUID configurationId, Set<UUID> excludedAtStart) {
         var form = PrivateSqlText.of(formId.toString());
         var revision = PrivateSqlText.of(revisionId.toString());
         try {
@@ -32,6 +34,12 @@ public class JdbcAdaptiveFormRepository implements AdaptiveFormRepository {
                     INSERT INTO attempt_adaptive_configurations(form_id,quiz_revision_id,configuration_id)
                     VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?))
                     """, form, revision, PrivateSqlText.of(configurationId.toString()));
+            var sorted = excludedAtStart.stream().sorted().toList();
+            sql.update("""
+                    INSERT INTO attempt_adaptive_admission(form_id,excluded_at_start,head_digest)
+                    VALUES(UUID_TO_BIN(?),?,UNHEX(?))
+                    """, form, PrivateSqlText.of(AdaptiveHistory.encode(sorted)),
+                    PrivateSqlText.of(AdaptiveHistory.initial(formId, revisionId, configurationId, sorted)));
         } catch (DuplicateKeyException conflict) {
             throw new PublicationException(PublicationException.Reason.COMMAND_CONFLICT);
         } catch (DataAccessException failure) { throw PublicationException.persistenceUnavailable(failure); }

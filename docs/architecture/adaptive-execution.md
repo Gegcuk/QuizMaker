@@ -142,11 +142,11 @@ hash, missing required evidence and unknown versions fail closed.
 `READ_COMMITTED` transaction. The owner authorizes the subject and locks the
 applicable allowance and eligibility evidence. The service checks the current
 quiz publication and exact question contracts, reruns coverage with the locked
-exclusions, then writes an empty progressive form and its binding atomically.
-Missing dynamic evidence is an error. Propagate failure to roll back the whole
-start. For replay or historical reads use the committed form's binding, even after
-republishing. A participant start, first append, grading and technical cancellation
-still require the consumers in the delivery table.
+exclusions, then writes an empty progressive form, its binding and the exact
+exclusions atomically. Missing dynamic evidence is an error. Propagate failure
+to roll back the whole start. For replay or historical reads use the committed
+form's binding, even after republishing. #1149 still needs to connect participant
+start to the first decision.
 
 ### Deterministic mastery selection (#569)
 
@@ -176,7 +176,39 @@ rules. It rejects a mismatched path or answers after the first stop. A fresh
 decision returns one selection, a normal stop or `NoEligibleItem`. The last
 blocks progress and grants no submission or cancellation. Keep the evidence
 private. This calculation cannot recover a committed command or authorize
-delivery. #571 owns the writer and must replay its saved result.
+delivery.
+
+### Persisting a decision (#571)
+
+[AdaptiveDecisionService](../../src/main/java/uk/gegc/quizmaker/features/attempt/application/AdaptiveDecisionService.java)
+joins the start or answer transaction. The caller must establish the subject,
+lifecycle, policy, form and trace stream before the first decision. The writer
+checks the current authenticated subject and locks the attempt. Exactly one
+`Authority` from #1149 must verify the current grant and lock the admission
+binding through commit, including on replay. Without that integration the
+writer denies access. There is no participant endpoint or offline command.
+
+For example, Ivan starts with Q1 excluded from Q1–Q21. He gets Q2. Even if
+Q1 becomes eligible while he answers, the next decision uses the original
+set and appends Q3. Retrying after a restart returns the same decision and
+form version 2 without selecting again. An explicitly empty set is valid.
+Missing or inconsistent admission evidence blocks progress.
+
+V239 adds `attempt_adaptive_admission` for the sorted exclusion set, decision
+count and latest digest. Each insert in `attempt_adaptive_decision` doubles
+as the decision receipt. Its input fingerprint links the previous output to
+the attempt, subject, policy, bound configuration, command, expected versions
+and accepted response reference. Its output records the appended occurrence
+and grade choices or a stop reason, plus the protected `ADAPTIVE_DECIDED`
+event reference. Verify the chain against the form, accepted IDs, trace and
+admission head before reuse. Replay needs no scoring or strategy evaluation.
+Only v1 selection is wired. A test strategy exercises storage and recovery
+of a v2 score stop after one answer.
+
+Apply V239 before using these writers. Leave old forms without admission
+evidence and retain the original references under #664. Trace retention is
+separate. Missing evidence cannot authorize a replacement decision. After
+new writes, preserve the rows and recover with a forward fix.
 
 ### One decision, one delivery
 
@@ -308,7 +340,7 @@ must exercise the production call chain without supplying the missing calls.
 | --- | --- |
 | [#693](https://github.com/Gegcuk/QuizMaker/issues/693) · revision configuration | ADAPTIVE-01–04. Prove bounded coverage for every supported continuation. Test publication rollback, canonical replay, stale preview and validation with changed eligibility inputs. [Author preview](https://github.com/Gegcuk/QuizMaker-Frontend/issues/211) consumes only static coverage. |
 | [#569](https://github.com/Gegcuk/QuizMaker/issues/569) · pure strategy | ADAPTIVE-02, 03, 06. [Strategy tests](../testing-guide.md#adaptive-mastery-selection-569) cover immutable inputs, order-independent ties, duplicate and unknown input rejection, threshold and hard limit. |
-| [#571](https://github.com/Gegcuk/QuizMaker/issues/571) · decision writer | ADAPTIVE-04–06. Use [append tests](../../src/test/java/uk/gegc/quizmaker/features/attempt/form/ProgressiveFormAppendPlannerTest.java) for identity checks. Prove reached-write rollback, independent forms, one concurrent winner, lost acknowledgement and restart with fresh MySQL reads. |
+| [#571](https://github.com/Gegcuk/QuizMaker/issues/571) · decision writer | ADAPTIVE-04–06. [MySQL writer tests](../testing-guide.md#adaptive-decision-persistence-571) cover admission evidence, append and stop, concurrent commands, rollback, lost acknowledgement and recovery. |
 | [#645](https://github.com/Gegcuk/QuizMaker/issues/645) · participant delivery | ADAPTIVE-05, 06. Exercise concurrent next commands, revoked replay, stop, denial and positive controls through MVC and grouped schemas. Inspect nested payloads and errors for leaks. |
 | [#1149](https://github.com/Gegcuk/QuizMaker/issues/1149) · attempt integration | ADAPTIVE-04–06. Connect the real start, response, progress, completion and release paths. Prove admission races, replay and rollback at the command boundaries. |
 | [#694](https://github.com/Gegcuk/QuizMaker/issues/694) · conformance and controlled activation | Repeat ADAPTIVE-01–06 across real publication, start, selection, commit, delivery, review and recovery. Verify web/native compatibility, bounded multi-parent SQL where applicable, activation and rollback. |
@@ -341,9 +373,9 @@ the strategy. Reject missing or ambiguous bindings and preserve Branching.
    [#543 response acceptance](policy-driven-quiz-execution.md#dark-single-response-acceptance-543)
    to #571. When Ivan answers item one, verify that it was delivered to him.
    On the [fresh response path](../../src/main/java/uk/gegc/quizmaker/features/attempt/application/impl/ResponseAcceptanceServiceImpl.java),
-   derive correctness from the immutable accepted response and captured scoring
-   contract. Pass that evidence and the locked versions to #571, which calls
-   #569 and persists the selection for item two. Repeat for each fresh answer
+   pass the saved response ID and locked versions to #571. The writer derives
+   correctness from the accepted responses and captured scoring contracts,
+   calls #569 and persists the selection for item two. Repeat for each fresh answer
    until #571 records a stop. An exact response retry returns the saved
    acknowledgement without invoking the strategy.
    Use the [command transaction](policy-driven-quiz-execution.md#v2-transaction-ownership-and-composition-905)
@@ -412,6 +444,13 @@ A proof budget failure is distinct from inadequate stock. For repeated
 storage failures, check migration state and database availability before
 retrying. There is no asynchronous author queue or delivery lag in this
 boundary. Treat the command receipt as protected evidence.
+
+For decisions, `attempt.adaptive.decision` records latency and counts by
+strategy version and outcome. A provisional result counts as decided, stopped
+or replayed only after commit. Investigate uncommitted outcomes using the
+original command identity. `attempt.adaptive.state.to.decision` measures time
+from the lifecycle update to a committed fresh decision. Delivery has its
+own clock and remains disabled.
 
 Keep Adaptive disabled until #694 proves the supported configuration across
 all readers and writers. Under partial deployment or rollback, stop new admissions

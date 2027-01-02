@@ -114,6 +114,7 @@ uk/gegc/quizmaker/features/attempt/subject/AttemptSubjectMySqlIntegrationTest.ja
 uk/gegc/quizmaker/features/attempt/subject/AttemptSubjectSchemaMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/attempt/subject/AuthenticatedSubjectResolverMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/attempt/subject/AuthenticatedSubjectResolverWiringTest.java
+uk/gegc/quizmaker/features/attempt/submission/AdaptiveDecisionMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/attempt/submission/AttemptSubmissionMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/attempt/submission/AutomaticResultMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/attempt/submission/BranchingAttemptMySqlIntegrationTest.java

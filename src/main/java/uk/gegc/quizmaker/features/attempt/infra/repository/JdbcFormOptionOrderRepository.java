@@ -62,6 +62,30 @@ public class JdbcFormOptionOrderRepository implements FormOptionOrderRepository 
         require(read(ownerId, List.of(form.id()), false).equals(List.of(order)), ORDER_CONFLICT);
     }
 
+    /** One locked progressive step. The caller must roll back on either failed version guard. */
+    static boolean append(NamedParameterJdbcTemplate jdbc, FixedForm prefix, FormOptionOrder order,
+                          FixedForm.Item item, FormOptionOrder.Item options) {
+        var items = new ArrayList<>(prefix.items());
+        items.add(item);
+        var orders = new ArrayList<>(order.items());
+        orders.add(options);
+        var fingerprint = FormFingerprint.compute(new FixedForm(prefix.id(), 1, prefix.quizRevisionId(), items),
+                new FormOptionOrder(prefix.id(), 1, order.policy(), orders));
+        var p = new MapSqlParameterSource("form", bytes(prefix.id())).addValue("revision", bytes(prefix.quizRevisionId()))
+                .addValue("item", bytes(item.id()))
+                .addValue("source", bytes(item.sourceItemId())).addValue("position", item.position()).addValue("hash", fingerprint.digest());
+        jdbc.update("""
+                INSERT INTO attempt_form_item(form_id,id,quiz_revision_id,source_item_id,position)
+                VALUES(:form,:item,:revision,:source,:position)
+                """, p);
+        JdbcFormOptionOrderRepository.writeItems(jdbc, prefix.id(), prefix.quizRevisionId(), List.of(options));
+        if (jdbc.update("UPDATE attempt_form SET item_count=item_count+1 WHERE id=:form AND item_count=:position", p) != 1) return false;
+        return jdbc.update("""
+                UPDATE attempt_form_option_order SET item_count=item_count+1,form_fingerprint=:hash
+                WHERE form_id=:form AND item_count=:position AND fingerprint_version=1
+                """, p) == 1;
+    }
+
     static void writeItems(NamedParameterJdbcTemplate jdbc, UUID formId, UUID revisionId, List<FormOptionOrder.Item> items) {
         var itemRows = new ArrayList<MapSqlParameterSource>();
         var optionRows = new ArrayList<MapSqlParameterSource>();

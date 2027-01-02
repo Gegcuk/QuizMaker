@@ -66,7 +66,7 @@ public class AdaptiveFormServiceImpl implements AdaptiveFormService {
         catch (PublicationException denial) { throw denial; }
         catch (RuntimeException unavailable) { throw new PublicationException(PERSISTENCE_UNAVAILABLE); }
         AdaptiveCoverage.evaluate(revision, binding.configuration(), excluded).requireSufficient();
-        forms.create(newFormId, revisionId, configurationId);
+        forms.create(newFormId, revisionId, configurationId, excluded);
         return binding;
     }
 
