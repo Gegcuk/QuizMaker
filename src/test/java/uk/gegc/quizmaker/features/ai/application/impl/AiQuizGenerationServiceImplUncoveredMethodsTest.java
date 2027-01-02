@@ -168,6 +168,18 @@ class AiQuizGenerationServiceImplUncoveredMethodsTest {
     class GenerationReservationLeaseTrackingTests {
 
         @Test
+        void trackingReadFailureDoesNotAbortGenerationOrChangeTheReservation() {
+            UUID jobId = UUID.randomUUID();
+            when(jobRepository.findById(jobId)).thenThrow(new IllegalStateException("Tracking read failed"));
+
+            assertThatCode(() -> service.recordAiCallStarted(jobId)).doesNotThrowAnyException();
+
+            verify(jobRepository).findById(jobId);
+            verify(jobRepository, never()).save(any());
+            verifyNoInteractions(billingService);
+        }
+
+        @Test
         @DisplayName("Each AI call renews its active generation reservation while preserving the first-call timestamp")
         void eachAiCallRenewsActiveReservation_preservesFirstCallTimestamp() {
             UUID jobId = UUID.randomUUID();
