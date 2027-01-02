@@ -738,7 +738,7 @@ class FormalExamMySqlIntegrationTest extends AttemptStartFixture {
                 } finally { SecurityContextHolder.clearContext(); }
             });
             assertThat(gradeSnapshotRead.await(15, TimeUnit.SECONDS)).isTrue();
-            grades.finalizeSubmission(submission);
+            gradeSubmission(submission);
             gradeCommitted.countDown();
             contender.get(20, TimeUnit.SECONDS);
         } finally {
@@ -976,7 +976,7 @@ class FormalExamMySqlIntegrationTest extends AttemptStartFixture {
         assertThat(count("formal_exam_certificates")).isZero();
         assertThat(proof(command.publication(), null)).isEmpty();
         assertThat(proof(command.publication(), null)).isEmpty();
-        var next = grades.finalizeSubmission(submission);
+        var next = gradeSubmission(submission);
         assertThat(proof(command.publication(), null)).isEmpty();
         releaseFormalGrade(publication, next);
         var resultingProof = proof(command.publication(), null);
@@ -1189,7 +1189,7 @@ class FormalExamMySqlIntegrationTest extends AttemptStartFixture {
         authenticate(participant.name());
         var first = randomStarts().startFormalExam(command, true);
         // Cross-check the fixture's navigation shortcut against all twenty actual deliveries.
-        var predecessor = grades.finalizeSubmission(submitAnswers(first, 16, true));
+        var predecessor = gradeSubmission(submitAnswers(first, 16, true));
         clock.at(clock.instant().plusSeconds(30));
         var normal = randomStarts().startFormalExam(assignmentCommand(publication, "certificate-normal"), true);
         assertThat(sourceOccurrences(normal.formId())).containsExactlyElementsOf(sourceOccurrences(first.formId()));

@@ -18,6 +18,25 @@ def plugin(milliseconds, execution):
 
 
 class TestSummaryTest(unittest.TestCase):
+    def test_exam_steps_are_matched_to_complete_windows_and_bounded(self):
+        name = "uk.gegc.quizmaker.ExamTest"
+
+        def report(fields, count=2, separate=False):
+            return summarize([plugin(1, "tests-context"), f"[exam-steps] {name} {count} {fields}",
+                              plugin(2, "tests-context-exclusive") if separate else "",
+                              f"[test-phases] {name} 2 10 3000 20 1200",
+                              log_line(3100, f"Tests run: 2, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 3.0 s -- in {name}"),
+                              log_line(3200, "BUILD FAILURE")])
+
+        fields = "bank=1/90 answer=20/900 navigation=19/300 grading=1/11 restore=1/240"
+        result = report(fields)
+        self.assertIn("| 1 / 0.090 | 20 / 0.900 | 19 / 0.300 | — | 1 / 0.011 | — | 1 / 0.240 |", result)
+        self.assertIn("**FAILURE**", result)
+        self.assertNotIn("Formal exam operations", report(fields, count=1))
+        self.assertNotIn("Formal exam operations", report(fields, separate=True))
+        for invalid in ("private=1/1", "bank=1/1", "token", "restore=12345678/1", "submission=0/1"):
+            self.assertNotIn("Formal exam operations", report(fields + " " + invalid))
+
     def test_phases_match_the_same_execution_and_only_allow_bounded_numeric_fields(self):
         name = "uk.gegc.quizmaker.ExampleTest"
         lines = [plugin(1, "tests-context"),

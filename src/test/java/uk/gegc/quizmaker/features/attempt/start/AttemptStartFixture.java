@@ -2,6 +2,7 @@ package uk.gegc.quizmaker.features.attempt.start;
 
 import org.junit.jupiter.api.extension.RegisterExtension;
 import uk.gegc.quizmaker.shared.testing.DatabaseTestTiming;
+import uk.gegc.quizmaker.shared.testing.DatabaseTestTiming.ExamStep;
 import uk.gegc.quizmaker.features.attempt.support.AttemptQuestionBank;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -633,7 +634,11 @@ abstract class AttemptStartFixture {
     }
 
     uk.gegc.quizmaker.features.result.domain.model.AutomaticResult gradeFormal(AttemptStartService.Result start, int correct) {
-        return grades.finalizeSubmission(submitFormal(start, correct));
+        return gradeSubmission(submitFormal(start, correct));
+    }
+
+    uk.gegc.quizmaker.features.result.domain.model.AutomaticResult gradeSubmission(UUID submission) {
+        return phases.measure(ExamStep.GRADING, () -> grades.finalizeSubmission(submission));
     }
 
     UUID submitFormal(AttemptStartService.Result start, int correct) {
@@ -652,21 +657,23 @@ abstract class AttemptStartFixture {
                 assertThat(view.form().items()).hasSize(1);
                 assertThat(view.form().items().get(0).id()).isEqualTo(cursor.currentFormItemId());
             }
-            var accepted = responseAcceptance.accept(new ResponseAcceptanceService.Command(start.attemptId(), cursor.currentFormItemId(),
+            var answer = new ResponseAcceptanceService.Command(start.attemptId(), cursor.currentFormItemId(),
                     version, CommandReceipt.Key.from(UUID.randomUUID().toString()), QuestionType.TRUE_FALSE,
-                    JSON.createObjectNode().put("answer", item < correct)));
+                    JSON.createObjectNode().put("answer", item < correct));
+            var accepted = phases.measure(ExamStep.ANSWER, () -> responseAcceptance.accept(answer));
             version = accepted.stateVersion();
             if (item < 19) {
                 // The real navigation command already returns the next item and both versions.
-                var next = navigation.next(new NavigationService.NextCommand(start.attemptId(), version,
-                        cursor.version(), CommandReceipt.Key.from(UUID.randomUUID().toString()), null));
+                var move = new NavigationService.NextCommand(start.attemptId(), version,
+                        cursor.version(), CommandReceipt.Key.from(UUID.randomUUID().toString()), null);
+                var next = phases.measure(ExamStep.NAVIGATION, () -> navigation.next(move));
                 version = next.stateVersion();
                 cursor = next.cursor();
             }
         }
-        var submission = submissions.submit(new AttemptSubmissionService.Command(start.attemptId(), version, true,
-                CommandReceipt.Key.from(UUID.randomUUID().toString())));
-        return submission.submissionId();
+        var submit = new AttemptSubmissionService.Command(start.attemptId(), version, true,
+                CommandReceipt.Key.from(UUID.randomUUID().toString()));
+        return phases.measure(ExamStep.SUBMISSION, () -> submissions.submit(submit)).submissionId();
     }
 
     void releaseFormalGrade(AssignmentPublication.Result publication,
@@ -709,9 +716,11 @@ abstract class AttemptStartFixture {
     }
 
     UUID formalBooleanBank() {
-        var revision = publish(0, drafts(Collections.nCopies(40, QuestionType.TRUE_FALSE)));
-        binding.bind(quizId, revision);
-        return revision;
+        return phases.measure(ExamStep.BANK, () -> {
+            var revision = publish(0, drafts(Collections.nCopies(40, QuestionType.TRUE_FALSE)));
+            binding.bind(quizId, revision);
+            return revision;
+        });
     }
 
     static Instant formalClose() { return StartClock.INITIAL.plusSeconds(7 * 3_600L); }
