@@ -14,6 +14,7 @@ import org.springframework.transaction.*;
 import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
 import org.springframework.transaction.interceptor.TransactionInterceptor;
 import org.springframework.transaction.support.TransactionTemplate;
+import uk.gegc.quizmaker.shared.testing.MySqlFixtureCleanup;
 import uk.gegc.quizmaker.features.attempt.application.*;
 import uk.gegc.quizmaker.features.attempt.application.impl.FormOptionOrderServiceImpl;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.*;
@@ -48,6 +49,7 @@ class FormOptionOrderMySqlIntegrationTest {
             "quiz_revision_items","question_option_revisions","quiz_revisions","question_revisions");
     private static FormDataSource source;
     private static JdbcTemplate sql;
+    private static MySqlFixtureCleanup cleanupBatch;
     private static DataSourceTransactionManager manager;
     private static QuizRevisionRepository revisions;
     private SimpleMeterRegistry metrics;
@@ -79,10 +81,12 @@ class FormOptionOrderMySqlIntegrationTest {
     static void connect() {
         String port=System.getenv().getOrDefault("TEST_MYSQL_PORT","3306");
         if(!port.matches("[0-9]{1,5}")) throw new IllegalArgumentException("Invalid test MySQL port");
-        source=new FormDataSource(new DriverManagerDataSource("jdbc:mysql://127.0.0.1:"+port
+        var database = new DriverManagerDataSource("jdbc:mysql://127.0.0.1:"+port
                 +"/quizmaker_test_mysql?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC",
                 System.getenv().getOrDefault("SPRING_DATASOURCE_USERNAME","bestuser"),
-                System.getenv().getOrDefault("SPRING_DATASOURCE_PASSWORD","bestuser")));
+                System.getenv().getOrDefault("SPRING_DATASOURCE_PASSWORD","bestuser"));
+        source = new FormDataSource(database);
+        cleanupBatch = new MySqlFixtureCleanup(database);
         sql=new JdbcTemplate(source); manager=new DataSourceTransactionManager(source);
         revisions=proxy(new JdbcQuizRevisionRepository(new NamedParameterJdbcTemplate(source)));
         dropSchema();
@@ -119,7 +123,11 @@ class FormOptionOrderMySqlIntegrationTest {
     void cleanup() { reset(); if (metrics != null) metrics.close(); }
     private static void reset() {
         source.reset();
-        for(String table:TABLES) if (!table.equals("attempt_policy_snapshot")) sql.update("DELETE FROM "+table);
+        var statements = new ArrayList<String>();
+        for (String table : TABLES) {
+            if (!table.equals("attempt_policy_snapshot")) statements.add("DELETE FROM " + table);
+        }
+        cleanupBatch.execute(statements);
         source.reset();
     }
     @AfterAll

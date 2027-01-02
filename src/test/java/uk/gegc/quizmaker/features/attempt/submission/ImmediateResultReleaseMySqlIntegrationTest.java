@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.attempt.submission;
 
 import org.junit.jupiter.api.extension.RegisterExtension;
+import uk.gegc.quizmaker.shared.testing.FixturePermissions;
 import uk.gegc.quizmaker.shared.testing.DatabaseTestTiming;
 import uk.gegc.quizmaker.shared.testing.MySqlFixtureCleanup;
 import uk.gegc.quizmaker.features.result.application.ResultNoticeRestoreControl;
@@ -408,19 +409,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
                 retainedTables.addAll(List.of("manual_release_test_grants", "attempt_manual_release_receipt",
                         "attempt_assignment_start_binding", "assignment_versions", "assignments"));
             }
-            sql.execute((org.springframework.jdbc.core.ConnectionCallback<Void>) connection -> {
-                try (var statement = connection.createStatement()) {
-                    statement.execute("SET SESSION FOREIGN_KEY_CHECKS=0");
-                    try {
-                        for (String table : retainedTables) {
-                            statement.execute("TRUNCATE TABLE " + table);
-                        }
-                    } finally {
-                        statement.execute("SET SESSION FOREIGN_KEY_CHECKS=1");
-                    }
-                    return null;
-                }
-            });
+            MySqlFixtureCleanup.truncatePopulated(sql, retainedTables);
         }
         var statements = new ArrayList<String>();
         TARGET_TABLES.forEach(table -> statements.add("DELETE FROM " + table));
@@ -7261,7 +7250,7 @@ class ImmediateResultReleaseMySqlIntegrationTest {
         tx.executeWithoutResult(s -> {
             String role = "acceptance-" + UUID.randomUUID();
             sql.update("INSERT INTO roles(role_name,is_default) VALUES (?,FALSE)", role);
-            for (String name : names) assertThat(sql.update("INSERT INTO role_permissions(role_id,permission_id) SELECT r.role_id,p.permission_id FROM roles r CROSS JOIN permissions p WHERE r.role_name=? AND p.permission_name=?", role, name)).isEqualTo(1);
+            FixturePermissions.insert(sql, role, names);
             sql.update("INSERT INTO user_roles(user_id,role_id) SELECT UUID_TO_BIN(?),role_id FROM roles WHERE role_name=?", userId.toString(), role);
         });
     }

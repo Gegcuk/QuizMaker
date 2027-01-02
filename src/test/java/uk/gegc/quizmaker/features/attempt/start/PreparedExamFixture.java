@@ -6,6 +6,7 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import uk.gegc.quizmaker.shared.testing.DatabaseTestTiming.ExamStep;
 
 import java.time.Instant;
+import java.util.Map;
 import java.util.UUID;
 import java.util.function.Supplier;
 
@@ -13,6 +14,13 @@ import java.util.function.Supplier;
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 abstract class PreparedExamFixture extends AttemptStartFixture {
     private int nextSlot;
+    private Map<String, String> columns;
+
+    private ExamRows capture() {
+        // Only the seed tables vary. The source tables stay fixed throughout this suite's catalog lifetime.
+        if (columns == null) columns = ExamRows.insertableColumns(sql);
+        return new ExamRows(sql, nextSlot++, columns);
+    }
 
     // Each instance binds one immutable scenario to one builder. No dependence on method order.
     final class Prepared<T> {
@@ -39,7 +47,7 @@ abstract class PreparedExamFixture extends AttemptStartFixture {
                     var authentication = SecurityContextHolder.getContext().getAuthentication();
                     actor = authentication == null ? null : authentication.getName();
                     // Publish the snapshot only after the entire capture succeeds.
-                    rows = phases.measure(ExamStep.CAPTURE, () -> new ExamRows(sql, nextSlot++));
+                    rows = phases.measure(ExamStep.CAPTURE, PreparedExamFixture.this::capture);
                 } else {
                     restoreRows();
                     username = author;

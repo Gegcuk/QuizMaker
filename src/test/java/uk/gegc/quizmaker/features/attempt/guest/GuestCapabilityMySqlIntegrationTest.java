@@ -34,6 +34,7 @@ import org.springframework.transaction.annotation.AnnotationTransactionAttribute
 import org.springframework.transaction.interceptor.TransactionInterceptor;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import uk.gegc.quizmaker.shared.testing.MySqlFixtureCleanup;
 import uk.gegc.quizmaker.features.attempt.api.GuestCapabilityExchangeController;
 import uk.gegc.quizmaker.features.attempt.application.AttemptSubjectService;
 import uk.gegc.quizmaker.features.attempt.application.AuthenticatedSubjectResolver;
@@ -87,6 +88,7 @@ class GuestCapabilityMySqlIntegrationTest {
     private static String schema;
     private static JdbcTemplate admin;
     private static JdbcTemplate sql;
+    private static MySqlFixtureCleanup cleanupBatch;
     private static DataSourceTransactionManager manager;
     private final TestClock clock = new TestClock();
     private final SimpleMeterRegistry metrics = new SimpleMeterRegistry();
@@ -106,6 +108,7 @@ class GuestCapabilityMySqlIntegrationTest {
         admin.execute("CREATE DATABASE " + schema);
         var dataSource = new DriverManagerDataSource(base + schema + options, user, password);
         sql = new JdbcTemplate(dataSource);
+        cleanupBatch = new MySqlFixtureCleanup(dataSource);
         manager = new DataSourceTransactionManager(dataSource);
         // Preserve a representative pre-migration legacy source and a durable caller effect.
         sql.execute("""
@@ -199,12 +202,17 @@ class GuestCapabilityMySqlIntegrationTest {
 
     @AfterEach void reset() {
         if (sql != null) {
-            sql.execute("DROP TRIGGER IF EXISTS reject_exchange");
-            sql.execute("DROP TRIGGER IF EXISTS reject_guest_subject");
-            for (var table : new String[]{"attempt_participant_subject", "users", "guest_access_capabilities",
-                    "guest_entry_capabilities", "guest_security_event", "caller_effect", "share_links", "auth_rate_limits"}) {
-                sql.update("DELETE FROM " + table);
-            }
+            sql.execute((org.springframework.jdbc.core.ConnectionCallback<Void>) connection -> {
+                try (var ddl = connection.createStatement()) {
+                    ddl.execute("DROP TRIGGER IF EXISTS reject_exchange");
+                    ddl.execute("DROP TRIGGER IF EXISTS reject_guest_subject");
+                }
+                return null;
+            });
+            cleanupBatch.execute(java.util.List.of("DELETE FROM attempt_participant_subject", "DELETE FROM users",
+                    "DELETE FROM guest_access_capabilities", "DELETE FROM guest_entry_capabilities",
+                    "DELETE FROM guest_security_event", "DELETE FROM caller_effect", "DELETE FROM share_links",
+                    "DELETE FROM auth_rate_limits"));
         }
         metrics.close();
     }
