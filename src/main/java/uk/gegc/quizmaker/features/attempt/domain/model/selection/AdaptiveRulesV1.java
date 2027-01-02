@@ -22,11 +22,8 @@ public final class AdaptiveRulesV1 implements AdaptiveStrategy {
         var answers = input.accepted();
         require(answers.size() <= AdaptiveStrategyConfig.MAX, INVALID_INPUT);
 
-        var excluded = new HashSet<>(config.excludedQuestionRevisionIds());
-        excluded.addAll(input.excludedAtStart());
+        var excluded = exclusions(input);
         var candidates = input.bank().candidates();
-        validateSupply(candidates, excluded);
-
         var responses = new HashSet<UUID>();
         Requirement rule = config.first();
         SelectionReason reason = SelectionReason.FIRST;
@@ -51,7 +48,36 @@ public final class AdaptiveRulesV1 implements AdaptiveStrategy {
             reason = answer.correct() ? SelectionReason.AFTER_CORRECT : SelectionReason.AFTER_INCORRECT;
         }
 
-        var selected = choose(candidates, excluded, rule);
+        return next(input, excluded, rule, reason);
+    }
+
+    /** Check only the proposed suffix using the same ordering, exclusions and reserve priorities. */
+    public static boolean matchesSelection(Input input, Selected proposed) {
+        var config = input.configuration();
+        require(config.version() == 1, UNSUPPORTED_STRATEGY_VERSION);
+        var excluded = exclusions(input);
+        var answers = input.accepted();
+        if (answers.isEmpty()) return proposed.equals(next(input, excluded, config.first(), SelectionReason.FIRST));
+        var used = new HashSet<UUID>();
+        for (var answer : answers) used.add(answer.sourceItemId());
+        for (var candidate : input.bank().candidates()) {
+            if (used.remove(candidate.sourceItemId())) excluded.add(candidate.questionRevisionId());
+        }
+        if (!used.isEmpty()) return false;
+        boolean correct = answers.get(answers.size() - 1).correct();
+        return proposed.equals(next(input, excluded, correct ? config.afterCorrect() : config.afterIncorrect(),
+                correct ? SelectionReason.AFTER_CORRECT : SelectionReason.AFTER_INCORRECT));
+    }
+
+    private static Set<UUID> exclusions(Input input) {
+        var excluded = new HashSet<>(input.configuration().excludedQuestionRevisionIds());
+        excluded.addAll(input.excludedAtStart());
+        validateSupply(input.bank().candidates(), excluded);
+        return excluded;
+    }
+
+    private static Decision next(Input input, Set<UUID> excluded, Requirement rule, SelectionReason reason) {
+        var selected = choose(input.bank().candidates(), excluded, rule);
         if (selected == null) return new NoEligibleItem(evidence(input));
         return new Selected(evidence(input), selected.sourceItemId(), reason,
                 rule.difficulty(), selected.difficulty().grade());

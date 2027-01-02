@@ -609,14 +609,22 @@ The fixture uses real subject, permission, response, form and trace storage.
   SELECT counts for fresh appends after 1, 4 and 19 answers. A v2 fixture
   stops at the score threshold after one answer. Recover it with v1 installed
   and verify the original version, fingerprint, reason and unchanged form.
+- Keep the response ID and change a prior miss to a hit. Verify refusal before
+  the strategy can turn three correct out of five into mastery. Restore the
+  answer and expect item six. Change only normalized bytes or the response
+  contract version and check replay denial. Reject a skipped v1 tie winner,
+  a lower priority reserve and a v2 score stop after a miss worth zero.
 - Race identical and competing commands. Observe the blocked writer, check
   visibility from a separate connection and advance an independent form.
   Verify current access, stale versions, changed inputs and damaged history.
-- Inject failures after writing the item, option order, trace, decision and
-  admission head. Roll back the first decision with admission and a later
-  decision with its answer. Lose the acknowledgement on both sides of commit.
-  Check the stored path and trace before retry,
-  then reconcile the original command. Check redaction of failures and logs.
+- Fail the first option order insert with transaction TRACE enabled. Verify
+  that the repository interceptor logs no driver diagnostics, rollback leaves
+  no order and retry commits once. Inject failures after writing the item,
+  updated order, trace, decision and admission head. Roll back the first
+  decision with admission and a later decision with its answer. Simulate
+  lost acknowledgements on both sides of commit.
+  Check the stored path and trace before retry, then reconcile the original
+  command. Check redaction of failures and logs.
   ADAPTIVE-05 blocks an invalid selection or shortage without issuing a grade,
   stop or cancellation. See the [integration boundary](architecture/adaptive-execution.md#adaptive-attempt-integration).
 

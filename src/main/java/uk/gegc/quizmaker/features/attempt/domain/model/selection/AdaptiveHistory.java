@@ -12,9 +12,8 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.selection.Adaptive
 import static uk.gegc.quizmaker.features.attempt.domain.model.selection.AdaptiveDecisionException.require;
 
 /**
- * Protected, versioned metadata only. Each accepted ID resolves to one immutable answer and
- * contract. The input covers the preceding output and thus the ordered prefix, without copying
- * answers, candidates or correctness. The separate head also detects a missing final stop.
+ * The input binds the preceding output and the exact accepted response and contracts.
+ * Keep only the chained fingerprint on disk. The head also detects a missing final stop.
  */
 public record AdaptiveHistory(List<UUID> exclusions, int count, String head, List<Step> steps) {
     public AdaptiveHistory {
@@ -28,8 +27,18 @@ public record AdaptiveHistory(List<UUID> exclusions, int count, String head, Lis
         @Override public String toString() { return "AdaptiveScope[redacted]"; }
     }
 
-    public record Step(UUID decision, long state, int position, UUID response, String input, UUID item,
+    /** Recomputed from the accepted row, including on replay. Never expose the digest alone. */
+    public record ResponseRef(UUID id, String fingerprint) {
+        public ResponseRef {
+            require(id != null && fingerprint != null && fingerprint.length() == 64, CORRUPT);
+        }
+        @Override public String toString() { return "AdaptiveResponseRef[redacted]"; }
+    }
+
+    public record Step(UUID decision, long state, int position, ResponseRef response, String input, UUID item,
                        UUID source, String reason, Integer requestedGrade, Integer selectedGrade, UUID trace) {
+        public UUID responseId() { return response == null ? null : response.id(); }
+
         public String digest() {
             return hash("adaptive-output/v1|" + input + "|" + item + "|" + source + "|" + reason
                     + "|" + requestedGrade + "|" + selectedGrade + "|" + trace);
@@ -45,10 +54,11 @@ public record AdaptiveHistory(List<UUID> exclusions, int count, String head, Lis
         return hash("adaptive-admission/v1|" + form + "|" + revision + "|" + configuration + "|" + encode(sorted));
     }
 
-    public static String input(String previous, Scope scope, UUID decision, long state, int position, UUID response) {
+    public static String input(String previous, Scope scope, UUID decision, long state, int position, ResponseRef response) {
+        require((position == 0) == (response == null), CORRUPT);
         return hash("adaptive-input/v1|" + previous + "|" + scope.attempt + "|" + scope.participant + "|"
                 + scope.policy + "|" + scope.strategy + "|" + scope.fingerprint + "|" + decision + "|"
-                + state + "|" + position + "|" + response);
+                + state + "|" + position + "|" + (response == null ? "null" : response.id() + "|" + response.fingerprint()));
     }
 
     public void verify(Scope scope, FixedForm form) {

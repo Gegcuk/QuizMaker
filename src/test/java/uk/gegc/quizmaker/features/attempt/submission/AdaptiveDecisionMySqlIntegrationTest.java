@@ -196,12 +196,15 @@ class AdaptiveDecisionMySqlIntegrationTest {
     }
 
     private BankData publish(boolean staged) {
+        return publish(staged, new AdaptiveStrategyConfig.Requirement(topic, 2, List.of()), Difficulty.EASY);
+    }
+
+    private BankData publish(boolean staged, AdaptiveStrategyConfig.Requirement rule, Difficulty first) {
         var items = IntStream.range(0,21).mapToObj(i -> new QuizRevision.Item(UUID.randomUUID(), i,
                 new QuestionRevision(UUID.randomUUID(), UUID.randomUUID(), 1, QuestionType.TRUE_FALSE,
-                        Difficulty.EASY, "Question " + i, "{\"answer\":true}", null, "private explanation",
-                        null, null, clock.instant(), List.of(), DifficultyLevel.fromLegacy(Difficulty.EASY), Set.of(topic)))).toList();
+                        i == 0 ? first : Difficulty.EASY, "Question " + i, "{\"answer\":true}", null, "private explanation",
+                        null, null, clock.instant(), List.of(), DifficultyLevel.fromLegacy(i == 0 ? first : Difficulty.EASY), Set.of(topic)))).toList();
         var revision = new QuizRevision(UUID.randomUUID(), quizId, ownerId, 1, "Adaptive", "Synthetic", clock.instant(), items);
-        var rule = new AdaptiveStrategyConfig.Requirement(topic, 2, List.of());
         var config = staged ? new AdaptiveStrategyConfig(2, null, null, null, List.of(),
                 new AdaptiveStrategyConfig.Staircase(List.of(new AdaptiveStrategyConfig.Stage(rule, null, null, 3)), null, 3L))
                 : new AdaptiveStrategyConfig(1, rule, rule, rule, List.of(), null);
@@ -381,6 +384,71 @@ class AdaptiveDecisionMySqlIntegrationTest {
                 input.accepted().stream().map(Accepted::responseId).toList());
     }
 
+    @Test void changedEarlierAnswerCannotTurnThreeOfFiveIntoMastery() {
+        var first = admit(publish(false), Set.of());
+        var second = answer(first, decide(first), false);
+        var current = second;
+        for (boolean correct : List.of(true, true, true, false)) {
+            current = answer(current, decide(current), correct);
+        }
+        var original = second.acceptedResponseId().toString();
+        String replace = "UPDATE attempt_accepted_response SET normalized_response=? WHERE id=UUID_TO_BIN(?)";
+        assertThat(sql.update(replace, "{\"answer\":true}", original)).isOne();
+        rejects(current, CORRUPT);
+        rejects(second, CORRUPT);
+        effects(first, 5, 5);
+        assertThat(strategy.calls).hasValue(5);
+        assertThat(sql.update(replace, "{\"answer\":false}", original)).isOne();
+        assertThat(decide(second).replayed()).isTrue();
+        var next = decide(current);
+        assertThat(next.stop()).isNull();
+        assertThat(next.formVersion()).isEqualTo(6);
+        effects(first, 6, 6);
+    }
+
+    @ParameterizedTest @ValueSource(strings = {"payload", "contract"})
+    void replayDetectsChangedAnswerBytesOrContractEvenWithTheSameCorrectness(String field) {
+        var first = admit(publish(false), Set.of());
+        var next = answer(first, decide(first), true);
+        decide(next);
+        String mutation = field.equals("payload") ? "normalized_response=CONCAT(normalized_response, ' ')"
+                : "response_contract_version=response_contract_version+1";
+        assertThat(sql.update("UPDATE attempt_accepted_response SET " + mutation + " WHERE id=UUID_TO_BIN(?)",
+                next.acceptedResponseId().toString())).isOne();
+        rejects(next, CORRUPT);
+        assertThat(strategy.calls).hasValue(2);
+        effects(first, 2, 2);
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void v1RejectsSkippingTheFirstEligibleItemOrPreferredReserve(boolean reserve) {
+        var bank = reserve ? publish(false, new AdaptiveStrategyConfig.Requirement(topic, 3, List.of(2, 4)), Difficulty.HARD)
+                : publish(false);
+        var command = admit(bank, Set.of());
+        strategy.delegate = input -> new Selected(evidence(input), bank.item(reserve ? 1 : 2),
+                SelectionReason.FIRST, reserve ? 3 : 2, reserve ? 4 : 2);
+        rejects(command, CORRUPT);
+        effects(command, 0, 0);
+        strategy.delegate = new AdaptiveRulesV1();
+        assertThat(decide(command).replayed()).isFalse();
+        assertThat(path(command)).containsExactly(bank.item(reserve ? 2 : 1));
+    }
+
+    @Test void v2CannotStopAtThreePointsAfterAMiss() {
+        var bank = publish(true);
+        var first = admit(bank, Set.of());
+        strategy.delegate = input -> new Selected(evidence(input), bank.item(1), SelectionReason.FIRST, 2, 2);
+        var next = answer(first, decide(first), false);
+        strategy.delegate = input -> new Stopped(evidence(input), StopReason.SCORE_THRESHOLD);
+        rejects(next, CORRUPT);
+        effects(first, 1, 1);
+        strategy.delegate = input -> new Selected(evidence(input), bank.item(2), SelectionReason.AFTER_INCORRECT, 2, 2);
+        var third = answer(next, decide(next), true);
+        strategy.delegate = input -> new Stopped(evidence(input), StopReason.SCORE_THRESHOLD);
+        assertThat(decide(third).stop()).isEqualTo(StopReason.SCORE_THRESHOLD);
+        effects(first, 3, 2);
+    }
+
     @Test void noEligibleItemOrInvalidSelectionCannotAppendStopOrCancel() {
         var bank = publish(false);
         var first = admit(bank, Set.of(bank.question(1)));
@@ -478,6 +546,34 @@ class AdaptiveDecisionMySqlIntegrationTest {
         rejects(next, DENIED);
         assertThat(strategy.calls).hasValue(2);
         effects(first, 2, 2);
+    }
+
+    @Test void firstOrderInsertFailureIsSanitizedBeforeTheRepositoryTransactionInterceptor() {
+        var first = admit(publish(false), Set.of());
+        var reached = new AtomicBoolean();
+        String marker = "private-order-" + UUID.randomUUID();
+        observer().afterSql = (statement, connection) -> {
+            if (statement.contains("INSERT INTO attempt_form_option_order") && reached.compareAndSet(false, true)) {
+                var failure = new SQLException(marker, "HY000", 1000, new IllegalStateException(marker + "-cause"));
+                failure.setNextException(new SQLException(marker + "-next"));
+                failure.addSuppressed(new IllegalArgumentException(marker + "-suppressed"));
+                throw failure;
+            }
+        };
+        try (var logs = new AttemptSubmissionMySqlIntegrationTest.TransactionLogs()) {
+            rejects(first, UNAVAILABLE);
+            assertThat(reached).isTrue();
+            assertThat(logs.events.list).anyMatch(e -> e.getLoggerName().contains("TransactionInterceptor")
+                    && e.getLevel() == ch.qos.logback.classic.Level.TRACE
+                    && e.getFormattedMessage().contains("JdbcFormOptionOrderRepository.createOrReplay"));
+            assertThat(logs.rendered()).doesNotContain(marker);
+        } finally { observer().reset(); }
+        effects(first, 0, 0);
+        assertThat(sql.queryForObject("SELECT COUNT(*) FROM attempt_form_option_order WHERE form_id=UUID_TO_BIN(?)",
+                Integer.class, first.formId().toString())).isZero();
+        var saved = decide(first);
+        assertThat(decide(first).formItemId()).isEqualTo(saved.formItemId());
+        effects(first, 1, 1);
     }
 
     @ParameterizedTest @ValueSource(strings = {"INSERT INTO attempt_form_item(", "UPDATE attempt_form_option_order",

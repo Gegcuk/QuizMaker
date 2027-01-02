@@ -35,6 +35,14 @@ public class JdbcFormOptionOrderRepository implements FormOptionOrderRepository 
 
     @Override
     public void createOrReplay(UUID ownerId, FixedForm form, FormOptionOrder order) {
+        try {
+            writeOrder(ownerId, form, order);
+        } catch (DataAccessException failure) {
+            throw SafeDataAccess.sanitize(failure);
+        }
+    }
+
+    private void writeOrder(UUID ownerId, FixedForm form, FormOptionOrder order) {
         require(form != null && order != null && form.id().equals(order.formId()), INVALID_ORDER);
         require(form.items().size() == order.items().size(), INVALID_ORDER);
         var sourceByItem = new HashMap<UUID, UUID>();

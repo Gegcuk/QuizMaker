@@ -142,7 +142,7 @@ public class AdaptiveDecisionServiceImpl implements AdaptiveDecisionService {
         for (var step : history.steps()) {
             if (!step.decision().equals(c.decisionId())) continue;
             require(step.state() == c.expectedStateVersion() && step.position() == c.expectedFormVersion()
-                    && Objects.equals(step.response(), c.acceptedResponseId()), CONFLICT);
+                    && Objects.equals(step.responseId(), c.acceptedResponseId()), CONFLICT);
             return result(scope, step, true);
         }
         require(state.state().execution() == AttemptLifecycle.Execution.IN_PROGRESS && !history.stopped(), INACTIVE);
@@ -156,16 +156,18 @@ public class AdaptiveDecisionServiceImpl implements AdaptiveDecisionService {
                 .filter(r -> r.quizId().equals(grant.quizId()) && r.flat())
                 .orElseThrow(() -> new AdaptiveDecisionException(CORRUPT));
         var work = new AdaptiveSelectionWork(store, form, order, revision, contracts.resolve(grant.ownerId(), scope.revision()));
+        var answers = work.accepted(scope, history, c.acceptedResponseId());
         var input = new Input(AdaptiveStrategy.VERSION, new Reference(scope.attempt(), scope.revision(), scope.configuration()),
-                config, Bank.fromRevision(revision), Set.copyOf(history.exclusions()), work.accepted(scope, c.acceptedResponseId()));
+                config, Bank.fromRevision(revision), Set.copyOf(history.exclusions()), answers.accepted());
         var decision = strategy.decide(input);
         AdaptiveSelectionWork.validate(input, decision);
-        return persist(c, scope, history, decision, work);
+        return persist(c, scope, history, answers.latest(), decision, work);
     }
 
-    private Result persist(Command c, Scope scope, AdaptiveHistory history, Decision decision, ProgressiveFormAppendPort writer) {
+    private Result persist(Command c, Scope scope, AdaptiveHistory history, ResponseRef response,
+                           Decision decision, ProgressiveFormAppendPort writer) {
         String fingerprint = AdaptiveHistory.input(history.head(), scope, c.decisionId(), c.expectedStateVersion(),
-                c.expectedFormVersion(), c.acceptedResponseId());
+                c.expectedFormVersion(), response);
         UUID traceId = UUID.randomUUID();
         Step step;
         if (decision instanceof Selected selected) {
@@ -175,10 +177,10 @@ public class AdaptiveDecisionServiceImpl implements AdaptiveDecisionService {
                     c.decisionId(), Objects.requireNonNullElse(c.acceptedResponseId(), c.decisionId()));
             var receipt = writer.append(new ProgressiveFormAppend.Request(1, reference, c.expectedFormVersion(), identity, List.of(item)));
             require(receipt.resultingFormVersion() == c.expectedFormVersion() + 1, CORRUPT);
-            step = new Step(c.decisionId(), c.expectedStateVersion(), c.expectedFormVersion(), c.acceptedResponseId(),
+            step = new Step(c.decisionId(), c.expectedStateVersion(), c.expectedFormVersion(), response,
                     fingerprint, item.id(), item.sourceItemId(), selected.reason().name(), selected.requestedGrade(), selected.selectedGrade(), traceId);
         } else {
-            step = new Step(c.decisionId(), c.expectedStateVersion(), c.expectedFormVersion(), c.acceptedResponseId(),
+            step = new Step(c.decisionId(), c.expectedStateVersion(), c.expectedFormVersion(), response,
                     fingerprint, null, null, ((Stopped) decision).reason().name(), null, null, traceId);
         }
         trace.append(new ExecutionTrace.Scope(scope.attempt(), scope.policy(), scope.form()),

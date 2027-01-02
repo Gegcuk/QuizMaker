@@ -11,6 +11,7 @@ import uk.gegc.quizmaker.features.attempt.domain.model.ordering.AnswerOptionOrde
 import uk.gegc.quizmaker.features.attempt.domain.model.ordering.FormOptionOrder;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.AdaptiveDecisionException;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.AdaptiveHistory;
+import uk.gegc.quizmaker.features.attempt.domain.model.selection.AdaptiveRulesV1;
 import uk.gegc.quizmaker.features.attempt.domain.model.selection.AdaptiveStrategy.*;
 import uk.gegc.quizmaker.features.attempt.domain.repository.AdaptiveDecisionRepository;
 import uk.gegc.quizmaker.features.question.application.contract.ResolvedQuestionContracts;
@@ -52,7 +53,9 @@ final class AdaptiveSelectionWork implements ProgressiveFormAppendPort {
         return pair;
     }
 
-    List<Accepted> accepted(AdaptiveHistory.Scope scope, UUID lastResponse) {
+    record VerifiedAnswers(List<Accepted> accepted, AdaptiveHistory.ResponseRef latest) { }
+
+    VerifiedAnswers accepted(AdaptiveHistory.Scope scope, AdaptiveHistory history, UUID lastResponse) {
         var answers = store.answers(scope);
         require(answers.size() == form.items().size(), STALE);
         var orders = order.items().stream().collect(Collectors.toMap(FormOptionOrder.Item::formItemId, i -> i));
@@ -64,18 +67,24 @@ final class AdaptiveSelectionWork implements ProgressiveFormAppendPort {
             require(item.id().equals(answer.item()) && pair.binding().equals(orders.get(item.id()).binding())
                     && pair.binding().questionRevisionId().equals(answer.question())
                     && pair.binding().response().equals(answer.contract()), CORRUPT);
-            if (i == answers.size() - 1) require(answer.id().equals(lastResponse), CONFLICT);
+            if (i == answers.size() - 1) require(answer.reference().id().equals(lastResponse), CONFLICT);
             var question = items.get(item.sourceItemId()).question();
             try {
                 var response = JSON.readTree(answer.normalized());
                 pair.response().validate(question, response);
                 StableResponseNormalizer.validateAcceptedBinding(question, pair, response);
                 var score = pair.scoring().score(question, response);
-                accepted.add(new Accepted(scope.attempt(), answer.id(), item.sourceItemId(), i,
-                        score.earned().compareTo(score.possible()) == 0));
+                boolean correct = score.earned().compareTo(score.possible()) == 0;
+                if (i + 1 < history.count()) {
+                    // The next selection records how this answer was interpreted at the time.
+                    var prior = history.steps().get(i + 1);
+                    var reason = correct ? SelectionReason.AFTER_CORRECT : SelectionReason.AFTER_INCORRECT;
+                    require(answer.reference().equals(prior.response()) && reason.name().equals(prior.reason()), CORRUPT);
+                }
+                accepted.add(new Accepted(scope.attempt(), answer.reference().id(), item.sourceItemId(), i, correct));
             } catch (JsonProcessingException | RuntimeException invalid) { throw new AdaptiveDecisionException(CORRUPT); }
         }
-        return accepted;
+        return new VerifiedAnswers(List.copyOf(accepted), answers.isEmpty() ? null : answers.get(answers.size() - 1).reference());
     }
 
     static void validate(Input input, Decision decision) {
@@ -93,10 +102,13 @@ final class AdaptiveSelectionWork implements ProgressiveFormAppendPort {
                         && stop.reason() == (mastery ? StopReason.MASTERY : StopReason.ITEM_LIMIT), CORRUPT);
                 return;
             }
-            require(decision instanceof Selected, CORRUPT);
-        } else if (decision instanceof Stopped stop) {
+            require(decision instanceof Selected selected && AdaptiveRulesV1.matchesSelection(input, selected), CORRUPT);
+            return;
+        }
+        if (decision instanceof Stopped stop) {
             require(count > 0 && (stop.reason() == StopReason.ITEM_LIMIT && count == AdaptiveStrategyConfig.MAX
-                    || stop.reason() == StopReason.SCORE_THRESHOLD && config.staircase().stopAtPoints() != null), CORRUPT);
+                    || stop.reason() == StopReason.SCORE_THRESHOLD && config.staircase().reachesScoreStop(
+                            input.accepted().stream().map(Accepted::correct).toList())), CORRUPT);
             return;
         }
         var chosen = (Selected) decision;
@@ -108,15 +120,6 @@ final class AdaptiveSelectionWork implements ProgressiveFormAppendPort {
                 && candidate.difficulty().grade() == chosen.selectedGrade()
                 && !input.excludedAtStart().contains(candidate.questionRevisionId())
                 && !config.excludedQuestionRevisionIds().contains(candidate.questionRevisionId()), CORRUPT);
-        if (config.version() == 1) {
-            var rule = switch (reason) {
-                case FIRST -> config.first();
-                case AFTER_CORRECT -> config.afterCorrect();
-                case AFTER_INCORRECT -> config.afterIncorrect();
-            };
-            require(candidate.topicIds().contains(rule.topicId()) && chosen.requestedGrade() == rule.difficulty()
-                    && (chosen.selectedGrade() == rule.difficulty() || rule.reserves().contains(chosen.selectedGrade())), CORRUPT);
-        }
     }
 
     @Override public ProgressiveFormAppend.Receipt append(ProgressiveFormAppend.Request request) {

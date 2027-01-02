@@ -30,6 +30,12 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.selection.Adaptive
 @Transactional(propagation = Propagation.MANDATORY)
 public class JdbcAdaptiveDecisionRepository implements AdaptiveDecisionRepository {
     private static final ObjectMapper JSON = new ObjectMapper();
+    // Same projection for fresh scoring and history checks. On replay only the digest of
+    // the normalized bytes leaves MySQL. The binding hash includes both contract versions.
+    private static final String RESPONSE_FINGERPRINT = """
+            SHA2(CONCAT('adaptive-response/v1|', HEX(r.question_revision_id), '|', HEX(r.response_contract_id),
+                        '|', r.response_contract_version, '|', b.binding_hash, '|', CAST(r.normalized_response AS BINARY)), 256)
+            """;
     private final NamedParameterJdbcTemplate jdbc;
 
     public JdbcAdaptiveDecisionRepository(NamedParameterJdbcTemplate jdbc) { this.jdbc = jdbc; }
@@ -52,7 +58,8 @@ public class JdbcAdaptiveDecisionRepository implements AdaptiveDecisionRepositor
             // At most twenty selected occurrences and one stop. Missing joins must not hide a
             // damaged decision. Validate both the original trace and the preceding accepted ID.
             var steps = jdbc.query("""
-                    SELECT d.*,i.source_item_id,t.event_id AS verified_trace,r.id AS verified_answer
+                    SELECT d.*,i.source_item_id,t.event_id AS verified_trace,r.id AS verified_answer,
+                           %s AS response_fingerprint
                     FROM attempt_adaptive_decision d
                     LEFT JOIN attempt_form_item i ON i.form_id=d.form_id AND i.id=d.appended_item_id
                     LEFT JOIN attempt_trace_event t ON t.event_id=d.trace_event_id AND t.attempt_id=d.attempt_id
@@ -61,15 +68,18 @@ public class JdbcAdaptiveDecisionRepository implements AdaptiveDecisionRepositor
                     LEFT JOIN attempt_form_item prev ON prev.form_id=d.form_id AND prev.position=d.expected_form_version-1
                     LEFT JOIN attempt_accepted_response r ON r.id=d.accepted_response_id AND r.attempt_id=d.attempt_id
                         AND r.form_id=d.form_id AND r.form_item_id=prev.id AND r.schema_version=1
+                    LEFT JOIN question_revision_contract_bindings b ON b.question_revision_id=r.question_revision_id
                     WHERE d.form_id=:form ORDER BY d.expected_form_version
-                    """, p, (r,n) -> {
+                    """.formatted(RESPONSE_FINGERPRINT), p, (r,n) -> {
+                var answer = uuid(r,"verified_answer");
                 require(scope.attempt().equals(uuid(r,"attempt_id")) && r.getInt("evidence_version")==1
                         && scope.strategy()==r.getInt("strategy_version")
                         && scope.fingerprint().equals(hex(r.getBytes("configuration_fingerprint")))
                         && uuid(r,"verified_trace") != null
-                        && Objects.equals(uuid(r,"accepted_response_id"),uuid(r,"verified_answer")), CORRUPT);
+                        && Objects.equals(uuid(r,"accepted_response_id"),answer), CORRUPT);
                 return new Step(uuid(r,"decision_id"), r.getLong("expected_state_version"), r.getInt("expected_form_version"),
-                        uuid(r,"accepted_response_id"), hex(r.getBytes("input_fingerprint")), uuid(r,"appended_item_id"),
+                        answer == null ? null : new ResponseRef(answer, r.getString("response_fingerprint")),
+                        hex(r.getBytes("input_fingerprint")), uuid(r,"appended_item_id"),
                         uuid(r,"source_item_id"), r.getString("reason"), r.getObject("requested_grade", Integer.class),
                         r.getObject("selected_grade", Integer.class), uuid(r,"trace_event_id"));
             });
@@ -82,14 +92,16 @@ public class JdbcAdaptiveDecisionRepository implements AdaptiveDecisionRepositor
         try {
             return jdbc.query("""
                     SELECT r.id,r.schema_version,r.form_id,r.form_item_id,r.question_revision_id,r.response_contract_id,
-                           r.response_contract_version,r.normalized_response,i.position
+                           r.response_contract_version,r.normalized_response,i.position,%s AS response_fingerprint
                     FROM attempt_accepted_response r
                     LEFT JOIN attempt_form_item i ON i.form_id=:form AND i.id=r.form_item_id
+                    LEFT JOIN question_revision_contract_bindings b ON b.question_revision_id=r.question_revision_id
                     WHERE r.attempt_id=:attempt ORDER BY i.position LIMIT 21
-                    """, parameters(scope), (r,n) -> {
+                    """.formatted(RESPONSE_FINGERPRINT), parameters(scope), (r,n) -> {
                 require(scope.form().equals(uuid(r,"form_id")) && r.getInt("schema_version")==1
                         && r.getInt("position")==n && !r.wasNull(), CORRUPT);
-                return new Answer(uuid(r,"id"), uuid(r,"form_item_id"), uuid(r,"question_revision_id"),
+                return new Answer(new ResponseRef(uuid(r,"id"), r.getString("response_fingerprint")),
+                        uuid(r,"form_item_id"), uuid(r,"question_revision_id"),
                         new ContractVersion(r.getString("response_contract_id"),r.getInt("response_contract_version")),
                         r.getString("normalized_response"));
             });
@@ -103,7 +115,7 @@ public class JdbcAdaptiveDecisionRepository implements AdaptiveDecisionRepositor
 
     @Override public void record(Scope scope, AdaptiveHistory before, Step step) {
         var p = parameters(scope).addValue("decision", bytes(step.decision())).addValue("state", step.state())
-                .addValue("position", step.position()).addValue("answer", bytes(step.response()))
+                .addValue("position", step.position()).addValue("answer", bytes(step.responseId()))
                 .addValue("strategy", scope.strategy()).addValue("fingerprint", HexFormat.of().parseHex(scope.fingerprint()))
                 .addValue("input", HexFormat.of().parseHex(step.input())).addValue("item", bytes(step.item()))
                 .addValue("reason", PrivateSqlText.of(step.reason())).addValue("requested", step.requestedGrade())

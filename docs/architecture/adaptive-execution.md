@@ -198,15 +198,25 @@ V239 adds `attempt_adaptive_admission` for the sorted exclusion set, decision
 count and latest digest. Each insert in `attempt_adaptive_decision` doubles
 as the decision receipt. Its input fingerprint links the previous output to
 the attempt, subject, policy, bound configuration, command, expected versions
-and accepted response reference. Its output records the appended occurrence
-and grade choices or a stop reason, plus the protected `ADAPTIVE_DECIDED`
-event reference. Verify the chain against the form, accepted IDs, trace and
-admission head before reuse. Replay needs no scoring or strategy evaluation.
-Only v1 selection is wired. A test strategy exercises storage and recovery
-of a v2 score stop after one answer.
+and accepted response ID. It also covers the exact normalized response bytes,
+question revision, response contract ID and version, and the binding hash for
+the response and scoring contracts. MySQL computes the response digest within
+the existing reads. The decision stores no separate answer copy or digest.
+The output records the appended occurrence and grade choices or a stop
+reason, plus the protected `ADAPTIVE_DECIDED` event reference. Verify the
+chain against the form, accepted IDs, trace and admission head before reuse.
+A mismatch blocks both replay and advancement
+with `CORRUPT`. Replay needs no scoring or strategy evaluation.
+On a fresh decision, check each earlier score against its saved selection
+reason. Verify the exact v1 candidate using the same authored order and
+reserve priorities as the strategy. A v2 score stop must cross the configured
+threshold on the last accepted answer, using the stage transitions from the
+coverage proof. Only v1 selection is wired. A test strategy supplies v2 results.
 
 Apply V239 before using these writers. Leave old forms without admission
-evidence and retain the original references under #664. Trace retention is
+evidence. An unreleased test decision bound only to a response ID cannot
+prove what was scored. Reject it without reconstructing the fingerprint.
+Retain the original references under #664. Trace retention is
 separate. Missing evidence cannot authorize a replacement decision. After
 new writes, preserve the rows and recover with a forward fix.
 

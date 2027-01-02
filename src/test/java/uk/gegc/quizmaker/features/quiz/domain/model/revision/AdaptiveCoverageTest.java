@@ -124,6 +124,16 @@ class AdaptiveCoverageTest {
         assertThat(answers(stages(null, null, first, MEDIUM, HARD), "1".repeat(20)).stopped()).isTrue();
     }
 
+    @Test void scoreStopRequiresTheCrossingAnswerBeforeAnyEarlierStop() {
+        var first = new Stage(EASY, 2, 3, 2);
+        var staircase = stages(null, 8L, first, HARD).staircase();
+        assertThat(staircase.reachesScoreStop(List.of(true, false, true))).isFalse();
+        assertThat(staircase.reachesScoreStop(List.of(true, false, true, true))).isTrue();
+        assertThat(staircase.reachesScoreStop(List.of(true, false, true, true, false))).isFalse();
+        assertThat(staircase.reachesScoreStop(List.of(false, false, true, true, true))).isFalse();
+        assertThat(stages(8L, null, first, HARD).staircase().reachesScoreStop(List.of(true, true, true))).isFalse();
+    }
+
     @Test void exactWorstCaseSupplyIncludesDelayedAdvancementAndStageLimits() {
         add(10, 2, A);
         add(16, 3);

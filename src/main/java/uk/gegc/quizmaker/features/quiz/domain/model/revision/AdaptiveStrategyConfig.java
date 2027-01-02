@@ -83,6 +83,17 @@ public record AdaptiveStrategyConfig(int version, Requirement first, Requirement
             require(passingPoints == null || best.points >= passingPoints, INVALID_CONTENT);
         }
 
+        /** A score stop must first become valid on the final accepted answer of this prefix. */
+        public boolean reachesScoreStop(List<Boolean> answers) {
+            if (stopAtPoints == null) return false;
+            Progress progress = Progress.START;
+            for (boolean hit : answers) {
+                if (progress.stopped) return false;
+                progress = progress.advance(stages.get(progress.stage), stopAtPoints, hit);
+            }
+            return progress.points >= stopAtPoints;
+        }
+
         private String canonical() {
             return passingPoints + "|" + stopAtPoints + "|" + stages.stream()
                     .map(Stage::canonical).collect(Collectors.joining("|"));

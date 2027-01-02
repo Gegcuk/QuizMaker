@@ -16,7 +16,7 @@ public interface AdaptiveDecisionRepository {
     void append(FixedForm prefix, FormOptionOrder order, FixedForm.Item item, FormOptionOrder.Item options);
     void record(Scope scope, AdaptiveHistory before, Step step);
 
-    record Answer(UUID id, UUID item, UUID question, ContractVersion contract, String normalized) {
+    record Answer(ResponseRef reference, UUID item, UUID question, ContractVersion contract, String normalized) {
         @Override public String toString() { return "AdaptiveAnswer[redacted]"; }
     }
 }
