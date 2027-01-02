@@ -17,14 +17,24 @@ class ParentProcessMonitorTest {
     @DisplayName("Invokes the worker halt action when the owning parent disappears")
     void stopsWorkerWhenParentDisappears() throws InterruptedException {
         AtomicBoolean parentAlive = new AtomicBoolean(true);
+        CountDownLatch firstCheck = new CountDownLatch(1);
         CountDownLatch parentGone = new CountDownLatch(1);
         Thread monitor = ParentProcessMonitor.start(
-                parentAlive::get,
+                () -> {
+                    boolean alive = parentAlive.get();
+                    firstCheck.countDown();
+                    return alive;
+                },
                 parentGone::countDown,
                 Duration.ofMillis(5)
         );
 
-        parentAlive.set(false);
+        try {
+            assertThat(firstCheck.await(1, TimeUnit.SECONDS)).isTrue();
+            assertThat(parentGone.getCount()).isOne();
+        } finally {
+            parentAlive.set(false);
+        }
 
         assertThat(parentGone.await(1, TimeUnit.SECONDS)).isTrue();
         monitor.join(1_000);

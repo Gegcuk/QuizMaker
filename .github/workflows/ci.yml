@@ -18,7 +18,7 @@ on:
         default: 'disk'
         options: ['disk', 'hybrid']
       resource_diagnostics:
-        description: 'Collect detailed test JVM diagnostics and timing summaries'
+        description: 'Collect detailed test JVM diagnostics'
         type: boolean
         default: false
 
@@ -655,7 +655,7 @@ jobs:
           fi
 
       - name: Publish test timing summary
-        if: always() && !cancelled() && env.RESOURCE_DIAGNOSTICS == 'true'
+        if: always() && !cancelled()
         continue-on-error: true
         run: |
           python3 -B .github/scripts/summarize_tests.py \

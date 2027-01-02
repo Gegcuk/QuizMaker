@@ -119,6 +119,8 @@
     "uk.gegc.quizmaker.features.attempt.selection.HmacSelectionSeedSourceTest",
     "uk.gegc.quizmaker.features.attempt.selection.QuestionSelectionBoundaryTest",
     "uk.gegc.quizmaker.features.attempt.start.AttemptStartMySqlIntegrationTest",
+    "uk.gegc.quizmaker.features.attempt.start.CertificateLifecycleMySqlIntegrationTest",
+    "uk.gegc.quizmaker.features.attempt.start.FormalExamMySqlIntegrationTest",
     "uk.gegc.quizmaker.features.attempt.subject.AuthenticatedSubjectResolverWiringTest",
     "uk.gegc.quizmaker.features.attempt.submission.AttemptSubmissionMySqlIntegrationTest",
     "uk.gegc.quizmaker.features.attempt.submission.AutomaticResultMySqlIntegrationTest",

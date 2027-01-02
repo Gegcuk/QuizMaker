@@ -18,6 +18,21 @@ def plugin(milliseconds, execution):
 
 
 class TestSummaryTest(unittest.TestCase):
+    def test_phases_match_the_same_execution_and_only_allow_bounded_numeric_fields(self):
+        name = "uk.gegc.quizmaker.ExampleTest"
+        lines = [plugin(1, "tests-context"),
+                 f"[test-phases] {name} 2 100 2000 30 1500\n",
+                 f"[test-phases] {name} 2 100 2000 30 1500 private-payload\n",
+                 f"[test-phases] {name} 2 100 2000 30 99999999999\n",
+                 log_line(3100, f"Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 3.0 s -- in {name}"),
+                 log_line(3200, "BUILD FAILURE")]
+        report = summarize(lines)
+        self.assertIn(f"| {name} | 2 | 0.100 | 2.000 | 0.030 | 1.500 |", report)
+        self.assertNotIn("private-payload", report)
+        self.assertIn("**FAILURE**", report)
+        lines.insert(4, plugin(3000, "tests-context-exclusive"))
+        self.assertNotIn("Database test phases", summarize(lines))
+
     def test_context_execution_has_its_own_complete_or_partial_result(self):
         for execution in ("tests-context", "tests-context-exclusive"):
             with self.subTest(execution=execution):

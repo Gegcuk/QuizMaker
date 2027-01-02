@@ -3,7 +3,7 @@
 ## Formal certificate correction lifecycle (#635)
 
 ```sh
-python3 -B tools/agent/verify.py test AttemptStartMySqlIntegrationTest ImmediateResultReleaseMySqlIntegrationTest
+python3 -B tools/agent/verify.py test CertificateLifecycleMySqlIntegrationTest ImmediateResultReleaseMySqlIntegrationTest
 ```
 
 Issue a certificate through a real formal start, grade and official release on MySQL 8.4.13.
@@ -165,7 +165,7 @@ access uses the normal resolver during a limiter outage.
 Use disposable MySQL 8.4.13 and run the certificate, opportunity and result-release scenarios:
 
 ```sh
-python3 -B tools/agent/verify.py test AttemptStartMySqlIntegrationTest ImmediateResultReleaseMySqlIntegrationTest
+python3 -B tools/agent/verify.py test FormalExamMySqlIntegrationTest ImmediateResultReleaseMySqlIntegrationTest
 ```
 
 Exercise a certificate-bearing exam with one attempt, a passing grade and an explicitly scheduled
@@ -207,7 +207,7 @@ changes belong to #558 and #635.
 ### Certificate eligibility for ungraded activity (#643)
 
 ```sh
-python3 -B tools/agent/verify.py test AttemptStartMySqlIntegrationTest AttemptSubmissionMySqlIntegrationTest
+python3 -B tools/agent/verify.py test FormalExamMySqlIntegrationTest CertificateLifecycleMySqlIntegrationTest AttemptSubmissionMySqlIntegrationTest
 ```
 
 Check that both ungraded response-retention modes can complete and replay without creating a
@@ -375,8 +375,8 @@ invalidation to proceed.
 Run the focused MySQL and HTTP tests before the canonical verification gate.
 
 ```shell
-./mvnw -o test '-Dtest=AttemptStartMySqlIntegrationTest#formalEarlyScoreIsAnExplicitOptInEvenWithoutCertificates+realCertificateRetakesKeepTheComparableFormAndRestoreOnlyTheCurrentRiskPredecessor+certificateFinalizeAndStartSerializeOnTheRealAllowanceGuard+certificateProofRequiresCurrentApprovalAndOfficialReleaseEvenWithAnEarlyScore+automaticExamSuccessClosesAllStartsRegardlessOfEarlyScoreVisibility+certificateProofWaitsForACompletedOrdinaryOrRiskRetakeToBeGradedAndPublished+certificateProofRestoresThePredecessorAfterCommittedAndReplayedTechnicalCancellation+firstFormalReadBatchesSqlAcrossMultipleReleasedResults+certificateProofSerializesWithConcurrentCorrectionAndTechnicalInvalidation,ResponseAcceptanceOpenApiTest,AssignmentDraftOpenApiTest'
-./mvnw -o test '-Dtest=AttemptStartMySqlIntegrationTest#automaticExamStartCannotRaceWithAPassingGrade+formalOpportunityHttpWaitsForOfficialPassFailDisclosure+formalFinalizeHttp*'
+./mvnw -o test '-Dtest=FormalExamMySqlIntegrationTest#formalEarlyScoreIsAnExplicitOptInEvenWithoutCertificates+realCertificateRetakesKeepTheComparableFormAndRestoreOnlyTheCurrentRiskPredecessor+certificateFinalizeAndStartSerializeOnTheRealAllowanceGuard+certificateProofRequiresCurrentApprovalAndOfficialReleaseEvenWithAnEarlyScore+automaticExamSuccessClosesAllStartsRegardlessOfEarlyScoreVisibility+certificateProofWaitsForACompletedOrdinaryOrRiskRetakeToBeGradedAndPublished+certificateProofRestoresThePredecessorAfterCommittedAndReplayedTechnicalCancellation+firstFormalReadBatchesSqlAcrossMultipleReleasedResults+certificateProofSerializesWithConcurrentCorrectionAndTechnicalInvalidation,ResponseAcceptanceOpenApiTest,AssignmentDraftOpenApiTest'
+./mvnw -o test '-Dtest=FormalExamMySqlIntegrationTest#automaticExamStartCannotRaceWithAPassingGrade+formalOpportunityHttpWaitsForOfficialPassFailDisclosure+formalFinalizeHttp*'
 ```
 
 ## Author publication to first Learning review (#1082, stage 1)
@@ -5386,8 +5386,7 @@ physical digest before and after upgrade.
 ### CI runner interruption diagnostics
 
 Every CI run that reaches the offline verification step collects runner metrics. For
-per-class JVM measurements and timing summaries, select **Collect detailed test JVM
-diagnostics and timing summaries** (`resource_diagnostics`) under **Actions → CI → Run workflow**.
+per-class JVM measurements, select **Collect detailed test JVM diagnostics** (`resource_diagnostics`) under **Actions → CI → Run workflow**.
 
 During verification, a separate stdlib-only Python process emits a compact
 `[ci-resources]` JSON record at startup, once every 60 seconds, and when stopped. It runs
@@ -6204,8 +6203,92 @@ Then render the summary:
 python3 -B .github/scripts/summarize_tests.py /tmp/quizmaker-verify.log
 ```
 
-The summary describes one Maven invocation and is diagnostic only. Missing
-or partial timing data is not a passing test result.
+Every non-cancelled full CI run publishes the summary to Actions, including
+available timings after failure. The summary shows elapsed time by Surefire lane
+and the 20 slowest classes or containers. Overlapping durations cannot be added
+to obtain elapsed time. Maven's exit status determines verification success.
+Incomplete windows and absent lanes provide no evidence of success.
+
+The start, exam, certificate, response, submission and immediate release suites
+also measure completed method windows with `DatabaseTestTiming`. Setup and
+cleanup surround the test body. The fixture column is a subset of body time
+spent in marked builders such as bank creation, exam submission or restoration
+of a certificate. Nested builders count once. Class startup and shutdown are
+included only in Surefire's class time. Detailed JVM sampling is optional.
+The summary adds no artifact.
+
+#### Single-runner comparison (#1159)
+
+Run this locally before and after a change with the same JDK, four isolated
+MySQL workers and a fresh output path each time.
+
+```bash
+out=$(mktemp -d)/benchmark
+python3 -B tools/testing/context_benchmark.py verify --workers 4 --output "$out"
+python3 -B .github/scripts/summarize_tests.py "$out/verify/maven.log"
+```
+
+Compare `test_seconds`, `total_seconds`, production `bytecode`, the multiset of
+test cases and merged JaCoCo lines and branches in each `verify/result.json`.
+For an older baseline, map the moved methods from `FormalExamMySqlIntegrationTest`
+and `CertificateLifecycleMySqlIntegrationTest` to their original
+`AttemptStartMySqlIntegrationTest` class. Keep parameterized invocations separate.
+Compare time for the same cases and report full wall time separately.
+
+The three suites use separate catalogs. Bank builders persist all drafts for
+a quiz together before publication. Formal exams still submit 20 real answers
+and 19 navigation commands. The full retake test checks every delivered item
+against the cursor returned by navigation. For correction scenarios the first
+case of each kind creates a real released result with either one attempt, a
+normal retake or a risk retake. Subsequent cases restore those committed rows
+in a transaction after cleanup. Restores keep foreign keys and triggers active.
+Copies live only in that suite's disposable catalog. The template covers issued
+exam data only. Historical schema upgrades still exercise the actual migrations.
+
+Before integrating #1160, on one local machine with JDK 17 and MySQL 8.4.13, the full four-worker
+benchmark took 1,510.86 s at `5e321be3` and 1,416.49 s after #1159. An
+intermediate run before the deterministic dispatcher test took 1,410.75 s.
+The same 49 certificate cases went from 268.84 s to 51.49 s of method time.
+Each of the three catalogs still applied 234 migrations in 11–12 s. The
+benchmark includes database setup and verification but excludes the separate
+packaged Flyway check. GitHub runner timings may differ.
+
+The final run retained all 13,808 earlier invocations and added three. With
+identical application bytecode, merged JaCoCo covered 64,406 lines and 33,775
+branches, up from 64,398 and 33,774. No previously covered line lost covered
+instructions or branches. Scheduled work can vary between runs, so compare
+the per-line counts as well as the totals.
+
+The table compares saved measurements for the sources in `e0996ed0` with
+new runs at `fe6f01c8` on the same machine, JDK, MySQL image and worker count.
+The hybrid profile uses `--mysql-storage hybrid`. Each column represents
+one full run. Small differences in total time may reflect run-to-run variation.
+
+| Elapsed seconds | #1160 disk | #1159 disk | #1160 hybrid | #1159 hybrid |
+| --- | ---: | ---: | ---: | ---: |
+| First start-suite launch to last finish | 394.20 | 210.83 | 325.51 | 198.62 |
+| Four context workers | 1,046.68 | 1,031.42 | 870.50 | 847.00 |
+| Maven clean verify | 1,284.22 | 1,273.73 | 1,109.65 | 1,081.63 |
+| Total including database setup and evidence checks | 1,294.48 | 1,284.32 | 1,120.34 | 1,092.97 |
+
+The first row uses Maven timestamps for the same 367 invocations, split into
+269 general start, 45 formal exam and 53 certificate cases. Three workers
+ran these classes concurrently. Two additional catalogs needed migrations
+and other classes continued to run after all three finished. The reduction
+in elapsed time for the group therefore only partly carries over to the full run.
+
+For the inventory comparison, ignore the removed `TestInfo` parameter in the
+two restore controls. The earlier #1159 single-exam correction check is the
+`SINGLE` invocation of the parameterized #1160 control. Both runs passed
+13,830 cases, including all 13,827 from #1160 plus the dispatch, timing
+and existing billing pack checks. The parser test now signals a late worker
+exit only after the background reaper has entered its wait.
+
+Application bytecode matched. Neither run lost covered instructions or
+branches on any line relative to either original branch. Both covered
+64,426 lines and 406,749 instructions. Disk covered 33,783 branches.
+Hybrid also observed cancellation while handling a chunk failure in
+`AiQuizGenerationServiceImpl`, bringing that run to 33,784 branches.
 
 SQL and bind-value logging are quiet by default. Enable SQL logging only for
 a focused diagnostic run:
@@ -6285,7 +6368,7 @@ participant-view, security and OpenAPI compatibility coverage. Run `./mvnw verif
 With JDK 17, the offline test environment and a disposable MySQL instance, run:
 
 ```bash
-./mvnw test '-Dtest=RetakeEligibilityTest,ResolvedAttemptPolicyTest,AssignmentPublicationMySqlIntegrationTest,AttemptStartMySqlIntegrationTest#formal*'
+./mvnw test '-Dtest=RetakeEligibilityTest,ResolvedAttemptPolicyTest,AssignmentPublicationMySqlIntegrationTest,AttemptStartMySqlIntegrationTest#formal*,FormalExamMySqlIntegrationTest#formal*'
 ```
 
 The start suite publishes a real formal exam over forty bound questions. It
@@ -6889,16 +6972,18 @@ published score precede it. This makes the order independent of random IDs.
 
 ### Preparing exam attempts and certificates (#1160)
 
-`AttemptStartMySqlIntegrationTest` runs sequentially within one worker and
-owns one disposable catalog. The fixture saves a question bank in one
-transaction. The 5- and 40-question controls verify one quiz read and one
+`AttemptStartMySqlIntegrationTest`, `FormalExamMySqlIntegrationTest` and
+`CertificateLifecycleMySqlIntegrationTest` each own a disposable catalog.
+Cases run sequentially inside each class. The shared `AttemptStartFixture`
+saves a question bank in one transaction. The 5- and 40-question controls verify one quiz read and one
 commit, then check membership, type and owner from committed rows.
 Formal exams still accept 20 answers and execute 19 navigation commands.
 The next command uses the cursor and state version returned by the previous
 command. The comparable-form retake test cross-checks all 20 deliveries.
 
-Use `@FromIssuedExam` only when an already issued certificate is the starting
-point of a test. The first use of each variant (one attempt, ordinary retake,
+Use the prepared exams in `CertificateLifecycleMySqlIntegrationTest` only when
+an issued certificate is the starting point of a test. The first use of
+each variant (one attempt, ordinary retake,
 risk retake) builds the exam through the real services. `IssuedExamRows`
 captures committed rows inside the same catalog. Each reuse restores them
 in a transaction with active foreign keys and triggers. When a new table
@@ -6907,10 +6992,10 @@ trigger already recreates its rows. Keep the ordinary setup for tests that
 exercise the actual issue process. Run the controls on disposable MySQL.
 
 ```bash
-./mvnw -o test '-Dtest=AttemptStartMySqlIntegrationTest#draftBanksCommitOnceAndLoadTheQuizOnceRegardlessOfSize+restoringIssuedExamDiscardsCorrectionsAndTheirAuthority+rollingBackAnExamRestoreLeavesNoPartialFixtureAndAllowsRetry+realCertificateRetakesKeepTheComparableFormAndRestoreOnlyTheCurrentRiskPredecessor'
+./mvnw -o test '-Dtest=AttemptStartMySqlIntegrationTest#draftBanksCommitOnceAndLoadTheQuizOnceRegardlessOfSize,FormalExamMySqlIntegrationTest#formalRetakesCertifyOnlyTheBestValidReleasedGrade+realCertificateRetakesKeepTheComparableFormAndRestoreOnlyTheCurrentRiskPredecessor,CertificateLifecycleMySqlIntegrationTest#restoringIssuedExamDiscardsCorrectionsAndTheirAuthority+rollingBackAnExamRestoreLeavesNoPartialFixtureAndAllowsRetry'
 ```
 
-Local comparison with `57079862` on JDK 17 and MySQL 8.4.13. Each standalone
+Local comparison with `57079862` before splitting the class, on JDK 17 and MySQL 8.4.13. Each standalone
 run used a fresh server and `clean test`. The method groups count the same
 362 invocations. The class duration also includes setup, shutdown and the
 five new checks. MySQL counters cover the entire standalone Maven run.

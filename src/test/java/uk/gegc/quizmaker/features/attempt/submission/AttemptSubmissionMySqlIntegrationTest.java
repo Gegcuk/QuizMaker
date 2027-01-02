@@ -1,5 +1,8 @@
 package uk.gegc.quizmaker.features.attempt.submission;
 
+import org.junit.jupiter.api.extension.RegisterExtension;
+import uk.gegc.quizmaker.shared.testing.DatabaseTestTiming;
+import uk.gegc.quizmaker.features.attempt.support.AttemptQuestionBank;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.http.converter.HttpMessageConverter;
 import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
@@ -138,6 +141,8 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.access.AttemptAcce
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @Import(AttemptSubmissionMySqlIntegrationTest.Config.class)
 class AttemptSubmissionMySqlIntegrationTest {
+    @RegisterExtension static final DatabaseTestTiming phases = new DatabaseTestTiming();
+
     @ParameterizedTest @ValueSource(ints = {-1, 1, 4, 8, 2})
     void rejectsIncompatibleCallerBeforeIdentityOrReservation(int isolation) {
         var f = fixture(false, 3, 1);
@@ -330,9 +335,11 @@ class AttemptSubmissionMySqlIntegrationTest {
         ((AdjustableClock)context.getBean(Clock.class)).now=Instant.parse("2026-11-05T12:00:00Z");
         tx = new TransactionTemplate(manager); tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED); observer().reset();
         username = "acceptance-" + UUID.randomUUID().toString().substring(0, 12);
-        ownerId = user(username, true);
-        grant(ownerId, "ATTEMPT_READ", "ATTEMPT_CREATE");
-        quizId = newQuiz();
+        tx.executeWithoutResult(status -> {
+            ownerId = user(username, true);
+            grant(ownerId, "ATTEMPT_READ", "ATTEMPT_CREATE");
+            quizId = newQuiz();
+        });
         authenticate(username);
     }
 
@@ -1322,7 +1329,7 @@ class AttemptSubmissionMySqlIntegrationTest {
     }
 
     private UngradedStart prepareUngradedStart(ResponseRetention retention, int size, QuestionType type) {
-        var draftIds = IntStream.range(0, size).mapToObj(i -> draft(type)).toList();
+        var draftIds = drafts(Collections.nCopies(size, type));
         var revision = publish(0, draftIds);
         binding.bind(quizId, revision);
         var required = sql.queryForObject("""
@@ -1388,7 +1395,7 @@ class AttemptSubmissionMySqlIntegrationTest {
     }
 
     private Fixture fixture(boolean requireAll, int size, int answered, TimingPolicy timing, boolean sequential, QuestionType questionType) {
-        var revision = publish(0, IntStream.range(0, size).mapToObj(i -> draft(questionType)).toList());
+        var revision = publish(0, drafts(Collections.nCopies(size, questionType)));
         binding.bind(quizId, revision);
         var base=command(revision,AnswerOrder.AUTHORED,"start-"+UUID.randomUUID());
         var started=starts.start(new AttemptStartService.Command(base.version(),base.quizId(),base.content(),base.publicationVersion(),base.key(),base.preset(),base.context(),base.legacyMode(),
@@ -2492,7 +2499,7 @@ class AttemptSubmissionMySqlIntegrationTest {
 
     private Fixture editableFixture(boolean requireAll, TimingPolicy timing, int size,
                                     Function<List<UUID>, QuestionSelection.Configuration> selection) {
-        var revision = publish(0, IntStream.range(0, size).mapToObj(i -> draft(QuestionType.TRUE_FALSE)).toList());
+        var revision = publish(0, drafts(Collections.nCopies(size, QuestionType.TRUE_FALSE)));
         binding.bind(quizId, revision);
         var bank = context.getBean(QuizRevisionRepository.class).findById(ownerId, revision).orElseThrow().items().stream()
                 .map(item -> item.id()).toList();
@@ -2755,17 +2762,12 @@ class AttemptSubmissionMySqlIntegrationTest {
     }
 
 
-    private UUID draft(QuestionType type) {
-        return tx.execute(s -> {
-            var q = new Question(); q.setType(type); q.setDifficulty(Difficulty.EASY); q.setQuestionText("Frozen " + type);
-            var content = (ObjectNode) QuestionContracts.example(type, QuestionContracts.View.AUTHOR);
-            if (type == QuestionType.FILL_GAP)
-                content.putArray("options").add("Paris").add("Rome").add("London").add("Berlin").add("Madrid").add("Lisbon").add("Vienna");
-            q.setContent(content.toString()); q.setExplanation("protected-explanation");
-            q.establishSourceOwner(ownerId); q.setQuizId(new ArrayList<>(List.of(quizzes.findById(quizId).orElseThrow())));
-            return questions.saveAndFlush(q).getId();
-        });
+    private List<UUID> drafts(List<QuestionType> types) {
+        return phases.prepare(() -> tx.execute(status ->
+                new AttemptQuestionBank(questions, quizzes.findById(quizId).orElseThrow(), ownerId)
+                        .save(types, "protected-explanation")));
     }
+
     private UUID publish(long version, List<UUID> order) { return publications.publish(new Command(1, quizId, UUID.randomUUID(), version, order)).publication().revision().id(); }
     private UUID user(String name, boolean permission) {
         UUID id = tx.execute(s -> {
@@ -3272,7 +3274,7 @@ class AttemptSubmissionMySqlIntegrationTest {
     }
 
     private UUID prepared() {
-        var revision = publish(0, FAMILIES.stream().map(this::draft).toList());
+        var revision = publish(0, drafts(FAMILIES));
         binding.bind(quizId, revision);
         return revision;
     }
