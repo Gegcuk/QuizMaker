@@ -451,6 +451,9 @@ jobs:
             --output "${RUNNER_TEMP}/context-resources"
 
       - name: Verify backend offline release gate
+        env:
+          TEST_MYSQL_ADMIN_USERNAME: root
+          TEST_MYSQL_ADMIN_PASSWORD: root
         run: |
           set -Eeuo pipefail
           echo "⏳ Waiting 2 seconds before starting tests to ensure database is fully ready..."

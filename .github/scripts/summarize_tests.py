@@ -17,6 +17,11 @@ PHASES = re.compile(r"\[test-phases\] (uk\.gegc\.quizmaker\.[A-Za-z0-9_.$]{1,220
 EXAM_STEPS = ("bank", "answer", "navigation", "submission", "grading", "capture", "restore")
 EXAM = re.compile(r"\[exam-steps\] (uk\.gegc\.quizmaker\.[A-Za-z0-9_.$]{1,220}) ([0-9]{1,6})"
                   r"((?: [a-z]{1,12}=[0-9]{1,7}/[0-9]{1,10}){1,7})")
+WORKER = r" ([0-9]{1,10}) (uk\.gegc\.quizmaker\.[A-Za-z0-9_.$]{1,220})"
+MYSQL_BEGIN = re.compile(r"\[mysql-begin\]" + WORKER)
+MYSQL_END = re.compile(r"\[mysql-end\]" + WORKER + r"( unavailable|(?: [0-9]{1,18}){7})")
+MIGRATIONS = re.compile(r"^.{1,48} INFO +([0-9]{1,10}) --- .{1,160}DbMigrate +: Successfully applied "
+                        r"([0-9]{1,6}) migrations? to schema .{1,200}\(execution time ([0-9]{2,5}):([0-5][0-9]\.[0-9]{3})s\)$")
 
 
 def exam_cells(fields):
@@ -32,9 +37,28 @@ def exam_cells(fields):
 
 def summarize(lines):
     lanes, suites, phases, exams = {}, [], {}, {}
+    windows, mysql = {}, {}
     active, last_ms, outcome = None, 0, "not recorded"
     for line in lines:
         line = ANSI.sub("", line).strip()
+        if active in ("tests-context", "tests-context-exclusive"):
+            if begin := MYSQL_BEGIN.fullmatch(line):
+                windows[begin[1]] = (begin[2], 0, 0.0)
+                continue
+            if end := MYSQL_END.fullmatch(line):
+                window = windows.pop(end[1], None)
+                if window and window[0] == end[2] and end[3] != " unavailable":
+                    questions, transactions, rollbacks, connections, ddl, written, wait = map(int, end[3].split())
+                    migrated = f"{window[1]} / {window[2]:.3f}" if window[1] else "—"
+                    mysql[active, end[2]] = (f"{questions} | {transactions} | {rollbacks} | {connections} | "
+                                              f"{ddl} | {written / 1_000_000:.2f} | {wait / 1000:.3f} | {migrated}")
+                continue
+            if windows and "Successfully applied" in line and (migration := MIGRATIONS.fullmatch(line)):
+                pid = migration[1]
+                if pid in windows:
+                    name, count, elapsed = windows[pid]
+                    windows[pid] = (name, count + int(migration[2]), elapsed + int(migration[3]) * 60 + float(migration[4]))
+                continue
         phase = PHASES.fullmatch(line)
         if phase and active:
             phases[active, phase[1]] = tuple(map(int, phase.groups()[1:]))
@@ -52,6 +76,7 @@ def summarize(lines):
         plugin = PLUGIN.match(message)
         finished = message in ("BUILD SUCCESS", "BUILD FAILURE")
         if plugin or finished:
+            windows.clear()
             if active is not None:
                 lanes[active]["end"] = last_ms
                 active = None
@@ -115,6 +140,15 @@ def summarize(lines):
                    "|---|---:|" + "---:|" * len(EXAM_STEPS), *breakdown, "",
                    "Each cell shows calls / total seconds for observed operations in complete windows.",
                    "Dashes mean unobserved. These times overlap the body and fixture columns above."]
+    observed = [(name, mysql[lane, name]) for _, name, lane in ranked if (lane, name) in mysql]
+    if observed:
+        output += ["", "### Isolated MySQL workers", "",
+                   "| Class | Questions | Transactions | Rollback commands | Connections | DDL | Written, MB | File waits, s | Migrations / s |",
+                   "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+                   *(f"| {name} | {cells} |" for name, cells in observed[:20]),
+                   "", "Server deltas include setup and cleanup. File I/O covers InnoDB and binary logs.",
+                   "Wait times can overlap. Flyway shows successful migrations / elapsed seconds from matching logs.",
+                   "A dash means no matching migration record. Missing windows are omitted."]
     output += ["", "Execution time includes Surefire startup and shutdown. An unfinished execution",
                "shows only the observed interval. Class/container times may overlap, especially",
                "for nested or parallel tests; do not sum them as wall-clock time.",

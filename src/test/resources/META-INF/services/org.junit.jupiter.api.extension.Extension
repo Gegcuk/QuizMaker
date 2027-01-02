@@ -1,2 +1,3 @@
 uk.gegc.quizmaker.shared.testing.TestResourceEvidence
 uk.gegc.quizmaker.shared.testing.ContextWorkerEvidence
+uk.gegc.quizmaker.shared.testing.MySqlWorkerMetrics
