@@ -217,8 +217,10 @@ uk/gegc/quizmaker/features/attempt/start/AttemptStartMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/attempt/start/AttemptStartMySqlIntegrationTest$*.java
 uk/gegc/quizmaker/features/attempt/start/CertificateLifecycleMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/attempt/start/CertificateLifecycleMySqlIntegrationTest$*.java
-uk/gegc/quizmaker/features/attempt/start/FormalExamMySqlIntegrationTest.java
-uk/gegc/quizmaker/features/attempt/start/FormalExamMySqlIntegrationTest$*.java
+uk/gegc/quizmaker/features/attempt/start/FormalExamCertificateMySqlIntegrationTest.java
+uk/gegc/quizmaker/features/attempt/start/FormalExamCertificateMySqlIntegrationTest$*.java
+uk/gegc/quizmaker/features/attempt/start/FormalExamOpportunityMySqlIntegrationTest.java
+uk/gegc/quizmaker/features/attempt/start/FormalExamOpportunityMySqlIntegrationTest$*.java
 uk/gegc/quizmaker/features/attempt/subject/AttemptSubjectMySqlIntegrationTest.java
 uk/gegc/quizmaker/features/attempt/subject/AttemptSubjectMySqlIntegrationTest$*.java
 uk/gegc/quizmaker/features/attempt/subject/AttemptSubjectSchemaMySqlIntegrationTest.java

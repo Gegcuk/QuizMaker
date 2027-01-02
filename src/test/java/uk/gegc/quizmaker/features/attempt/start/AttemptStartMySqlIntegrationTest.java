@@ -105,6 +105,37 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStart
 class AttemptStartMySqlIntegrationTest extends AttemptStartFixture {
     @BeforeEach void prepareQuiz() { createOwnerAndQuiz(); }
 
+    @Test void cleanupChecksActualRowsAndStillResetsEmptyIdentityTables() {
+        sql.execute("CREATE TABLE cleanup_empty(id INT PRIMARY KEY)");
+        sql.execute("CREATE TABLE cleanup_identity(id INT AUTO_INCREMENT PRIMARY KEY)");
+        try {
+            sql.update("INSERT INTO cleanup_identity VALUES (50)");
+            sql.update("DELETE FROM cleanup_identity");
+            sql.update("INSERT INTO cleanup_empty VALUES (1)");
+            truncateFixtureTables("cleanup_empty", "cleanup_identity");
+            assertThat(count("cleanup_empty")).isZero();
+            sql.update("INSERT INTO cleanup_identity VALUES (NULL)");
+            assertThat(sql.queryForObject("SELECT id FROM cleanup_identity", Integer.class)).isOne();
+            sql.update("DELETE FROM cleanup_identity");
+            truncateFixtureTables("cleanup_empty", "cleanup_identity");
+            sql.update("INSERT INTO cleanup_identity VALUES (NULL)");
+            assertThat(sql.queryForObject("SELECT id FROM cleanup_identity", Integer.class)).isOne();
+        } finally {
+            sql.execute("DROP TABLE cleanup_identity, cleanup_empty");
+        }
+    }
+
+    @Test void incompletePermissionSetRollsBackTheEntireRole() {
+        int roles = count("roles");
+        int grants = count("role_permissions");
+        for (var missingOrRepeated : List.of("MISSING_FIXTURE_PERMISSION", "QUIZ_UPDATE")) {
+            assertThatThrownBy(() -> grant(ownerId, "QUIZ_UPDATE", missingOrRepeated))
+                    .isInstanceOf(AssertionError.class).hasMessageContaining("one grant per requested permission");
+            assertThat(count("roles")).isEqualTo(roles);
+            assertThat(count("role_permissions")).isEqualTo(grants);
+        }
+    }
+
     @ParameterizedTest @EnumSource(AnswerOrder.class)
     void realFiveFamilyPublicationStartsOneCoherentAttemptAndStableReplay(AnswerOrder order) throws Exception {
         var command = command(prepared(), order, "first");

@@ -18,6 +18,45 @@ def plugin(milliseconds, execution):
 
 
 class TestSummaryTest(unittest.TestCase):
+    def test_mysql_only_reports_complete_same_worker_windows_and_correlated_flyway_records(self):
+        name = "uk.gegc.quizmaker.ExampleMySqlIntegrationTest"
+        migration = ("2027-01-02T13:42:47.792Z  INFO 12 --- [main] o.f.core.internal.command.DbMigrate : "
+                     "Successfully applied 234 migrations to schema private, now at version v238 (execution time 01:14.164s)")
+        def report(end, extra=""):
+            return summarize([plugin(1, "tests-context"), f"[mysql-begin] 12 {name}",
+                              "[mysql-begin] 13 uk.gegc.quizmaker.Other", migration.replace("INFO 12", "INFO 13"),
+                              migration, extra, end,
+                              log_line(3100, f"Tests run: 2, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 3.0 s -- in {name}"),
+                              log_line(3200, "BUILD FAILURE")])
+        valid = f"[mysql-end] 12 {name} 620 20 3 10 6 2550000 523"
+        result = report(valid)
+        self.assertIn("| 620 | 20 | 3 | 10 | 6 | 2.55 | 0.523 | 234 / 74.164 |", result)
+        self.assertIn("**FAILURE**", result)
+        self.assertNotIn("private", result)
+        for end in ("", valid + " private", valid.replace("620", "1" * 19), valid.replace("12 ", "13 "),
+                    f"[mysql-end] 12 {name} unavailable"):
+            self.assertNotIn("Isolated MySQL", report(end))
+        self.assertNotIn("Isolated MySQL", report(valid, plugin(2, "tests-context-exclusive")))
+
+    def test_exam_steps_are_matched_to_complete_windows_and_bounded(self):
+        name = "uk.gegc.quizmaker.ExamTest"
+
+        def report(fields, count=2, separate=False):
+            return summarize([plugin(1, "tests-context"), f"[exam-steps] {name} {count} {fields}",
+                              plugin(2, "tests-context-exclusive") if separate else "",
+                              f"[test-phases] {name} 2 10 3000 20 1200",
+                              log_line(3100, f"Tests run: 2, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 3.0 s -- in {name}"),
+                              log_line(3200, "BUILD FAILURE")])
+
+        fields = "bank=1/90 answer=20/900 navigation=19/300 grading=1/11 restore=1/240"
+        result = report(fields)
+        self.assertIn("| 1 / 0.090 | 20 / 0.900 | 19 / 0.300 | — | 1 / 0.011 | — | 1 / 0.240 |", result)
+        self.assertIn("**FAILURE**", result)
+        self.assertNotIn("Formal exam operations", report(fields, count=1))
+        self.assertNotIn("Formal exam operations", report(fields, separate=True))
+        for invalid in ("private=1/1", "bank=1/1", "token", "restore=12345678/1", "submission=0/1"):
+            self.assertNotIn("Formal exam operations", report(fields + " " + invalid))
+
     def test_phases_match_the_same_execution_and_only_allow_bounded_numeric_fields(self):
         name = "uk.gegc.quizmaker.ExampleTest"
         lines = [plugin(1, "tests-context"),

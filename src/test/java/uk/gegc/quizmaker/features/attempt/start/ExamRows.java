@@ -7,18 +7,17 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.StringJoiner;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Committed rows for the three issued-certificate preconditions. The source is a real exam,
+ * Committed pre-release or issued exam rows. The source is a real exam,
  * built once per variant in this suite's disposable catalog. Copy parents before children with
  * FK checks and triggers active. In particular, the revision triggers rebuild scenario evidence.
  */
-final class IssuedExamRows {
-    enum Variant { SINGLE, RETAKE, RISK }
-
+final class ExamRows {
     private static final List<String> TABLES = List.of(
             "roles", "role_permissions", "users", "user_roles", "categories", "quizzes", "questions",
             "question_source_authorities", "quiz_questions", "quiz_revisions", "question_revisions",
@@ -43,7 +42,7 @@ final class IssuedExamRows {
     private record Copy(String table, String insert, int rows) {}
     private final List<Copy> copies = new ArrayList<>();
 
-    IssuedExamRows(JdbcTemplate sql, Variant variant) {
+    static Map<String, String> insertableColumns(JdbcTemplate sql) {
         // Generated columns must be computed by the destination table.
         var columns = new HashMap<String, StringJoiner>();
         sql.query("""
@@ -52,18 +51,34 @@ final class IssuedExamRows {
                 ORDER BY table_name, ordinal_position
                 """, (RowCallbackHandler) row -> columns.computeIfAbsent(row.getString(1), key -> new StringJoiner(","))
                 .add("`" + row.getString(2).replace("`", "``") + "`"));
+        var fields = new HashMap<String, String>();
         for (var table : TABLES) {
-            String filter = switch (table) {
-                case "roles" -> " WHERE role_name LIKE 'start-%'";
-                case "role_permissions" -> " WHERE role_id IN (SELECT role_id FROM roles WHERE role_name LIKE 'start-%')";
-                default -> "";
-            };
-            int rows = sql.queryForObject("SELECT COUNT(*) FROM " + table + filter, Integer.class);
+            assertThat(columns.get(table)).as("insertable columns in %s", table).isNotNull();
+            fields.put(table, columns.get(table).toString());
+        }
+        return Map.copyOf(fields);
+    }
+
+    private static String filter(String table) {
+        return switch (table) {
+            case "roles" -> " WHERE role_name LIKE 'start-%'";
+            case "role_permissions" -> " WHERE role_id IN (SELECT role_id FROM roles WHERE role_name LIKE 'start-%')";
+            default -> "";
+        };
+    }
+
+    ExamRows(JdbcTemplate sql, int slot, Map<String, String> columns) {
+        var counts = new StringJoiner(", ", "SELECT ", "");
+        for (var table : TABLES) {
+            counts.add("(SELECT COUNT(*) FROM " + table + filter(table) + ") AS `" + table + "`");
+        }
+        var sizes = sql.queryForMap(counts.toString());
+        for (var table : TABLES) {
+            int rows = ((Number) sizes.get(table)).intValue();
             if (rows == 0) continue;
-            var name = "seed_" + variant.ordinal() + "_" + table;
+            var name = "seed_" + slot + "_" + table;
             var fields = columns.get(table);
-            assertThat(fields).as("insertable columns in %s", table).isNotNull();
-            sql.execute("CREATE TABLE " + name + " AS SELECT " + fields + " FROM " + table + filter);
+            sql.execute("CREATE TABLE " + name + " AS SELECT " + fields + " FROM " + table + filter(table));
             String order = table.equals("question_option_revisions") ? " ORDER BY question_revision_id, authored_position" : "";
             copies.add(new Copy(table, "INSERT INTO " + table + " (" + fields + ") SELECT " + fields
                     + " FROM " + name + order, rows));

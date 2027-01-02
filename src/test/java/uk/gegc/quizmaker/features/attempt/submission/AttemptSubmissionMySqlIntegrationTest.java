@@ -1,6 +1,8 @@
 package uk.gegc.quizmaker.features.attempt.submission;
 
 import org.junit.jupiter.api.extension.RegisterExtension;
+import uk.gegc.quizmaker.shared.testing.FixturePermissions;
+import uk.gegc.quizmaker.shared.testing.MySqlFixtureCleanup;
 import uk.gegc.quizmaker.shared.testing.DatabaseTestTiming;
 import uk.gegc.quizmaker.features.attempt.support.AttemptQuestionBank;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -204,6 +206,7 @@ class AttemptSubmissionMySqlIntegrationTest {
 
     static final String SCHEMA = "attempt_submission_" + UUID.randomUUID().toString().replace("-", "");
     static JdbcTemplate admin;
+    private static MySqlFixtureCleanup cleanupBatch;
     static boolean schemaCreated;
     @DynamicPropertySource static void database(DynamicPropertyRegistry p) {
         String port = System.getenv().getOrDefault("TEST_MYSQL_PORT", "3306");
@@ -215,6 +218,7 @@ class AttemptSubmissionMySqlIntegrationTest {
         admin = new JdbcTemplate(new DriverManagerDataSource(base + options, user, password));
         admin.execute("CREATE DATABASE " + SCHEMA + " CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci");
         schemaCreated = true;
+        cleanupBatch = new MySqlFixtureCleanup(base + SCHEMA + options, user, password);
         p.add("spring.datasource.url", () -> base + SCHEMA + options);
         p.add("spring.datasource.username", () -> user); p.add("spring.datasource.password", () -> password);
         p.add("quizmaker.attempt.selection.seed-key-version", () -> "7");
@@ -345,15 +349,15 @@ class AttemptSubmissionMySqlIntegrationTest {
 
     @AfterEach void cleanup() {
         observer().reset(); SecurityContextHolder.clearContext();
-        tx.executeWithoutResult(s -> {
-            TARGET_TABLES.forEach(table -> sql.update("DELETE FROM " + table));
-            for (String table : List.of("question_revision_contract_bindings", "quiz_publication_receipts", "quiz_publication_heads",
-                    "quiz_revision_images", "quiz_publications", "quiz_revision_items", "question_option_revisions", "question_revisions",
-                    "quiz_revisions", "quiz_questions", "question_tags", "question_source_confirmations", "questions", "quizzes",
-                    "categories", "user_roles", "users")) sql.update("DELETE FROM " + table);
-            sql.update("DELETE rp FROM role_permissions rp JOIN roles r ON r.role_id=rp.role_id WHERE r.role_name LIKE 'acceptance-%'");
-            sql.update("DELETE FROM roles WHERE role_name LIKE 'acceptance-%'");
-        });
+        var statements = new ArrayList<String>();
+        TARGET_TABLES.forEach(table -> statements.add("DELETE FROM " + table));
+        for (String table : List.of("question_revision_contract_bindings", "quiz_publication_receipts", "quiz_publication_heads",
+                "quiz_revision_images", "quiz_publications", "quiz_revision_items", "question_option_revisions", "question_revisions",
+                "quiz_revisions", "quiz_questions", "question_tags", "question_source_confirmations", "questions", "quizzes",
+                "categories", "user_roles", "users")) statements.add("DELETE FROM " + table);
+        statements.add("DELETE rp FROM role_permissions rp JOIN roles r ON r.role_id=rp.role_id WHERE r.role_name LIKE 'acceptance-%'");
+        statements.add("DELETE FROM roles WHERE role_name LIKE 'acceptance-%'");
+        cleanupBatch.execute(statements);
     }
 
 
@@ -3293,7 +3297,7 @@ class AttemptSubmissionMySqlIntegrationTest {
         tx.executeWithoutResult(s -> {
             String role = "acceptance-" + UUID.randomUUID();
             sql.update("INSERT INTO roles(role_name,is_default) VALUES (?,FALSE)", role);
-            for (String name : names) assertThat(sql.update("INSERT INTO role_permissions(role_id,permission_id) SELECT r.role_id,p.permission_id FROM roles r CROSS JOIN permissions p WHERE r.role_name=? AND p.permission_name=?", role, name)).isEqualTo(1);
+            FixturePermissions.insert(sql, role, names);
             sql.update("INSERT INTO user_roles(user_id,role_id) SELECT UUID_TO_BIN(?),role_id FROM roles WHERE role_name=?", userId.toString(), role);
         });
     }

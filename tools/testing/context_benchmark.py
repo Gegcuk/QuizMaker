@@ -23,6 +23,8 @@ ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = ROOT / 'tools/testing/context-test-manifest.json'
 LABEL = 'quizmaker.context-run'
 MYSQL_STORAGE = ('disk', 'hybrid')
+# (InnoDB commit flush, binlog sync). Only for the disposable containers created here.
+MYSQL_WRITES = {'durable': (1, 1), 'disposable': (2, 0)}
 TMPFS_BYTES = 1024 ** 3  # Per disposable worker, allocated on demand.
 # Limit retained glibc arenas in the disposable MySQL processes equally for both storage profiles.
 MYSQL_MALLOC_ARENAS = 2
@@ -147,7 +149,12 @@ def cleanup(state_path):
     write_json(state_path.with_name('cleanup.json'), {'run_id': run_id, 'complete': True})
 
 
-def prepare(workers, output, image, port_base=33900, mysql_storage='disk'):
+def prepare(workers, output, image, port_base=33900, mysql_storage='disk', mysql_writes='durable'):
+    if mysql_writes not in MYSQL_WRITES:
+        raise ValueError('Invalid MySQL write profile')
+    flush, sync = MYSQL_WRITES[mysql_writes]
+    options = [] if mysql_writes == 'durable' else [
+        f'--innodb-flush-log-at-trx-commit={flush}', f'--sync-binlog={sync}']
     if mysql_storage not in MYSQL_STORAGE:
         raise ValueError('Invalid MySQL storage mode')
     if mysql_storage == 'hybrid' and workers < 2:
@@ -158,7 +165,7 @@ def prepare(workers, output, image, port_base=33900, mysql_storage='disk'):
     state_path = output / 'resources.json'
     run_id = uuid.uuid4().hex
     state = {'run_id': run_id, 'containers': [], 'workers': workers, 'mysql_storage': mysql_storage,
-             'malloc_arena_max': MYSQL_MALLOC_ARENAS}
+             'mysql_writes': mysql_writes, 'malloc_arena_max': MYSQL_MALLOC_ARENAS}
     if tmpfs_workers:
         state.update(tmpfs_workers=tmpfs_workers, tmpfs_bytes_per_worker=TMPFS_BYTES)
     write_json(state_path, state)
@@ -178,8 +185,8 @@ def prepare(workers, output, image, port_base=33900, mysql_storage='disk'):
                  '-p', f'127.0.0.1:{port_base + index}:3306', *mount,
                  '-e', f'MALLOC_ARENA_MAX={MYSQL_MALLOC_ARENAS}',
                  '-e', 'MYSQL_ROOT_PASSWORD=root', '-e', 'MYSQL_DATABASE=quizmaker_test',
-                 '-e', 'MYSQL_USER=bestuser', '-e', 'MYSQL_PASSWORD=bestuser', image_id])
-    servers = []
+                 '-e', 'MYSQL_USER=bestuser', '-e', 'MYSQL_PASSWORD=bestuser', image_id, *options])
+    servers, settings = [], []
     for index, name in enumerate(state['containers'], start=1):
         if index in tmpfs_workers:
             # Check the actual filesystem before accepting a benchmark with a different storage profile.
@@ -198,18 +205,24 @@ def prepare(workers, output, image, port_base=33900, mysql_storage='disk'):
                     raise RuntimeError('Test MySQL readiness timed out') from None
                 time.sleep(0.25)
         command(sql + ["CREATE DATABASE quizmaker_test_mysql; GRANT ALL ON quizmaker_test_mysql.* TO 'bestuser'@'%';"])
+        observed = command(sql + ['SELECT @@global.innodb_flush_log_at_trx_commit, @@global.sync_binlog, '
+                                  '@@global.log_bin, @@global.log_bin_trust_function_creators'])
+        if observed.split() != [str(flush), str(sync), '1', '0']:
+            raise RuntimeError(f'Unexpected MySQL write or binary logging settings on worker {index}')
+        settings.append(dict(innodb_flush_log_at_trx_commit=flush, sync_binlog=sync, log_bin=True,
+                             log_bin_trust_function_creators=False))
         servers.append(command(sql + ['SELECT @@server_uuid, VERSION(), @@transaction_isolation, @@innodb_buffer_pool_size']))
-    state.update(image=image_id, servers=servers, setup_seconds=time.monotonic() - started)
+    state.update(image=image_id, servers=servers, write_settings=settings, setup_seconds=time.monotonic() - started)
     write_json(state_path, state)
     return state
 
 
 @contextmanager
-def databases(workers, output, image, port_base=33900, mysql_storage='disk'):
+def databases(workers, output, image, port_base=33900, mysql_storage='disk', mysql_writes='durable'):
     if output.exists():
         raise ValueError('Database state directory already exists')
     try:
-        yield prepare(workers, output, image, port_base, mysql_storage)
+        yield prepare(workers, output, image, port_base, mysql_storage=mysql_storage, mysql_writes=mysql_writes)
     finally:
         state = output / 'resources.json'
         if state.exists():
@@ -362,11 +375,12 @@ def context_only_maven_arguments(output):
     return args + ['jacoco:merge@merge-context-coverage', 'jacoco:report@report-context-coverage']
 
 
-def run(workers, output, image, scope, serial=False, resource_diagnostics=False, mysql_storage='disk'):
+def run(workers, output, image, scope, serial=False, resource_diagnostics=False, mysql_storage='disk',
+        mysql_writes='durable'):
     env = safe_environment()
     before = fingerprint()
     started = time.monotonic()
-    with databases(workers, output, image, mysql_storage=mysql_storage) as state:
+    with databases(workers, output, image, mysql_storage=mysql_storage, mysql_writes=mysql_writes) as state:
         args = ['-DskipTests=false', '-Dorg.slf4j.simpleLogger.showDateTime=true']
         if resource_diagnostics:
             args += ['-Dquizmaker.tests.resources.enabled=true',
@@ -386,6 +400,7 @@ def run(workers, output, image, scope, serial=False, resource_diagnostics=False,
         if before != fingerprint():
             raise ValueError('Source/configuration changed during verification')
         result.update(commit=command(['git', 'rev-parse', 'HEAD'], cwd=ROOT), source=before, mysql_storage=mysql_storage,
+                      mysql_writes=mysql_writes,
                       bytecode=fingerprint(ROOT / 'target/classes'), workers=workers, scope=scope, serial=serial,
                       setup_seconds=state['setup_seconds'], test_seconds=elapsed, total_seconds=time.monotonic()-started)
         for name in ('surefire-reports', 'context-workers', 'context-exclusive-worker', 'jacoco-context', 'site/jacoco'):
@@ -418,6 +433,8 @@ def main():
     parser.add_argument('--scope', choices=['contexts', 'full'], default='contexts')
     parser.add_argument('--output', type=Path, default=Path('target/context-benchmark'))
     parser.add_argument('--image', default=MYSQL_IMAGE)
+    parser.add_argument('--mysql-writes', choices=MYSQL_WRITES, default='durable',
+                        help='Disposable defers log sync in throwaway workers only. Use durable for recovery tests.')
     parser.add_argument('--mysql-storage', choices=MYSQL_STORAGE, default='disk',
                         help='Hybrid keeps MySQL worker 1 on disk and uses up to 1 GiB of tmpfs per other worker')
     parser.add_argument('--serial', action='store_true')
@@ -444,7 +461,7 @@ def main():
         if output.exists():
             raise ValueError('Database state directory already exists')
         try:
-            prepare(workers[0], output, args.image, mysql_storage=args.mysql_storage)
+            prepare(workers[0], output, args.image, mysql_storage=args.mysql_storage, mysql_writes=args.mysql_writes)
         except BaseException:
             if (output / 'resources.json').exists():
                 cleanup(output / 'resources.json')
@@ -469,13 +486,15 @@ def main():
             try:
                 if args.action == 'verify':
                     run(workers[0], staging / 'verify', args.image, 'full', args.serial,
-                        resource_diagnostics=args.resource_diagnostics, mysql_storage=args.mysql_storage)
+                        resource_diagnostics=args.resource_diagnostics, mysql_storage=args.mysql_storage,
+                        mysql_writes=args.mysql_writes)
                 else:
                     maven(['-DskipTests', 'process-test-classes'], staging / 'compile.log', safe_environment())
                     baseline = None
                     for index, count in enumerate(workers + [workers[-1]] * args.repeat_selected):
                         result = run(count, staging / f'run-{index+1}-{count}', args.image, args.scope,
-                                     resource_diagnostics=args.resource_diagnostics, mysql_storage=args.mysql_storage)
+                                     resource_diagnostics=args.resource_diagnostics, mysql_storage=args.mysql_storage,
+                                     mysql_writes=args.mysql_writes)
                         if baseline is None:
                             baseline = result
                         else:

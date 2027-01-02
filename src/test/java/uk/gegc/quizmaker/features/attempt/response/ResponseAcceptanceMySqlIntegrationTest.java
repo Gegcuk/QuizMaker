@@ -1,6 +1,7 @@
 package uk.gegc.quizmaker.features.attempt.response;
 
 import org.junit.jupiter.api.extension.RegisterExtension;
+import uk.gegc.quizmaker.shared.testing.FixturePermissions;
 import uk.gegc.quizmaker.shared.testing.DatabaseTestTiming;
 import uk.gegc.quizmaker.features.attempt.support.AttemptQuestionBank;
 import uk.gegc.quizmaker.shared.testing.MySqlFixtureCleanup;
@@ -2752,7 +2753,7 @@ class ResponseAcceptanceMySqlIntegrationTest {
         tx.executeWithoutResult(s -> {
             String role = "acceptance-" + UUID.randomUUID();
             sql.update("INSERT INTO roles(role_name,is_default) VALUES (?,FALSE)", role);
-            for (String name : names) assertThat(sql.update("INSERT INTO role_permissions(role_id,permission_id) SELECT r.role_id,p.permission_id FROM roles r CROSS JOIN permissions p WHERE r.role_name=? AND p.permission_name=?", role, name)).isEqualTo(1);
+            FixturePermissions.insert(sql, role, names);
             sql.update("INSERT INTO user_roles(user_id,role_id) SELECT UUID_TO_BIN(?),role_id FROM roles WHERE role_name=?", userId.toString(), role);
         });
     }

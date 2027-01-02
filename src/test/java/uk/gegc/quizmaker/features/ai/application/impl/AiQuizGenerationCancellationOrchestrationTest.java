@@ -59,6 +59,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -457,6 +458,43 @@ class AiQuizGenerationCancellationOrchestrationTest {
         blockedFirst.completeExceptionally(new QuizGenerationCancelledException());
         orchestration.get(1, TimeUnit.SECONDS);
 
+        assertThat(service.getProgress(fixture.job().getId())).isNull();
+        verify(eventPublisher, never()).publishEvent(any(ApplicationEvent.class));
+        verify(internalBillingService, never()).release(any(), anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void siblingCancellationWhileCollectingAFailedChunkDoesNotRecordAnOrdinaryFailure() {
+        Fixture fixture = fixture(Map.of(QuestionType.MCQ_SINGLE, 2));
+        var second = new DocumentChunk();
+        second.setId(UUID.randomUUID());
+        second.setChunkIndex(1);
+        second.setContent("Another sufficiently detailed chunk that observes cancellation.");
+        fixture.document().getChunks().add(second);
+
+        var sibling = new CompletableFuture<List<Question>>();
+        class FailedChunk extends CompletableFuture<List<Question>> {
+            AiQuizGenerationServiceImpl.GenerationProgress progress;
+
+            @Override public List<Question> get() throws InterruptedException, ExecutionException {
+                // The coordinator has dequeued this failure and both callbacks are now registered.
+                progress = service.getProgress(fixture.job().getId());
+                fixture.job().setStatus(GenerationStatus.CANCELLED);
+                fixture.job().setFinalizationState(QuizGenerationFinalizationState.CANCELLED);
+                fixture.job().setBillingState(BillingState.RELEASED);
+                sibling.completeExceptionally(new QuizGenerationCancelledException());
+                return super.get();
+            }
+        }
+        var failed = new FailedChunk();
+        failed.completeExceptionally(new IllegalStateException("Synthetic chunk failure"));
+        doReturn(failed, sibling).when(service).generateQuestionsFromChunkWithJob(
+                any(DocumentChunk.class), any(), any(Difficulty.class), any(UUID.class), anyString());
+
+        service.generateQuizFromDocumentAsync(fixture.job(), fixture.request());
+
+        assertThat(sibling).isCompletedExceptionally().isNotCancelled();
+        assertThat(failed.progress.getErrors()).isEmpty();
         assertThat(service.getProgress(fixture.job().getId())).isNull();
         verify(eventPublisher, never()).publishEvent(any(ApplicationEvent.class));
         verify(internalBillingService, never()).release(any(), anyString(), anyString(), anyString());

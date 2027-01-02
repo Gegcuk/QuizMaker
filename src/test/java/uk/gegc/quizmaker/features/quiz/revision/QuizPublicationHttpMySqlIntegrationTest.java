@@ -55,6 +55,7 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import uk.gegc.quizmaker.shared.testing.FixturePermissions;
 import uk.gegc.quizmaker.features.assignment.application.AccommodationRecoveryGuard;
 import uk.gegc.quizmaker.features.assignment.application.AccommodationRetentionService;
 import uk.gegc.quizmaker.features.assignment.application.impl.AccommodationRetentionServiceImpl;
@@ -8905,13 +8906,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
             user.setRoles(new HashSet<>());
             UUID userId = users.saveAndFlush(user).getId();
             sql.update("INSERT INTO roles(role_name,is_default) VALUES (?,FALSE)", name);
-            for (String permission : permissions) {
-                assertThat(sql.update("""
-                        INSERT INTO role_permissions(role_id,permission_id)
-                        SELECT r.role_id,p.permission_id FROM roles r CROSS JOIN permissions p
-                        WHERE r.role_name=? AND p.permission_name=?
-                        """, name, permission)).isOne();
-            }
+            FixturePermissions.insert(sql, name, permissions);
             sql.update("INSERT INTO user_roles(user_id,role_id) SELECT UUID_TO_BIN(?),role_id FROM roles WHERE role_name=?",
                     userId.toString(), name);
             return userId;

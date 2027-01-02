@@ -17,6 +17,11 @@ on:
         type: choice
         default: 'disk'
         options: ['disk', 'hybrid']
+      context_mysql_writes:
+        description: 'Log sync in isolated test containers only. Select durable for server crash recovery.'
+        type: choice
+        default: 'disposable'
+        options: ['durable', 'disposable']
       resource_diagnostics:
         description: 'Collect detailed test JVM diagnostics'
         type: boolean
@@ -442,15 +447,20 @@ jobs:
         env:
           MYSQL_SERVICE_CONTAINER: ${{ job.services.mysql.id }}
           CONTEXT_MYSQL_STORAGE: ${{ inputs.context_mysql_storage || vars.CONTEXT_MYSQL_STORAGE || 'disk' }}
+          CONTEXT_MYSQL_WRITES: ${{ inputs.context_mysql_writes || vars.CONTEXT_MYSQL_WRITES || 'disposable' }}
         run: |
           set -euo pipefail
           mysql_image=$(docker inspect --type container --format '{{.Image}}' "$MYSQL_SERVICE_CONTAINER")
           python3 tools/testing/context_benchmark.py prepare --workers "$CONTEXT_TEST_WORKERS" \
             --image "$mysql_image" \
             --mysql-storage "$CONTEXT_MYSQL_STORAGE" \
+            --mysql-writes "$CONTEXT_MYSQL_WRITES" \
             --output "${RUNNER_TEMP}/context-resources"
 
       - name: Verify backend offline release gate
+        env:
+          TEST_MYSQL_ADMIN_USERNAME: root
+          TEST_MYSQL_ADMIN_PASSWORD: root
         run: |
           set -Eeuo pipefail
           echo "⏳ Waiting 2 seconds before starting tests to ensure database is fully ready..."

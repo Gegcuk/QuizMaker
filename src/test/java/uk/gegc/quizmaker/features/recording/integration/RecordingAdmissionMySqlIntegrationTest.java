@@ -239,9 +239,12 @@ class RecordingAdmissionMySqlIntegrationTest {
         verifyNoMoreInteractions(transcription);
         verifyNoInteractions(billing, generation);
         assertThat(fixture.busy).isEmpty();
-        assertThat(observer().queryForObject("SELECT COUNT(*) FROM transcription_reservations", Integer.class)).isZero();
-        assertThat(observer().queryForObject("SELECT COUNT(*) FROM token_transactions", Integer.class)).isZero();
-        assertThat(observer().queryForObject("SELECT COUNT(*) FROM quiz_generation_jobs", Integer.class)).isZero();
+        var effects = observer().queryForMap("""
+                SELECT (SELECT COUNT(*) FROM transcription_reservations) AS reservations,
+                       (SELECT COUNT(*) FROM token_transactions) AS charges,
+                       (SELECT COUNT(*) FROM quiz_generation_jobs) AS jobs
+                """);
+        assertThat(effects).containsEntry("reservations", 0L).containsEntry("charges", 0L).containsEntry("jobs", 0L);
     }
 
     private void time(Instant now) { doReturn(now).when(clock).instant(); }

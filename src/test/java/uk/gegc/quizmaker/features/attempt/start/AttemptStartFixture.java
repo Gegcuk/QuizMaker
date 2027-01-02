@@ -1,7 +1,10 @@
 package uk.gegc.quizmaker.features.attempt.start;
 
 import org.junit.jupiter.api.extension.RegisterExtension;
+import uk.gegc.quizmaker.shared.testing.FixturePermissions;
+import uk.gegc.quizmaker.shared.testing.MySqlFixtureCleanup;
 import uk.gegc.quizmaker.shared.testing.DatabaseTestTiming;
+import uk.gegc.quizmaker.shared.testing.DatabaseTestTiming.ExamStep;
 import uk.gegc.quizmaker.features.attempt.support.AttemptQuestionBank;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -215,6 +218,7 @@ abstract class AttemptStartFixture {
 
     static String schema;
     static JdbcTemplate admin;
+    private static MySqlFixtureCleanup cleanupBatch;
     static boolean schemaCreated;
     @DynamicPropertySource static void database(DynamicPropertyRegistry p) {
         String port = System.getenv().getOrDefault("TEST_MYSQL_PORT", "3306");
@@ -227,6 +231,7 @@ abstract class AttemptStartFixture {
         schema = "attempt_start_" + UUID.randomUUID().toString().replace("-", "");
         admin.execute("CREATE DATABASE " + schema + " CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci");
         schemaCreated = true;
+        cleanupBatch = new MySqlFixtureCleanup(base + schema + options, user, password);
         p.add("spring.datasource.url", () -> base + schema + options);
         p.add("spring.datasource.username", () -> user); p.add("spring.datasource.password", () -> password);
     }
@@ -556,42 +561,31 @@ abstract class AttemptStartFixture {
                     "attempt_assignment_start_binding", "assignment_publication_receipts",
                     "assignment_publication_heads", "assignment_versions", "assignment_drafts", "assignments");
         }
-        tx.executeWithoutResult(s -> {
-            for (String table : List.of("attempt_result_notification_event", "attempt_scheduled_release",
-                    "attempt_result_release", "attempt_result_created", "attempt_automatic_grade", "attempt_automatic_result"))
-                sql.update("DELETE FROM " + table);
-            sql.update("DELETE FROM attempt_expiry_receipt");
-            sql.update("DELETE FROM attempt_offline_security_event");
-            sql.update("DELETE FROM attempt_offline_removal");
-            sql.update("DELETE FROM attempt_offline_restore_checkpoint");
-            sql.update("DELETE FROM attempt_finalization_intent");
-            sql.update("DELETE FROM attempt_submission");
-            TARGET_TABLES.forEach(table -> sql.update("DELETE FROM " + table));
-            for (String table : List.of("assignment_start_test_access", "assignment_stop_test_membership", "inspection_test_permission",
-                    "result_release_configurations",
-                    "question_revision_contract_bindings",
-                    "quiz_publication_receipts", "quiz_publication_heads",
-                    "quiz_revision_images", "quiz_publications", "quiz_revision_items", "question_option_revisions", "question_revisions",
-                    "quiz_revisions", "quiz_questions", "question_tags", "question_source_confirmations", "questions", "quizzes",
-                    "categories", "user_roles", "users")) sql.update("DELETE FROM " + table);
-            sql.update("DELETE rp FROM role_permissions rp JOIN roles r ON r.role_id=rp.role_id WHERE r.role_name LIKE 'start-%'");
-            sql.update("DELETE FROM roles WHERE role_name LIKE 'start-%'");
-        });
+        var statements = new ArrayList<String>();
+        for (String table : List.of("attempt_result_notification_event", "attempt_scheduled_release",
+                "attempt_result_release", "attempt_result_created", "attempt_automatic_grade", "attempt_automatic_result"))
+            statements.add("DELETE FROM " + table);
+        statements.add("DELETE FROM attempt_expiry_receipt");
+        statements.add("DELETE FROM attempt_offline_security_event");
+        statements.add("DELETE FROM attempt_offline_removal");
+        statements.add("DELETE FROM attempt_offline_restore_checkpoint");
+        statements.add("DELETE FROM attempt_finalization_intent");
+        statements.add("DELETE FROM attempt_submission");
+        TARGET_TABLES.forEach(table -> statements.add("DELETE FROM " + table));
+        for (String table : List.of("assignment_start_test_access", "assignment_stop_test_membership", "inspection_test_permission",
+                "result_release_configurations",
+                "question_revision_contract_bindings",
+                "quiz_publication_receipts", "quiz_publication_heads",
+                "quiz_revision_images", "quiz_publications", "quiz_revision_items", "question_option_revisions", "question_revisions",
+                "quiz_revisions", "quiz_questions", "question_tags", "question_source_confirmations", "questions", "quizzes",
+                "categories", "user_roles", "users")) statements.add("DELETE FROM " + table);
+        statements.add("DELETE rp FROM role_permissions rp JOIN roles r ON r.role_id=rp.role_id WHERE r.role_name LIKE 'start-%'");
+        statements.add("DELETE FROM roles WHERE role_name LIKE 'start-%'");
+        cleanupBatch.execute(statements);
     }
 
     void truncateFixtureTables(String... tables) {
-        // The class owns this catalog. TRUNCATE leaves the immutable-row triggers installed.
-        sql.execute((org.springframework.jdbc.core.ConnectionCallback<Void>) connection -> {
-            try (var statement = connection.createStatement()) {
-                statement.execute("SET SESSION FOREIGN_KEY_CHECKS=0");
-                try {
-                    for (String table : tables) statement.execute("TRUNCATE TABLE " + table);
-                } finally {
-                    statement.execute("SET SESSION FOREIGN_KEY_CHECKS=1");
-                }
-                return null;
-            }
-        });
+        MySqlFixtureCleanup.truncatePopulated(sql, List.of(tables));
     }
 
     record AssignmentParticipant(UUID id, String name) { }
@@ -633,7 +627,11 @@ abstract class AttemptStartFixture {
     }
 
     uk.gegc.quizmaker.features.result.domain.model.AutomaticResult gradeFormal(AttemptStartService.Result start, int correct) {
-        return grades.finalizeSubmission(submitFormal(start, correct));
+        return gradeSubmission(submitFormal(start, correct));
+    }
+
+    uk.gegc.quizmaker.features.result.domain.model.AutomaticResult gradeSubmission(UUID submission) {
+        return phases.measure(ExamStep.GRADING, () -> grades.finalizeSubmission(submission));
     }
 
     UUID submitFormal(AttemptStartService.Result start, int correct) {
@@ -652,21 +650,23 @@ abstract class AttemptStartFixture {
                 assertThat(view.form().items()).hasSize(1);
                 assertThat(view.form().items().get(0).id()).isEqualTo(cursor.currentFormItemId());
             }
-            var accepted = responseAcceptance.accept(new ResponseAcceptanceService.Command(start.attemptId(), cursor.currentFormItemId(),
+            var answer = new ResponseAcceptanceService.Command(start.attemptId(), cursor.currentFormItemId(),
                     version, CommandReceipt.Key.from(UUID.randomUUID().toString()), QuestionType.TRUE_FALSE,
-                    JSON.createObjectNode().put("answer", item < correct)));
+                    JSON.createObjectNode().put("answer", item < correct));
+            var accepted = phases.measure(ExamStep.ANSWER, () -> responseAcceptance.accept(answer));
             version = accepted.stateVersion();
             if (item < 19) {
                 // The real navigation command already returns the next item and both versions.
-                var next = navigation.next(new NavigationService.NextCommand(start.attemptId(), version,
-                        cursor.version(), CommandReceipt.Key.from(UUID.randomUUID().toString()), null));
+                var move = new NavigationService.NextCommand(start.attemptId(), version,
+                        cursor.version(), CommandReceipt.Key.from(UUID.randomUUID().toString()), null);
+                var next = phases.measure(ExamStep.NAVIGATION, () -> navigation.next(move));
                 version = next.stateVersion();
                 cursor = next.cursor();
             }
         }
-        var submission = submissions.submit(new AttemptSubmissionService.Command(start.attemptId(), version, true,
-                CommandReceipt.Key.from(UUID.randomUUID().toString())));
-        return submission.submissionId();
+        var submit = new AttemptSubmissionService.Command(start.attemptId(), version, true,
+                CommandReceipt.Key.from(UUID.randomUUID().toString()));
+        return phases.measure(ExamStep.SUBMISSION, () -> submissions.submit(submit)).submissionId();
     }
 
     void releaseFormalGrade(AssignmentPublication.Result publication,
@@ -708,10 +708,35 @@ abstract class AttemptStartFixture {
         return participant;
     }
 
+    void retainExamFromBeforeApprovalStartGate(Reference reference) {
+        // Represent a publication with an admitted participant from before the new start gate.
+        // The fixture owns its catalog and restores the production immutability trigger immediately.
+        sql.execute("DROP TRIGGER assignment_version_no_update");
+        try {
+            assertThat(sql.update("""
+                    UPDATE assignment_versions SET formal_exam=JSON_SET(formal_exam, '$.certificate.approvalRequired', CAST('true' AS JSON))
+                    WHERE id=UUID_TO_BIN(?) AND assignment_id=UUID_TO_BIN(?)
+                    """, reference.snapshotId().toString(), reference.assignmentId().toString())).isOne();
+        } finally {
+            sql.execute("""
+                    CREATE TRIGGER assignment_version_no_update BEFORE UPDATE ON assignment_versions
+                    FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Published assignment is immutable'
+                    """);
+        }
+    }
+
+    Optional<uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService.Proof> proof(
+            Reference reference, uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService.Approval approval) {
+        return tx.execute(status -> examOpportunities.proof(assignmentStartContexts.getObject()
+                .lockPreviewPublication(reference, identity.resolveCurrent(UUID.randomUUID())), approval));
+    }
+
     UUID formalBooleanBank() {
-        var revision = publish(0, drafts(Collections.nCopies(40, QuestionType.TRUE_FALSE)));
-        binding.bind(quizId, revision);
-        return revision;
+        return phases.measure(ExamStep.BANK, () -> {
+            var revision = publish(0, drafts(Collections.nCopies(40, QuestionType.TRUE_FALSE)));
+            binding.bind(quizId, revision);
+            return revision;
+        });
     }
 
     static Instant formalClose() { return StartClock.INITIAL.plusSeconds(7 * 3_600L); }
@@ -892,7 +917,7 @@ abstract class AttemptStartFixture {
         tx.executeWithoutResult(s -> {
             String role = "start-" + UUID.randomUUID();
             sql.update("INSERT INTO roles(role_name,is_default) VALUES (?,FALSE)", role);
-            for (String name : names) assertThat(sql.update("INSERT INTO role_permissions(role_id,permission_id) SELECT r.role_id,p.permission_id FROM roles r CROSS JOIN permissions p WHERE r.role_name=? AND p.permission_name=?", role, name)).isEqualTo(1);
+            FixturePermissions.insert(sql, role, names);
             sql.update("INSERT INTO user_roles(user_id,role_id) SELECT UUID_TO_BIN(?),role_id FROM roles WHERE role_name=?", userId.toString(), role);
         });
     }

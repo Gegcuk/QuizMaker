@@ -92,15 +92,50 @@ class RunnerTest(unittest.TestCase):
         bench.write_json(state, {'run_id': identifier, 'containers': [name]})
         return state, name
 
+    @staticmethod
+    def docker(args, writes='1 1 1 0'):
+        if 'stat' in args:
+            return 'tmpfs 4096 262144'
+        if '@@global.sync_binlog' in args[-1]:
+            return writes
+        return 'image-id'
+
+    def test_write_profile_is_bounded_to_owned_containers_and_verified_on_every_server(self):
+        with patch.object(bench.socket, 'socket'), patch.object(bench, 'command') as command:
+            with self.assertRaises(ValueError):
+                bench.prepare(2, self.root / 'bad', 'image', mysql_writes='other')
+            command.assert_not_called()
+            command.side_effect = lambda args: self.docker(args, '2 0 1 0')
+            state = bench.prepare(4, self.root / 'fast', 'image', mysql_writes='disposable')
+            launches = [call.args[0] for call in command.call_args_list if call.args[0][1] == 'run']
+            self.assertEqual(4, len(launches))
+            for args in launches:
+                self.assertEqual(['image-id', '--innodb-flush-log-at-trx-commit=2', '--sync-binlog=0'], args[-3:])
+            self.assertEqual('disposable', state['mysql_writes'])
+            self.assertEqual(4, len(state['write_settings']))
+            self.assertEqual(4, sum('@@global.sync_binlog' in call.args[0][-1] for call in command.call_args_list))
+
+    def test_write_profile_mismatch_refuses_the_run_and_cleans_up(self):
+        for bad in ('1 0 1 0', '2 1 1 0', '2 0 0 0', '2 0 1 1', 'unknown'):
+            output = self.root / bad
+            with self.subTest(observed=bad), patch.object(bench.socket, 'socket'), \
+                 patch.object(bench, 'command', side_effect=lambda args: self.docker(args, bad)), \
+                 patch.object(bench, 'cleanup') as cleanup:
+                with self.assertRaisesRegex(RuntimeError, 'write or binary logging'), \
+                     bench.databases(2, output, 'image', mysql_writes='disposable'):
+                    self.fail('unverified profile accepted')
+                cleanup.assert_called_once_with(output / 'resources.json')
+
     def test_mysql_storage_only_changes_the_disposable_data_mount(self):
         for mode in ('disk', 'hybrid'):
             with self.subTest(storage=mode), patch.object(bench.socket, 'socket'), \
                  patch.object(bench, 'command') as command:
-                command.side_effect = lambda args: 'tmpfs 4096 262144' if 'stat' in args else 'image-id'
+                command.side_effect = self.docker
                 output = self.root / mode
                 options = {} if mode == 'disk' else {'mysql_storage': mode}
                 state = bench.prepare(4, output, 'pinned-image', **options)
                 self.assertEqual(mode, state['mysql_storage'])
+                self.assertEqual('durable', state['mysql_writes'])
                 self.assertEqual(2, state['malloc_arena_max'])
                 self.assertEqual(state, json.loads((output / 'resources.json').read_text()))
                 launches = [call.args[0] for call in command.call_args_list if call.args[0][1] == 'run']
@@ -123,7 +158,8 @@ class RunnerTest(unittest.TestCase):
         for filesystem in ('ext4 4096 262144', 'tmpfs 4096 524288'):
             output = self.root / filesystem.split()[0]
             with self.subTest(filesystem=filesystem), patch.object(bench.socket, 'socket'), \
-                 patch.object(bench, 'command', return_value=filesystem), patch.object(bench, 'cleanup') as cleanup:
+                 patch.object(bench, 'command', side_effect=lambda args: filesystem if 'stat' in args else self.docker(args)), \
+                 patch.object(bench, 'cleanup') as cleanup:
                 with self.assertRaisesRegex(RuntimeError, 'tmpfs mount'), \
                      bench.databases(2, output, 'pinned-image', mysql_storage='hybrid'):
                     self.fail('unverified storage accepted')
@@ -143,14 +179,15 @@ class RunnerTest(unittest.TestCase):
     def test_storage_selection_is_forwarded_to_all_database_launches(self):
         for action in ('prepare', 'verify', 'compare'):
             argv = ['context_benchmark.py', action, '--workers', '4', '--mysql-storage', 'hybrid',
-                    '--output', str(self.root / action)]
+                    '--mysql-writes', 'disposable', '--output', str(self.root / action)]
             with self.subTest(action=action), patch.object(bench.sys, 'argv', argv), \
                  patch.object(bench, 'prepare', side_effect=RuntimeError('at launch')) as prepare, \
                  patch.object(bench, 'maven'), patch.object(bench, 'safe_environment'), patch.object(bench, 'fingerprint'):
                 with self.assertRaisesRegex(RuntimeError, 'at launch'):
                     bench.main()
                 call = prepare.call_args
-                self.assertEqual('hybrid', call.kwargs.get('mysql_storage') or call.args[-1])
+                self.assertEqual('hybrid', call.kwargs['mysql_storage'])
+                self.assertEqual('disposable', call.kwargs['mysql_writes'])
 
     def test_cleanup_verifies_owner_label_and_removes_owned_volumes(self):
         state, name = self.state()
@@ -180,7 +217,8 @@ class RunnerTest(unittest.TestCase):
 
     def test_partial_startup_is_cleaned_without_masking_original_failure(self):
         output = self.root / 'new'
-        def failed(*_):
+        def failed(*_, **options):
+            self.assertEqual('durable', options['mysql_writes'])
             output.mkdir()
             (output / 'resources.json').write_text('{}')
             raise RuntimeError('startup failed')

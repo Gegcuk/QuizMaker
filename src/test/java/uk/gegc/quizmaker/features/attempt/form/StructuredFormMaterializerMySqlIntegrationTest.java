@@ -2466,18 +2466,61 @@ class StructuredFormMaterializerMySqlIntegrationTest {
     }
 
     private static void seedQuestionSources(UUID quiz, List<QuizRevision.Item> items) {
-        for (var item : items) {
-            var question = item.question();
-            sql.update("""
-                    INSERT INTO questions(id,type,difficulty,question,content,source_owner_id)
-                    VALUES(UUID_TO_BIN(?),?,?,?,?,UUID_TO_BIN(?))
-                    """, question.questionId().toString(), question.type().name(), question.difficulty().name(),
-                    question.questionText(), question.content(), OWNER.toString());
-            sql.update("INSERT INTO question_source_authorities(question_id,owner_id) VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?))",
-                    question.questionId().toString(), OWNER.toString());
-            sql.update("INSERT INTO quiz_questions(quiz_id,question_id) VALUES(UUID_TO_BIN(?),UUID_TO_BIN(?))",
-                    quiz.toString(), question.questionId().toString());
+        // Bind only values. Keep publication and materialization on their original observed command paths.
+        rc().executeWithoutResult(status -> {
+            for (int first = 0; first < items.size(); first += 100) {
+                var batch = items.subList(first, Math.min(first + 100, items.size()));
+                var questions = new ArrayList<Object>();
+                var owners = new ArrayList<Object>();
+                var links = new ArrayList<Object>();
+                for (var item : batch) {
+                    var q = item.question();
+                    String id = q.questionId().toString();
+                    Collections.addAll(questions, id, q.type().name(), q.difficulty().name(),
+                            q.questionText(), q.content(), OWNER.toString());
+                    Collections.addAll(owners, id, OWNER.toString());
+                    Collections.addAll(links, quiz.toString(), id);
+                }
+                var rows = String.join(",", Collections.nCopies(batch.size(), "(UUID_TO_BIN(?),?,?,?,?,UUID_TO_BIN(?))"));
+                var pairs = String.join(",", Collections.nCopies(batch.size(), "(UUID_TO_BIN(?),UUID_TO_BIN(?))"));
+                assertThat(sql.update("INSERT INTO questions(id,type,difficulty,question,content,source_owner_id) VALUES "
+                        + rows, questions.toArray())).isEqualTo(batch.size());
+                assertThat(sql.update("INSERT INTO question_source_authorities(question_id,owner_id) VALUES "
+                        + pairs, owners.toArray())).isEqualTo(batch.size());
+                assertThat(sql.update("INSERT INTO quiz_questions(quiz_id,question_id) VALUES "
+                        + pairs, links.toArray())).isEqualTo(batch.size());
+            }
+        });
+    }
+
+    @Test void questionSourceBatchesRollBackTogetherAndRetryWithExactMembership() {
+        var items = revision(51, false).items();
+        var ids = items.stream().map(item -> item.question().questionId().toString()).toList();
+        var writes = new ArrayList<Integer>();
+        source.beforeSql = (query, connection) -> {
+            if (!query.startsWith("INSERT INTO ")) return;
+            writes.add(connection);
+            if (writes.size() == 6) {
+                throw new SQLException("Rejected final question links", "45000");
+            }
+        };
+        try {
+            assertThatThrownBy(() -> seedQuestionSources(QUIZ, items)).isInstanceOf(DataAccessException.class)
+                    .hasStackTraceContaining("Rejected final question links");
+        } finally {
+            source.reset();
         }
+        assertThat(writes).hasSize(6).containsOnly(writes.get(0));
+        assertThat(named.queryForObject("SELECT COUNT(*) FROM questions WHERE BIN_TO_UUID(id) IN (:ids)",
+                Map.of("ids", ids), Integer.class)).isZero();
+        seedQuestionSources(QUIZ, items);
+        var stored = named.queryForList("""
+                SELECT BIN_TO_UUID(q.id) FROM questions q
+                JOIN question_source_authorities a ON a.question_id=q.id AND a.owner_id=q.source_owner_id
+                JOIN quiz_questions l ON l.question_id=q.id
+                WHERE l.quiz_id=UUID_TO_BIN(:quiz) AND a.owner_id=UUID_TO_BIN(:owner) AND BIN_TO_UUID(q.id) IN (:ids)
+                """, Map.of("ids", ids, "owner", OWNER.toString(), "quiz", QUIZ.toString()), String.class);
+        assertThat(stored).containsExactlyInAnyOrderElementsOf(ids);
     }
 
     private QuizCaseContentServiceImpl caseContent() {
