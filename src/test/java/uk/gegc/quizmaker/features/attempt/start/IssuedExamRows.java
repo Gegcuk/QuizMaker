@@ -62,6 +62,7 @@ final class IssuedExamRows {
             if (rows == 0) continue;
             var name = "seed_" + variant.ordinal() + "_" + table;
             var fields = columns.get(table);
+            assertThat(fields).as("insertable columns in %s", table).isNotNull();
             sql.execute("CREATE TABLE " + name + " AS SELECT " + fields + " FROM " + table + filter);
             String order = table.equals("question_option_revisions") ? " ORDER BY question_revision_id, authored_position" : "";
             copies.add(new Copy(table, "INSERT INTO " + table + " (" + fields + ") SELECT " + fields

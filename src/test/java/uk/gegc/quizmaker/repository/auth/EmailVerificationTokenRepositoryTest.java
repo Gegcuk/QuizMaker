@@ -1,15 +1,11 @@
 package uk.gegc.quizmaker.repository.auth;
 
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabase;
-import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
 import org.springframework.boot.test.autoconfigure.orm.jpa.TestEntityManager;
-import org.springframework.test.context.ActiveProfiles;
-import org.springframework.test.context.TestPropertySource;
+import org.springframework.transaction.annotation.Transactional;
 import uk.gegc.quizmaker.features.auth.domain.model.EmailVerificationToken;
 import uk.gegc.quizmaker.features.auth.domain.repository.EmailVerificationTokenRepository;
 import uk.gegc.quizmaker.features.user.domain.model.User;
@@ -20,16 +16,9 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-@Tag("db-serial")
-@DataJpaTest
-@ActiveProfiles("test-mysql")
-@AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
-@TestPropertySource(properties = {
-    "spring.flyway.enabled=false",
-    "spring.jpa.hibernate.ddl-auto=update"
-})
 @DisplayName("EmailVerificationTokenRepository Tests")
-class EmailVerificationTokenRepositoryTest {
+@Transactional
+abstract class EmailVerificationTokenRepositoryTest {
 
     @Autowired
     private EmailVerificationTokenRepository emailVerificationTokenRepository;

@@ -2,14 +2,17 @@ package uk.gegc.quizmaker.shared.testing;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.platform.commons.annotation.Testable;
 import org.junit.platform.commons.support.AnnotationSupport;
 import org.springframework.test.context.BootstrapWith;
 import org.springframework.test.context.ContextConfiguration;
 
 import javax.xml.parsers.DocumentBuilderFactory;
+import java.io.IOException;
 import java.lang.reflect.Modifier;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -28,6 +31,18 @@ class ContextTestManifestTest {
     private static final Pattern PROGRAMMATIC = Pattern.compile(
             "new\\s+(?:\\w*ApplicationContextRunner|\\w*ApplicationContext|SpringApplicationBuilder)\\s*\\("
                     + "|SpringApplication\\.(?:run|from)\\(");
+
+    @Test
+    void everyCompiledApplicationClassIsInTheJacocoAgentScope() throws IOException {
+        // Check generated classes as well. The warmup contract runs without a main compilation.
+        Path classes = ROOT.resolve("target/classes");
+        try (var files = Files.walk(classes)) {
+            assertThat(files.filter(file -> file.toString().endsWith(".class")).map(classes::relativize).toList())
+                    .isNotEmpty()
+                    .allSatisfy(file -> assertThat(file.startsWith("uk/gegc/quizmaker"))
+                            .as("JaCoCo agent must instrument %s", file).isTrue());
+        }
+    }
 
     @Test
     void everyContextAndDatabaseSuiteIsAssignedExactlyOnce() throws Exception {
@@ -57,6 +72,18 @@ class ContextTestManifestTest {
             }
         }
         assertSection(manifest, "contexts", contexts);
+        Set<String> grouped = new TreeSet<>();
+        for (String name : contexts) {
+            Class<?> type = Class.forName(name, false, getClass().getClassLoader());
+            if (AnnotationSupport.findRepeatableAnnotations(type, ExtendWith.class).stream()
+                    .flatMap(annotation -> Arrays.stream(annotation.value()))
+                    .noneMatch(extension -> extension == SharedRollbackContext.class)) continue;
+            Arrays.stream(type.getDeclaredClasses())
+                    .filter(child -> child.isAnnotationPresent(Nested.class))
+                    .filter(ContextTestManifestTest::runnable)
+                    .map(Class::getName).forEach(grouped::add);
+        }
+        assertSection(manifest, "grouped_contexts", grouped);
         assertSection(manifest, "database_companions", database);
         assertSection(manifest, "excluded", excluded);
         assertSection(manifest, "not_discovered", dormant);

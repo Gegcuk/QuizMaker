@@ -6,7 +6,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import uk.gegc.quizmaker.BaseIntegrationTest;
+import uk.gegc.quizmaker.TransactionalIntegrationFixture;
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
 import uk.gegc.quizmaker.features.question.domain.model.Question;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
@@ -31,7 +31,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @DisplayName("RepetitionController Query Integration Tests")
-class RepetitionControllerQueryIntegrationTest extends BaseIntegrationTest {
+public abstract class RepetitionControllerQueryIntegrationTest extends TransactionalIntegrationFixture {
 
     @Autowired
     private ObjectMapper objectMapper;

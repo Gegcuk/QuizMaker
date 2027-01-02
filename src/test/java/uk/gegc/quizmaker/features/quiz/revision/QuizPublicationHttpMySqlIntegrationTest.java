@@ -103,7 +103,12 @@ import uk.gegc.quizmaker.features.user.domain.model.PermissionName;
 import uk.gegc.quizmaker.features.auth.application.AuthSessionService;
 import uk.gegc.quizmaker.features.question.application.QuestionContracts;
 import uk.gegc.quizmaker.features.question.application.impl.QuestionTranslationServiceImpl;
+import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
+import uk.gegc.quizmaker.features.question.domain.model.DifficultyLevel;
+import uk.gegc.quizmaker.features.question.domain.model.Question;
 import uk.gegc.quizmaker.features.question.domain.model.QuestionType;
+import uk.gegc.quizmaker.features.question.domain.repository.QuestionRepository;
+import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRepository;
 import uk.gegc.quizmaker.features.quiz.api.QuizScenarioAuthoringController;
 import uk.gegc.quizmaker.features.quiz.application.QuizRubricAuthoring;
 import uk.gegc.quizmaker.features.quiz.application.QuizScenarioRevisionService;
@@ -227,6 +232,8 @@ class QuizPublicationHttpMySqlIntegrationTest {
     @Autowired JdbcTemplate sql;
     @Autowired PlatformTransactionManager transactions;
     @Autowired UserRepository users;
+    @Autowired QuestionRepository fixtureQuestions;
+    @Autowired QuizRepository fixtureQuizzes;
     @Autowired AuthSessionService auth;
     @Autowired QuizPublicationRepository publications;
     @Autowired PublicationFaults faults;
@@ -255,6 +262,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
 
         @Override
         public void afterTestClass(TestContext ignored) {
+            formalBank = null;
             admin().execute("DROP DATABASE IF EXISTS " + CATALOG + "_a31");
             admin().execute("DROP DATABASE IF EXISTS " + CATALOG);
         }
@@ -8650,7 +8658,7 @@ class QuizPublicationHttpMySqlIntegrationTest {
     }
 
     private FormalExam publishFormalExam(Persona teacher, List<Persona> roster, long releaseDelay, Instant opens) throws Exception {
-        var draft = draft(teacher, 40);
+        var draft = formalExamDraft(teacher);
         var revision = uuid(publishBody(teacher, draft.id(), UUID.randomUUID(), 0, draft.questions()), "quizRevisionId");
         var close = Instant.now().truncatedTo(ChronoUnit.SECONDS).plusSeconds(900);
         var release = body(request(teacher, post(API + "/" + draft.id() + "/revisions/" + revision
@@ -8701,6 +8709,73 @@ class QuizPublicationHttpMySqlIntegrationTest {
 
     private record FormalExam(UUID assignment, UUID revision, Instant close, ObjectNode launch, long version, UUID release) {
         String startPath() { return "/api/v2/attempts/assignments/" + assignment + "/formal"; }
+    }
+
+    // Only the uniform 40-question bank used as a precondition for assignment tests is reusable.
+    // The catalog belongs to this serial suite. Never retain an entity, ID, token or mutable JSON node.
+    private static List<FormalQuestion> formalBank;
+
+    private record FormalQuestion(String text, String content, DifficultyLevel level) { }
+
+    private Draft formalExamDraft(Persona teacher) throws Exception {
+        if (formalBank == null) {
+            var original = draft(teacher, 40);
+            formalBank = formalQuestions(teacher, original);
+            return original;
+        }
+
+        // Exercise both creation endpoints with this teacher, then persist the other 39 independent
+        // questions together. Publication, release configuration and assignment still go through HTTP.
+        var first = draft(teacher, 1);
+        var ids = new ArrayList<>(first.questions());
+        fresh(() -> {
+            var quiz = fixtureQuizzes.findById(first.id()).orElseThrow();
+            assertThat(quiz.getCreator().getId()).isEqualTo(teacher.id());
+            var copies = new ArrayList<Question>();
+            for (var seed : formalBank.subList(1, formalBank.size())) {
+                var question = new Question();
+                question.setType(QuestionType.TRUE_FALSE);
+                question.setQuestionText(seed.text());
+                question.setContent(seed.content());
+                question.setDifficulty(Difficulty.EASY);
+                if (seed.level() != null) question.recordDifficulty(seed.level());
+                question.establishSourceOwner(teacher.id());
+                question.setQuizId(new ArrayList<>(List.of(quiz)));
+                copies.add(question);
+            }
+            fixtureQuestions.saveAllAndFlush(copies).forEach(question -> ids.add(question.getId()));
+            return null;
+        });
+        var copy = new Draft(first.id(), List.copyOf(ids));
+        assertThat(formalQuestions(teacher, copy)).isEqualTo(formalBank);
+        return copy;
+    }
+
+    private List<FormalQuestion> formalQuestions(Persona teacher, Draft draft) {
+        assertThat(draft.questions()).hasSize(40).doesNotHaveDuplicates();
+        var byId = fixtureQuestions.findBatchQuestions(draft.id(), draft.questions()).stream()
+                .collect(java.util.stream.Collectors.toMap(Question::getId, question -> question));
+        assertThat(byId).hasSize(40);
+        assertThat(sql.queryForObject("""
+                SELECT COUNT(*) FROM quiz_questions q
+                JOIN question_source_authorities a ON a.question_id=q.question_id
+                WHERE q.quiz_id=UUID_TO_BIN(?) AND a.owner_id=UUID_TO_BIN(?)
+                """, Integer.class, draft.id().toString(), teacher.id().toString())).isEqualTo(40);
+        return draft.questions().stream().map(id -> {
+            var question = byId.get(id);
+            assertThat(question.getType()).isEqualTo(QuestionType.TRUE_FALSE);
+            assertThat(question.getDifficulty()).isEqualTo(Difficulty.EASY);
+            assertThat(question.getSourceOwnerId()).isEqualTo(teacher.id());
+            return new FormalQuestion(question.getQuestionText(), question.getContent(), question.recordedDifficulty());
+        }).toList();
+    }
+
+    @Test
+    void formalExamDraftsKeepSeparateQuestionsAndOwnersForIdenticalContent() throws Exception {
+        var first = formalExamDraft(author("QUIZ_UPDATE"));
+        var second = formalExamDraft(author("QUIZ_UPDATE"));
+        assertThat(first.id()).isNotEqualTo(second.id());
+        assertThat(first.questions()).doesNotContainAnyElementsOf(second.questions());
     }
 
     private Draft d38Draft(Persona teacher) throws Exception {

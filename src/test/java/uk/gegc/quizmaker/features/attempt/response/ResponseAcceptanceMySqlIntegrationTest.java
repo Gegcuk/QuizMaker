@@ -3,6 +3,7 @@ package uk.gegc.quizmaker.features.attempt.response;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import uk.gegc.quizmaker.shared.testing.DatabaseTestTiming;
 import uk.gegc.quizmaker.features.attempt.support.AttemptQuestionBank;
+import uk.gegc.quizmaker.shared.testing.MySqlFixtureCleanup;
 import uk.gegc.quizmaker.features.attempt.api.*;
 import uk.gegc.quizmaker.features.attempt.application.ResponseBatchAcceptanceService;
 import uk.gegc.quizmaker.features.result.application.PublicPracticeResultWork;
@@ -245,6 +246,7 @@ class ResponseAcceptanceMySqlIntegrationTest {
 
     static final String SCHEMA = "attempt_acceptance_" + UUID.randomUUID().toString().replace("-", "");
     static JdbcTemplate admin;
+    private static MySqlFixtureCleanup cleanupBatch;
     static boolean schemaCreated;
     @DynamicPropertySource static void database(DynamicPropertyRegistry p) {
         String port = System.getenv().getOrDefault("TEST_MYSQL_PORT", "3306");
@@ -256,6 +258,7 @@ class ResponseAcceptanceMySqlIntegrationTest {
         admin = new JdbcTemplate(new DriverManagerDataSource(base + options, user, password));
         admin.execute("CREATE DATABASE " + SCHEMA + " CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci");
         schemaCreated = true;
+        cleanupBatch = new MySqlFixtureCleanup(base + SCHEMA + options, user, password);
         p.add("spring.datasource.url", () -> base + SCHEMA + options);
         p.add("spring.datasource.username", () -> user); p.add("spring.datasource.password", () -> password);
     }
@@ -324,7 +327,12 @@ class ResponseAcceptanceMySqlIntegrationTest {
     @BeforeEach void setup() {
         ((AdjustableClock)context.getBean(Clock.class)).now=Instant.parse("2026-11-05T12:00:00Z");
         tx = new TransactionTemplate(manager); tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED); observer().reset();
-        username = "acceptance-" + UUID.randomUUID().toString().substring(0, 12);
+        createParticipantQuiz("acceptance-" + UUID.randomUUID().toString().substring(0, 12));
+    }
+
+    private void createParticipantQuiz(String name) {
+        username = name;
+        // The setup helpers join this transaction. Each participant starts with a committed, independent quiz.
         tx.executeWithoutResult(status -> {
             ownerId = user(username, true);
             grant(ownerId, "ATTEMPT_READ", "ATTEMPT_CREATE");
@@ -335,15 +343,15 @@ class ResponseAcceptanceMySqlIntegrationTest {
 
     @AfterEach void cleanup() {
         observer().reset(); SecurityContextHolder.clearContext();
-        tx.executeWithoutResult(s -> {
-            TARGET_TABLES.forEach(table -> sql.update("DELETE FROM " + table));
-            for (String table : List.of("question_revision_contract_bindings", "quiz_publication_receipts", "quiz_publication_heads",
-                    "quiz_revision_images", "quiz_publications", "quiz_revision_items", "question_option_revisions", "question_revisions",
-                    "quiz_revisions", "quiz_questions", "question_tags", "question_source_confirmations", "questions", "quizzes",
-                    "categories", "user_roles", "users")) sql.update("DELETE FROM " + table);
-            sql.update("DELETE rp FROM role_permissions rp JOIN roles r ON r.role_id=rp.role_id WHERE r.role_name LIKE 'acceptance-%'");
-            sql.update("DELETE FROM roles WHERE role_name LIKE 'acceptance-%'");
-        });
+        var statements = new ArrayList<String>();
+        TARGET_TABLES.forEach(table -> statements.add("DELETE FROM " + table));
+        for (String table : List.of("question_revision_contract_bindings", "quiz_publication_receipts", "quiz_publication_heads",
+                "quiz_revision_images", "quiz_publications", "quiz_revision_items", "question_option_revisions", "question_revisions",
+                "quiz_revisions", "quiz_questions", "question_tags", "question_source_confirmations", "questions", "quizzes",
+                "categories", "user_roles", "users")) statements.add("DELETE FROM " + table);
+        statements.add("DELETE rp FROM role_permissions rp JOIN roles r ON r.role_id=rp.role_id WHERE r.role_name LIKE 'acceptance-%'");
+        statements.add("DELETE FROM roles WHERE role_name LIKE 'acceptance-%'");
+        cleanupBatch.execute(statements);
     }
 
 
@@ -987,8 +995,7 @@ class ResponseAcceptanceMySqlIntegrationTest {
         var leftItems=delivery.read(left.attemptId()).form().items(); String leftUser=username;
         if(populated) responses.accept(answer(left.attemptId(),leftItems.get(0),1,"left-existing"));
         var a=batch(left.attemptId(),leftItems.subList(populated?1:0,5),populated?2:1,"independent-left");
-        username="independent-"+UUID.randomUUID().toString().substring(0,12); ownerId=user(username,true);
-        grant(ownerId,"ATTEMPT_READ","ATTEMPT_CREATE"); quizId=newQuiz(); authenticate(username);
+        createParticipantQuiz("independent-" + UUID.randomUUID().toString().substring(0, 12));
         var right=starts.start(command(prepared(),AnswerOrder.AUTHORED,"independent-right-start"));
         var rightItems=delivery.read(right.attemptId()).form().items(); String rightUser=username;
         if(populated) responses.accept(answer(right.attemptId(),rightItems.get(0),1,"right-existing"));
@@ -1050,8 +1057,8 @@ class ResponseAcceptanceMySqlIntegrationTest {
         var initial=batch(started.attemptId(),items.subList(0,acceptedCount),1,"held-read-initial"); var original=batches.acceptBatch(initial);
         UUID receipt=UUID.fromString(sql.queryForObject("SELECT BIN_TO_UUID(command_id) FROM attempt_response_batch_result WHERE attempt_id=UUID_TO_BIN(?)",String.class,started.attemptId().toString()));
         var readCommand=replay?initial:batch(started.attemptId(),items.subList(acceptedCount,acceptedCount+1),acceptedCount+1,"held-read-next");
-        username="independent-large-"+UUID.randomUUID().toString().substring(0,10);ownerId=user(username,true);
-        grant(ownerId,"ATTEMPT_READ","ATTEMPT_CREATE");quizId=newQuiz();authenticate(username);String writerUser=username;
+        createParticipantQuiz("independent-large-" + UUID.randomUUID().toString().substring(0, 10));
+        String writerUser = username;
         var otherRevision = publish(0, drafts(QuestionType.TRUE_FALSE, 500));
         binding.bind(quizId, otherRevision);
         var other=starts.start(command(otherRevision,AnswerOrder.AUTHORED,"independent-large-start"));

@@ -30,6 +30,16 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(['example.Outer'], result['suites'])
         self.assertEqual([['example.Outer$Nested', 'scenario[1]'], ['example.Outer$Nested', 'scenario[2]']], result['cases'])
 
+    def test_empty_parent_and_one_successful_child_cannot_hide_a_missing_group(self):
+        self.report('example.Outer', cases=())
+        self.report('example.Outer$First')
+        data = dict(contexts=['example.Outer'], database_companions=[], excluded=[], not_discovered=[],
+                    grouped_contexts=['example.Outer$First', 'example.Outer$Second'])
+        with patch.object(bench, 'inventory', return_value=data), patch.object(
+                bench, 'reports', return_value=bench.reports(self.root)):
+            with self.assertRaisesRegex(ValueError, 'grouped context'):
+                bench.check_evidence(1, 'full', accelerated=False, target=self.root)
+
     def test_missing_failed_skipped_and_duplicate_results_never_succeed(self):
         with self.assertRaises(ValueError):
             bench.reports(self.root)
@@ -81,6 +91,66 @@ class RunnerTest(unittest.TestCase):
         name = 'qm-context-' + identifier + '-1'
         bench.write_json(state, {'run_id': identifier, 'containers': [name]})
         return state, name
+
+    def test_mysql_storage_only_changes_the_disposable_data_mount(self):
+        for mode in ('disk', 'hybrid'):
+            with self.subTest(storage=mode), patch.object(bench.socket, 'socket'), \
+                 patch.object(bench, 'command') as command:
+                command.side_effect = lambda args: 'tmpfs 4096 262144' if 'stat' in args else 'image-id'
+                output = self.root / mode
+                options = {} if mode == 'disk' else {'mysql_storage': mode}
+                state = bench.prepare(4, output, 'pinned-image', **options)
+                self.assertEqual(mode, state['mysql_storage'])
+                self.assertEqual(2, state['malloc_arena_max'])
+                self.assertEqual(state, json.loads((output / 'resources.json').read_text()))
+                launches = [call.args[0] for call in command.call_args_list if call.args[0][1] == 'run']
+                self.assertEqual(4, len(launches))
+                expected = [2, 3, 4] if mode == 'hybrid' else []
+                self.assertEqual(expected, state.get('tmpfs_workers', []))
+                checked = [call.args[0][2] for call in command.call_args_list if 'stat' in call.args[0]]
+                self.assertEqual([state['containers'][i - 1] for i in expected], checked)
+                for index, args in enumerate(launches, start=1):
+                    self.assertEqual('image-id', args[-1])
+                    self.assertIn(('-e', 'MALLOC_ARENA_MAX=2'), list(zip(args, args[1:])))
+                    if index not in expected:
+                        self.assertNotIn('--tmpfs', args)
+                    else:
+                        self.assertEqual(1024 ** 3, state['tmpfs_bytes_per_worker'])
+                        self.assertEqual('/var/lib/mysql:rw,noexec,nosuid,nodev,size=1073741824,mode=0750',
+                                         args[args.index('--tmpfs') + 1])
+
+    def test_unexpected_mount_or_size_stops_before_maven_and_cleans_owned_workers(self):
+        for filesystem in ('ext4 4096 262144', 'tmpfs 4096 524288'):
+            output = self.root / filesystem.split()[0]
+            with self.subTest(filesystem=filesystem), patch.object(bench.socket, 'socket'), \
+                 patch.object(bench, 'command', return_value=filesystem), patch.object(bench, 'cleanup') as cleanup:
+                with self.assertRaisesRegex(RuntimeError, 'tmpfs mount'), \
+                     bench.databases(2, output, 'pinned-image', mysql_storage='hybrid'):
+                    self.fail('unverified storage accepted')
+                cleanup.assert_called_once_with(output / 'resources.json')
+                self.assertEqual(2, len(json.loads((output / 'resources.json').read_text())['containers']))
+
+    def test_invalid_storage_never_creates_containers(self):
+        with patch.object(bench, 'command') as command, self.assertRaises(ValueError):
+            bench.prepare(1, self.root / 'invalid', 'pinned-image', mysql_storage='other')
+        command.assert_not_called()
+
+    def test_hybrid_cannot_silently_benchmark_just_the_disk_worker(self):
+        with patch.object(bench, 'command') as command, self.assertRaisesRegex(ValueError, 'at least two'):
+            bench.prepare(1, self.root / 'only-one', 'pinned-image', mysql_storage='hybrid')
+        command.assert_not_called()
+
+    def test_storage_selection_is_forwarded_to_all_database_launches(self):
+        for action in ('prepare', 'verify', 'compare'):
+            argv = ['context_benchmark.py', action, '--workers', '4', '--mysql-storage', 'hybrid',
+                    '--output', str(self.root / action)]
+            with self.subTest(action=action), patch.object(bench.sys, 'argv', argv), \
+                 patch.object(bench, 'prepare', side_effect=RuntimeError('at launch')) as prepare, \
+                 patch.object(bench, 'maven'), patch.object(bench, 'safe_environment'), patch.object(bench, 'fingerprint'):
+                with self.assertRaisesRegex(RuntimeError, 'at launch'):
+                    bench.main()
+                call = prepare.call_args
+                self.assertEqual('hybrid', call.kwargs.get('mysql_storage') or call.args[-1])
 
     def test_cleanup_verifies_owner_label_and_removes_owned_volumes(self):
         state, name = self.state()

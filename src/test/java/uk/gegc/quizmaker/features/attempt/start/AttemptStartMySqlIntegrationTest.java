@@ -2696,7 +2696,7 @@ class AttemptStartMySqlIntegrationTest extends AttemptStartFixture {
     }
 
     private UUID formalBank() {
-        var bank = drafts(IntStream.range(0, 40).mapToObj(i -> FAMILIES.get(i % FAMILIES.size())).toList());
+        var bank = mixedDrafts(40);
         var revision = publish(0, bank);
         binding.bind(quizId, revision);
         return revision;
@@ -3013,12 +3013,44 @@ class AttemptStartMySqlIntegrationTest extends AttemptStartFixture {
         assertThat(policy.at("/policy/timing/mode").asText()).isEqualTo("NONE");
     }
 
+    private List<UUID> mixedDrafts(int size) {
+        return drafts(IntStream.range(0, size).mapToObj(i -> FAMILIES.get(i % FAMILIES.size())).toList());
+    }
+
+    @Test
+    void draftBanksCommitOnceAndLoadTheQuizOnceRegardlessOfSize() {
+        for (int size : List.of(5, 40)) {
+            quizId = newQuiz();
+            var commits = new AtomicInteger();
+            observer().reset();
+            observer().afterCommit = connection -> commits.incrementAndGet();
+            List<UUID> ids;
+            try {
+                ids = mixedDrafts(size);
+                assertThat(commits.get()).isOne();
+                assertThat(observer().selects.stream()
+                        .filter(statement -> statement.toLowerCase(Locale.ROOT).contains(" from quizzes "))).hasSize(1);
+            } finally {
+                observer().reset();
+            }
+            assertThat(ids).hasSize(size).doesNotHaveDuplicates();
+            var saved = questions.findBatchQuestions(quizId, ids).stream()
+                    .collect(java.util.stream.Collectors.toMap(Question::getId, question -> question));
+            assertThat(saved).hasSize(size);
+            for (int i = 0; i < ids.size(); i++) {
+                var question = saved.get(ids.get(i));
+                assertThat(question.getType()).isEqualTo(FAMILIES.get(i % FAMILIES.size()));
+                assertThat(question.getSourceOwnerId()).isEqualTo(ownerId);
+            }
+        }
+    }
+
     @Test void sourceAndRelationshipReadsStayBoundedAcrossSeveralQuizzesAndLargerForms(TestReporter reporter) {
         List<Integer> reads = new ArrayList<>();
         List<Integer> replayReads = new ArrayList<>();
         for (int size : List.of(5, 10, 20)) {
             quizId = newQuiz();
-            var ids = drafts(IntStream.range(0, size).mapToObj(i -> FAMILIES.get(i % FAMILIES.size())).toList());
+            var ids = mixedDrafts(size);
             UUID revision = publish(0, ids); binding.bind(quizId, revision);
             var command = command(revision, AnswerOrder.AUTHORED, "measure-" + size);
             observer().selects.clear();
@@ -3746,7 +3778,7 @@ class AttemptStartMySqlIntegrationTest extends AttemptStartFixture {
         var counts = new ArrayList<Integer>();
         for (int size : List.of(5, 10, 20)) {
             quizId = newQuiz();
-            UUID revision = publish(0, drafts(IntStream.range(0, size).mapToObj(i -> FAMILIES.get(i % FAMILIES.size())).toList())); binding.bind(quizId, revision);
+            UUID revision = publish(0, mixedDrafts(size)); binding.bind(quizId, revision);
             var command = selected(command(revision, AnswerOrder.AUTHORED, "selected-size-" + size), Configuration.randomCount(size / 2));
             observer().selects.clear(); var result = randomStarts().start(command); counts.add(observer().selects.size());
             assertThat(tx.execute(status -> formRepository.findSelection(ownerId, result.formId()).orElseThrow()).random().candidateCount()).isEqualTo(size);
@@ -4297,7 +4329,7 @@ class AttemptStartMySqlIntegrationTest extends AttemptStartFixture {
         var selectCounts = new ArrayList<Integer>();
         for (int size : List.of(5, 10, 20)) {
             quizId = newQuiz();
-            var ids = drafts(IntStream.range(0, size).mapToObj(i -> FAMILIES.get(i % FAMILIES.size())).toList());
+            var ids = mixedDrafts(size);
             var revision = publish(0, ids);
             binding.bind(quizId, revision);
             var request = offlineCommand(starts.start(command(revision, AnswerOrder.AUTHORED, "download-rows-" + size)));
@@ -4897,7 +4929,7 @@ class AttemptStartMySqlIntegrationTest extends AttemptStartFixture {
         var retryReads = new ArrayList<Integer>();
         for (int size : List.of(5, 10, 20)) {
             quizId = newQuiz();
-            var ids = drafts(IntStream.range(0, size).mapToObj(i -> FAMILIES.get(i % FAMILIES.size())).toList());
+            var ids = mixedDrafts(size);
             var revision = publish(0, ids);
             binding.bind(quizId, revision);
             var request = offlineCommand(starts.start(command(revision, AnswerOrder.AUTHORED, "offline-rows-" + size)));

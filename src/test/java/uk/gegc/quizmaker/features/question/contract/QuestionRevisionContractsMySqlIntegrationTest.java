@@ -23,6 +23,7 @@ import uk.gegc.quizmaker.features.question.domain.repository.QuestionContractBin
 import uk.gegc.quizmaker.features.question.infra.repository.JdbcQuestionContractBindingRepository;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRevisionRepository;
 import uk.gegc.quizmaker.features.quiz.infra.repository.JdbcQuizRevisionRepository;
+import uk.gegc.quizmaker.shared.testing.MySqlFixtureCleanup;
 
 import javax.sql.DataSource;
 import java.lang.reflect.InvocationTargetException;
@@ -43,6 +44,7 @@ class QuestionRevisionContractsMySqlIntegrationTest {
     private static final String BINDING_HISTORY = "flyway_contract_binding_history";
     private static ObservedDataSource source;
     private static JdbcTemplate sql;
+    private static MySqlFixtureCleanup cleanup;
     private static DataSourceTransactionManager manager;
     private static QuizRevisionRepository revisions;
     private static QuestionRevisionContractService service;
@@ -51,10 +53,12 @@ class QuestionRevisionContractsMySqlIntegrationTest {
     static void connect() {
         String port = System.getenv().getOrDefault("TEST_MYSQL_PORT", "3306");
         if (!port.matches("[0-9]{1,5}")) throw new IllegalArgumentException("Invalid test MySQL port");
-        source = new ObservedDataSource(new DriverManagerDataSource("jdbc:mysql://127.0.0.1:" + port
-                + "/quizmaker_test_mysql?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC",
-                System.getenv().getOrDefault("SPRING_DATASOURCE_USERNAME", "bestuser"),
-                System.getenv().getOrDefault("SPRING_DATASOURCE_PASSWORD", "bestuser")));
+        String url = "jdbc:mysql://127.0.0.1:" + port
+                + "/quizmaker_test_mysql?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC";
+        String user = System.getenv().getOrDefault("SPRING_DATASOURCE_USERNAME", "bestuser");
+        String password = System.getenv().getOrDefault("SPRING_DATASOURCE_PASSWORD", "bestuser");
+        source = new ObservedDataSource(new DriverManagerDataSource(url, user, password));
+        cleanup = new MySqlFixtureCleanup(url, user, password);
         sql = new JdbcTemplate(source);
         manager = new DataSourceTransactionManager(source);
         revisions = proxy(new JdbcQuizRevisionRepository(new NamedParameterJdbcTemplate(source)), manager);
@@ -80,13 +84,15 @@ class QuestionRevisionContractsMySqlIntegrationTest {
         source.fault = null;
         source.gate = null;
         source.scopeLockAttempt = null;
-        // Each statement commits on a fresh connection. Scenario transactions have already ended.
-        // Keep FK enforcement enabled and delete children before parents.
-        for (String table : List.of("contract_transaction_receipts", "question_revision_contract_bindings",
-                "quiz_revision_items", "question_option_revisions", "quiz_revisions", "question_revisions",
-                "contract_legacy_fixture")) {
-            sql.update("DELETE FROM " + table);
-        }
+        // Commit cleanup on one independent connection, children first, with FK checks enabled.
+        cleanup.execute(List.of(
+                "DELETE FROM contract_transaction_receipts",
+                "DELETE FROM question_revision_contract_bindings",
+                "DELETE FROM quiz_revision_items",
+                "DELETE FROM question_option_revisions",
+                "DELETE FROM quiz_revisions",
+                "DELETE FROM question_revisions",
+                "DELETE FROM contract_legacy_fixture"));
         source.reset(); // Fixture SQL must not contribute to bounded-query or rollback assertions.
     }
 

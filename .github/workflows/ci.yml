@@ -12,6 +12,11 @@ on:
         type: choice
         default: '0'
         options: ['0', '1', '2', '4']
+      context_mysql_storage:
+        description: 'MySQL storage (hybrid requires 2 or 4 workers, uses 1 GiB tmpfs limit per worker after the first)'
+        type: choice
+        default: 'disk'
+        options: ['disk', 'hybrid']
       resource_diagnostics:
         description: 'Collect detailed test JVM diagnostics'
         type: boolean
@@ -166,8 +171,8 @@ jobs:
         run: |
           ./mvnw -B -DskipTests dependency:go-offline
           # go-offline misses annotationProcessorPaths and the configured provider's runtime closure.
-          # This pure contract test uses no Spring context, database, or external provider client.
-          ./mvnw -B -DskipTests=false -Dtest=MavenVerificationContractTest test
+          # Exercise both with a single source file. The offline gate rebuilds the entire project.
+          ./mvnw -B -Pci-warmup -DskipTests=false -Dtest=MavenVerificationContractTest clean test
 
       - name: Ensure network namespace and recording conversion tools are available
         run: |
@@ -436,11 +441,13 @@ jobs:
         if: env.CONTEXT_TEST_WORKERS != '0'
         env:
           MYSQL_SERVICE_CONTAINER: ${{ job.services.mysql.id }}
+          CONTEXT_MYSQL_STORAGE: ${{ inputs.context_mysql_storage || vars.CONTEXT_MYSQL_STORAGE || 'disk' }}
         run: |
           set -euo pipefail
           mysql_image=$(docker inspect --type container --format '{{.Image}}' "$MYSQL_SERVICE_CONTAINER")
           python3 tools/testing/context_benchmark.py prepare --workers "$CONTEXT_TEST_WORKERS" \
             --image "$mysql_image" \
+            --mysql-storage "$CONTEXT_MYSQL_STORAGE" \
             --output "${RUNNER_TEMP}/context-resources"
 
       - name: Verify backend offline release gate

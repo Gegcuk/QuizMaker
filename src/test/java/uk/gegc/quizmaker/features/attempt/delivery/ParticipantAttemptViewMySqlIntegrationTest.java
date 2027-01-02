@@ -716,13 +716,22 @@ class ParticipantAttemptViewMySqlIntegrationTest {
         assertThat(targetSnapshot()).isEqualTo(before); org.mockito.Mockito.verifyNoInteractions(legacy);
     }
 
-    @ParameterizedTest @ValueSource(strings = {"order", "item", "policy-json", "binding", "fingerprint", "fingerprint-version", "unverified", "form-position"})
+    @ParameterizedTest @ValueSource(strings = {"order", "item", "policy-json", "binding", "fingerprint", "fingerprint-version", "unverified", "form-position", "option-count"})
     void corruptionNeverBecomesAPartialViewOrLegacyRead(String fault) {
         var started = starts.start(command(prepared(), AnswerOrder.AUTHORED, "view"));
-        assertThat(view(started.attemptId()).items()).hasSize(5);
+        var items = view(started.attemptId()).items();
+        assertThat(items).hasSize(5);
         tx.executeWithoutResult(s -> {
             switch (fault) {
-                case "order" -> sql.update("DELETE FROM attempt_form_option LIMIT 1");
+                case "order", "option-count" -> {
+                    // Removing the first choice leaves a gap. Removing the last leaves a short, contiguous list.
+                    var options = ((AttemptFormResponse.Choices) items.get(0).content()).options();
+                    assertThat(options).hasSizeGreaterThan(1);
+                    int position = fault.equals("order") ? 0 : options.size() - 1;
+                    assertThat(sql.update("DELETE FROM attempt_form_option WHERE form_id=UUID_TO_BIN(?) "
+                                    + "AND item_id=UUID_TO_BIN(?) AND position=?",
+                            started.formId().toString(), items.get(0).id().toString(), position)).isOne();
+                }
                 case "item" -> sql.update("UPDATE attempt_form SET item_count=item_count+1");
                 case "policy-json" -> sql.update("UPDATE attempt_policy_snapshot SET canonical_json='{}'");
                 case "binding" -> sql.update("UPDATE question_revision_contract_bindings SET binding_hash=REPEAT('0',64)");

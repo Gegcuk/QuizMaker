@@ -9,7 +9,7 @@ import org.springframework.security.authentication.UsernamePasswordAuthenticatio
 import org.springframework.security.core.Authentication;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.web.server.ResponseStatusException;
-import uk.gegc.quizmaker.BaseIntegrationTest;
+import uk.gegc.quizmaker.TransactionalIntegrationFixture;
 import uk.gegc.quizmaker.features.auth.api.dto.LinkedAccountsResponse;
 import uk.gegc.quizmaker.features.auth.api.dto.OAuthAccountDto;
 import uk.gegc.quizmaker.features.auth.application.OAuthAccountService;
@@ -32,7 +32,7 @@ import static org.junit.jupiter.api.Assertions.*;
  * Integration tests for OAuth Account Service
  */
 @DisplayName("OAuth Account Service Integration Tests")
-class OAuthAccountServiceIntegrationTest extends BaseIntegrationTest {
+abstract class OAuthAccountServiceIntegrationTest extends TransactionalIntegrationFixture {
 
     @Autowired
     private OAuthAccountService oauthAccountService;

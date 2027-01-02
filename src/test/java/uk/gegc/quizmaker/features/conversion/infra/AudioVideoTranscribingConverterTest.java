@@ -5,6 +5,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ExecutionMode;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -62,7 +65,11 @@ import static org.mockito.Mockito.when;
 import static uk.gegc.quizmaker.features.conversion.application.MediaTranscriptionService.DispatchState.*;
 import static uk.gegc.quizmaker.features.conversion.infra.OpenAiTranscriptionConfiguration.*;
 
+// Each invocation owns its working directory, clock and transport. Share the bounded unit pool.
+@Execution(ExecutionMode.CONCURRENT)
 class AudioVideoTranscribingConverterTest {
+    // Keep large WAVs and long recordings from competing for heap and temporary storage.
+    private static final String LARGE_RECORDING = "quizmaker.large-recording";
     private static final Instant DEADLINE = Instant.parse("2026-12-13T12:10:00Z");
     private static final String PRIVATE_TEXT = "A synthetic lecture about plate tectonics";
     private static final int FRAME_CAPACITY = (25_000_000 - 44) / 2;
@@ -157,6 +164,7 @@ class AudioVideoTranscribingConverterTest {
 
     @ParameterizedTest
     @ValueSource(ints = {0, 1})
+    @ResourceLock(LARGE_RECORDING)
     void includesWaveHeaderInLimitAndConservesEverySampleAcrossBoundary(int extraFrame) throws Exception {
         int frames = FRAME_CAPACITY + extraFrame;
         Path file = wave(frames);
@@ -206,6 +214,7 @@ class AudioVideoTranscribingConverterTest {
 
     @ParameterizedTest
     @EnumSource(Fault.class)
+    @ResourceLock(LARGE_RECORDING)
     void stopsAtSecondChunkAndPreservesEvidenceWithoutRetries(Fault fault) throws Exception {
         Path file = wave(2 * FRAME_CAPACITY + 1);
         var converter = converter(request -> {
@@ -256,6 +265,7 @@ class AudioVideoTranscribingConverterTest {
     private enum Fault { TEMPORARY, UNKNOWN_REMOTE, LOST_RECEIPT, UNRELATED, EXPIRED }
 
     @Test
+    @ResourceLock(LARGE_RECORDING)
     void reusesOnlyMatchingCompletedEvidenceAndRejectsChangedSourceRevision() throws Exception {
         Path file = wave(FRAME_CAPACITY + 1);
         var converter = converter(this::recordSuccess);
@@ -772,6 +782,7 @@ class AudioVideoTranscribingConverterTest {
     }
 
     @Test
+    @ResourceLock(LARGE_RECORDING)
     void rejectsOneExtraNativeSampleBeforeDispatchEvenIfItFitsAfterDownsampling() throws Exception {
         Path file = root.resolve("lecture.m4a");
         generate(file, List.of("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi",
@@ -1071,6 +1082,7 @@ class AudioVideoTranscribingConverterTest {
     }
 
     @Test
+    @ResourceLock(LARGE_RECORDING)
     void rejectsDuplicateDispatchIdAcrossChunks() throws Exception {
         UUID duplicate = UUID.randomUUID();
         Conversion result = run(converter(this::recordSuccess), wave(FRAME_CAPACITY + 1),
@@ -1081,6 +1093,7 @@ class AudioVideoTranscribingConverterTest {
     }
 
     @Test
+    @ResourceLock(LARGE_RECORDING)
     void keepsTheSelectedTrackAndExactPresentationDurationOfALongLecture() throws Exception {
         Path file = root.resolve("lecture.mp4");
         generate(file, List.of("ffmpeg", "-nostdin", "-v", "error",

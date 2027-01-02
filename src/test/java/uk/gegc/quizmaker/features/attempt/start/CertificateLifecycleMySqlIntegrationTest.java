@@ -69,21 +69,50 @@ class CertificateLifecycleMySqlIntegrationTest extends AttemptStartFixture {
         }
     }
 
-    @Test void restoringAnIssuedExamDiscardsCommittedCorrectionsAndTheirAuthority() {
-        var initial = issuedLifecycleCertificate();
-        var correction = projectCertificateCorrection(initial, 2, 6500);
-        assertThat(certificateLifecycle.apply(correction).outcome()).isEqualTo(CertificateLifecycleService.Outcome.REVOKED);
-        assertThat(certificateHistory.current(initial.binding())).isEmpty();
+    @ParameterizedTest
+    @EnumSource(IssuedExamRows.Variant.class)
+    void restoringIssuedExamDiscardsCorrectionsAndTheirAuthority(IssuedExamRows.Variant variant) {
+        var initial = certificateFor(variant);
+        boolean single = variant == IssuedExamRows.Variant.SINGLE;
+        var correction = projectCertificateCorrection(initial, 2, single ? 6500 : 8500);
+        assertThat(certificateLifecycle.apply(correction).outcome()).isEqualTo(single
+                ? CertificateLifecycleService.Outcome.REVOKED : CertificateLifecycleService.Outcome.SUPERSEDED);
+        var current = certificateHistory.current(initial.binding());
+        if (single) assertThat(current).isEmpty();
+        else assertThat(current).get().extracting(certificate -> certificate.id()).isNotEqualTo(initial.id());
 
-        // Exercise the same boundary even when running just this one test on an empty server.
+        // Exercise restoration even if this invocation is the only one selected.
         clearAuditEvidence();
         cleanup();
         setup();
-        assertThat(issuedLifecycleCertificate()).isEqualTo(initial);
-        assertThat(count("attempt_accepted_response")).isEqualTo(20);
+        assertThat(certificateFor(variant)).isEqualTo(initial);
+        assertThat(count("attempt_accepted_response")).isEqualTo(single ? 20 : 40);
+        assertThat(count("attempt_result_release")).isEqualTo(single ? 1 : 2);
+        assertThat(count("result_selection_risk")).isEqualTo(variant == IssuedExamRows.Variant.RISK ? 1 : 0);
         assertThat(count("formal_certificate_transitions")).isZero();
         assertThat(certificateHistory.transition(correction.resultEventId())).isEmpty();
         assertLifecycleRejection(() -> certificateLifecycle.apply(correction), CertificateLifecycleService.Rejection.DENIED);
+    }
+
+    private CertificateLifecycleRepository.Certificate certificateFor(IssuedExamRows.Variant variant) {
+        return variant == IssuedExamRows.Variant.SINGLE ? issuedLifecycleCertificate()
+                : issuedRetakes(variant == IssuedExamRows.Variant.RISK).certificate();
+    }
+
+    @Test void rollingBackAnExamRestoreLeavesNoPartialFixtureAndAllowsRetry() {
+        var initial = issuedLifecycleCertificate();
+        clearAuditEvidence();
+        cleanup();
+        setup();
+        tx.executeWithoutResult(status -> {
+            single.rows.restore(sql, tx);
+            assertThat(count("formal_exam_certificates")).isOne();
+            status.setRollbackOnly();
+        });
+        assertThat(count("users")).isZero();
+        assertThat(count("attempt_accepted_response")).isZero();
+        assertThat(count("formal_exam_certificates")).isZero();
+        assertThat(issuedLifecycleCertificate()).isEqualTo(initial);
     }
 
     @ParameterizedTest

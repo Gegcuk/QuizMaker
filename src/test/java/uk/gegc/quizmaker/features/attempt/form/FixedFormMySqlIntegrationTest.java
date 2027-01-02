@@ -31,6 +31,7 @@ import uk.gegc.quizmaker.features.attempt.infra.repository.JdbcFixedFormReposito
 import uk.gegc.quizmaker.features.quiz.domain.model.revision.QuizRevision;
 import uk.gegc.quizmaker.features.quiz.domain.repository.QuizRevisionRepository;
 import uk.gegc.quizmaker.features.quiz.infra.repository.JdbcQuizRevisionRepository;
+import uk.gegc.quizmaker.shared.testing.MySqlFixtureCleanup;
 
 import java.sql.SQLException;
 import java.util.*;
@@ -49,6 +50,7 @@ class FixedFormMySqlIntegrationTest {
     private static final String FORM_HISTORY = "flyway_fixed_form_history";
     private static FormDataSource source;
     private static JdbcTemplate sql;
+    private static MySqlFixtureCleanup cleanup;
     private static DataSourceTransactionManager transactions;
     private static QuizRevisionRepository revisions;
     private SimpleMeterRegistry metrics;
@@ -79,10 +81,12 @@ class FixedFormMySqlIntegrationTest {
     static void connect() {
         String port = System.getenv().getOrDefault("TEST_MYSQL_PORT", "3306");
         if (!port.matches("[0-9]{1,5}")) throw new IllegalArgumentException("Invalid test MySQL port");
-        source = new FormDataSource(new DriverManagerDataSource("jdbc:mysql://127.0.0.1:" + port
-                + "/quizmaker_test_mysql?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC",
-                System.getenv().getOrDefault("SPRING_DATASOURCE_USERNAME", "bestuser"),
-                System.getenv().getOrDefault("SPRING_DATASOURCE_PASSWORD", "bestuser")));
+        String url = "jdbc:mysql://127.0.0.1:" + port
+                + "/quizmaker_test_mysql?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC";
+        String user = System.getenv().getOrDefault("SPRING_DATASOURCE_USERNAME", "bestuser");
+        String password = System.getenv().getOrDefault("SPRING_DATASOURCE_PASSWORD", "bestuser");
+        source = new FormDataSource(new DriverManagerDataSource(url, user, password));
+        cleanup = new MySqlFixtureCleanup(url, user, password);
         sql = new JdbcTemplate(source);
         transactions = new DataSourceTransactionManager(source);
         revisions = proxy(new JdbcQuizRevisionRepository(new NamedParameterJdbcTemplate(source)), transactions);
@@ -116,11 +120,16 @@ class FixedFormMySqlIntegrationTest {
 
     private static void resetData() {
         source.reset(); // Clear fault hooks before cleanup opens a connection or executes SQL.
-        for (String table : List.of("attempt_form_item", "attempt_form", "question_revision_contract_bindings", "quiz_revision_items",
-                "question_option_revisions", "quiz_revisions", "question_revisions")) {
-            sql.update("DELETE FROM " + table);
-        }
-        sql.update("UPDATE form_legacy_fixture SET marker='legacy' WHERE id=1");
+        // Commit cleanup on one independent connection, children first, with FK checks enabled.
+        cleanup.execute(List.of(
+                "DELETE FROM attempt_form_item",
+                "DELETE FROM attempt_form",
+                "DELETE FROM question_revision_contract_bindings",
+                "DELETE FROM quiz_revision_items",
+                "DELETE FROM question_option_revisions",
+                "DELETE FROM quiz_revisions",
+                "DELETE FROM question_revisions",
+                "UPDATE form_legacy_fixture SET marker='legacy' WHERE id=1"));
         assertThat(sql.queryForObject("SELECT marker FROM form_legacy_fixture WHERE id=1", String.class)).isEqualTo("legacy");
         source.reset(); // Keep fixture work outside the measured SQL/transaction interval.
     }

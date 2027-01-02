@@ -53,6 +53,40 @@ import static uk.gegc.quizmaker.features.attempt.domain.model.start.AttemptStart
 class FormalExamMySqlIntegrationTest extends AttemptStartFixture {
     @BeforeEach void prepareQuiz() { createOwnerAndQuiz(); }
 
+    @Test
+    void formalRetakesCertifyOnlyTheBestValidReleasedGrade() {
+        var participant = formalParticipant();
+        var terms = new FormalExamPolicy.CertificateTerms(
+                FormalExamPolicy.CompletionMode.LEARNER_CHOICE, 7200, false, null, false);
+        var publication = certificateExam(participant, terms, true, 3);
+        var first = assignmentCommand(publication, "certificate-invalid-first");
+        authenticate(participant.name());
+        var invalid = gradeFormal(randomStarts().startFormalExam(first, true), 20);
+        assertThat(examOpportunities.read(first.publication()).currentScoreBasisPoints()).isEqualTo(10_000);
+        examSelection.projectVersion(new uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Version(
+                UUID.randomUUID(), invalid.id(), 2, uk.gegc.quizmaker.features.result.domain.model.ResultSelection.Disposition.INVALID, null));
+
+        // Grading order is by creation time and then UUID. Keep the winner last regardless of generated IDs.
+        clock.at(StartClock.INITIAL.plusSeconds(1));
+        var lower = gradeFormal(randomStarts().startFormalExam(
+                assignmentCommand(publication, "certificate-lower"), true), 12);
+        clock.at(StartClock.INITIAL.plusSeconds(2));
+        var winner = gradeFormal(randomStarts().startFormalExam(
+                assignmentCommand(publication, "certificate-winner"), true), 18);
+        releaseFormalGrade(publication, lower);
+        assertThat(count("formal_exam_certificates")).isZero();
+        releaseFormalGrade(publication, winner);
+
+        assertThat(sql.queryForList("SELECT BIN_TO_UUID(result_id) FROM attempt_result_release", String.class))
+                .containsExactlyInAnyOrder(lower.id().toString(), winner.id().toString());
+        assertThat(count("formal_exam_certificates")).isOne();
+        assertThat(sql.queryForList("""
+                SELECT BIN_TO_UUID(c.result_id) FROM formal_exam_certificates c
+                JOIN attempt_result_release r ON r.id=c.release_id AND r.result_id=c.result_id
+                """, String.class))
+                .containsExactly(winner.id().toString());
+    }
+
     @ParameterizedTest @CsvSource({"false,false", "true,false", "true,true"})
     void certificateWaitsForRestoredOfficialReleaseEvidence(boolean earlyScore, boolean corruptHash) {
         var participant = formalParticipant();

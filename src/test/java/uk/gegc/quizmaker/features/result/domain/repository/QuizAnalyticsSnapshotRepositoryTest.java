@@ -4,7 +4,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import uk.gegc.quizmaker.BaseIntegrationTest;
+import uk.gegc.quizmaker.TransactionalIntegrationFixture;
 import uk.gegc.quizmaker.features.category.domain.model.Category;
 import uk.gegc.quizmaker.features.category.domain.repository.CategoryRepository;
 import uk.gegc.quizmaker.features.question.domain.model.Difficulty;
@@ -30,7 +30,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * </p>
  */
 @DisplayName("QuizAnalyticsSnapshot Repository Tests")
-public class QuizAnalyticsSnapshotRepositoryTest extends BaseIntegrationTest {
+public abstract class QuizAnalyticsSnapshotRepositoryTest extends TransactionalIntegrationFixture {
 
     @Autowired
     private QuizAnalyticsSnapshotRepository snapshotRepository;
