@@ -6259,6 +6259,37 @@ branches, up from 64,398 and 33,774. No previously covered line lost covered
 instructions or branches. Scheduled work can vary between runs, so compare
 the per-line counts as well as the totals.
 
+The table compares saved measurements for the sources in `e0996ed0` with
+new runs at `fe6f01c8` on the same machine, JDK, MySQL image and worker count.
+The hybrid profile uses `--mysql-storage hybrid`. Each column represents
+one full run. Small differences in total time may reflect run-to-run variation.
+
+| Elapsed seconds | #1160 disk | #1159 disk | #1160 hybrid | #1159 hybrid |
+| --- | ---: | ---: | ---: | ---: |
+| First start-suite launch to last finish | 394.20 | 210.83 | 325.51 | 198.62 |
+| Four context workers | 1,046.68 | 1,031.42 | 870.50 | 847.00 |
+| Maven clean verify | 1,284.22 | 1,273.73 | 1,109.65 | 1,081.63 |
+| Total including database setup and evidence checks | 1,294.48 | 1,284.32 | 1,120.34 | 1,092.97 |
+
+The first row uses Maven timestamps for the same 367 invocations, split into
+269 general start, 45 formal exam and 53 certificate cases. Three workers
+ran these classes concurrently. Two additional catalogs needed migrations
+and other classes continued to run after all three finished. The reduction
+in elapsed time for the group therefore only partly carries over to the full run.
+
+For the inventory comparison, ignore the removed `TestInfo` parameter in the
+two restore controls. The earlier #1159 single-exam correction check is the
+`SINGLE` invocation of the parameterized #1160 control. Both runs passed
+13,830 cases, including all 13,827 from #1160 plus the dispatch, timing
+and existing billing pack checks. The parser test now signals a late worker
+exit only after the background reaper has entered its wait.
+
+Application bytecode matched. Neither run lost covered instructions or
+branches on any line relative to either original branch. Both covered
+64,426 lines and 406,749 instructions. Disk covered 33,783 branches.
+Hybrid also observed cancellation while handling a chunk failure in
+`AiQuizGenerationServiceImpl`, bringing that run to 33,784 branches.
+
 SQL and bind-value logging are quiet by default. Enable SQL logging only for
 a focused diagnostic run:
 
