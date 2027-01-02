@@ -161,6 +161,18 @@ class CiWorkflowContractTest(unittest.TestCase):
         self.assertNotIn("MYSQL_STORAGE", upgrade)
         self.assertNotIn("--mysql-storage", upgrade)
 
+    def test_log_sync_profile_is_confined_to_the_disposable_context_worker_step(self):
+        selector = block(self.ci, "      context_mysql_writes:")
+        self.assertEqual("disposable", value(selector, "default", 8).strip("'"))
+        self.assertIn("['durable', 'disposable']", selector)
+        prepare = block(self.ci, "      - name: Prepare isolated context databases")
+        self.assertEqual("inputs.context_mysql_writes || vars.CONTEXT_MYSQL_WRITES || 'disposable'",
+                         value(prepare, "CONTEXT_MYSQL_WRITES", 10))
+        self.assertIn('--mysql-writes "$CONTEXT_MYSQL_WRITES"', block(prepare, "        run: |"))
+        self.assertNotIn("CONTEXT_MYSQL_WRITES", self.ci.replace(prepare, ""))
+        self.assertNotIn("--sync-binlog", self.ci)
+        self.assertNotIn("--innodb-flush-log-at-trx-commit", self.ci)
+
     def test_mysql_preflight_runs_before_replacing_compose_and_environment(self):
         rollout = block(self.deploy, "      - name: Roll out CI-verified backend")
         script = block(rollout, "          script: |")
