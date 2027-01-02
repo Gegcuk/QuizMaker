@@ -4,7 +4,6 @@ import java.sql.SQLException;
 import java.sql.*;
 import java.time.*;
 import java.util.*;
-import java.util.function.Supplier;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
 import org.junit.jupiter.api.*;
@@ -26,54 +25,18 @@ import uk.gegc.quizmaker.features.result.domain.model.release.ReleaseConfigurati
 import static org.assertj.core.api.Assertions.*;
 
 /** Corrections start from committed certificates issued through the real exam writers. */
-@TestInstance(TestInstance.Lifecycle.PER_CLASS)
-class CertificateLifecycleMySqlIntegrationTest extends AttemptStartFixture {
-    private final Prepared<CertificateLifecycleRepository.Certificate> single = new Prepared<>();
-    private final Prepared<IssuedRetakes> ordinary = new Prepared<>();
-    private final Prepared<IssuedRetakes> risk = new Prepared<>();
+class CertificateLifecycleMySqlIntegrationTest extends PreparedExamFixture {
+    private enum Variant { SINGLE, RETAKE, RISK }
 
-    // Every invocation starts with a clean catalog. No test order or prior successful test is required.
-    private final class Prepared<T> {
-        private IssuedExamRows rows;
-        private T issued;
-        private String author;
-        private UUID owner;
-        private UUID quiz;
-
-        T use(IssuedExamRows.Variant variant, Supplier<T> create) {
-            return phases.prepare(() -> {
-                if (rows == null) {
-                    createOwnerAndQuiz();
-                    issued = create.get();
-                    author = username;
-                    owner = ownerId;
-                    quiz = quizId;
-                    rows = new IssuedExamRows(sql, variant);
-                } else {
-                    rows.restore(sql, tx);
-                    username = author;
-                    ownerId = owner;
-                    quizId = quiz;
-                    clock.at(formalClose());
-                    if (variant == IssuedExamRows.Variant.SINGLE) SecurityContextHolder.clearContext();
-                    else authenticate(username);
-                }
-                return issued;
-            });
-        }
-    }
-
-    @AfterEach void clearAuditEvidence() {
-        if (count("execution_audit_fact") > 0) {
-            truncateFixtureTables("execution_audit_delivery", "execution_audit_fact");
-        }
-    }
+    private final Prepared<CertificateLifecycleRepository.Certificate> single = new Prepared<>(this::issueCertificate);
+    private final Prepared<IssuedRetakes> ordinary = new Prepared<>(() -> issueRetakes(false));
+    private final Prepared<IssuedRetakes> risk = new Prepared<>(() -> issueRetakes(true));
 
     @ParameterizedTest
-    @EnumSource(IssuedExamRows.Variant.class)
-    void restoringIssuedExamDiscardsCorrectionsAndTheirAuthority(IssuedExamRows.Variant variant) {
+    @EnumSource(Variant.class)
+    void restoringIssuedExamDiscardsCorrectionsAndTheirAuthority(Variant variant) {
         var initial = certificateFor(variant);
-        boolean single = variant == IssuedExamRows.Variant.SINGLE;
+        boolean single = variant == Variant.SINGLE;
         var correction = projectCertificateCorrection(initial, 2, single ? 6500 : 8500);
         assertThat(certificateLifecycle.apply(correction).outcome()).isEqualTo(single
                 ? CertificateLifecycleService.Outcome.REVOKED : CertificateLifecycleService.Outcome.SUPERSEDED);
@@ -88,15 +51,15 @@ class CertificateLifecycleMySqlIntegrationTest extends AttemptStartFixture {
         assertThat(certificateFor(variant)).isEqualTo(initial);
         assertThat(count("attempt_accepted_response")).isEqualTo(single ? 20 : 40);
         assertThat(count("attempt_result_release")).isEqualTo(single ? 1 : 2);
-        assertThat(count("result_selection_risk")).isEqualTo(variant == IssuedExamRows.Variant.RISK ? 1 : 0);
+        assertThat(count("result_selection_risk")).isEqualTo(variant == Variant.RISK ? 1 : 0);
         assertThat(count("formal_certificate_transitions")).isZero();
         assertThat(certificateHistory.transition(correction.resultEventId())).isEmpty();
         assertLifecycleRejection(() -> certificateLifecycle.apply(correction), CertificateLifecycleService.Rejection.DENIED);
     }
 
-    private CertificateLifecycleRepository.Certificate certificateFor(IssuedExamRows.Variant variant) {
-        return variant == IssuedExamRows.Variant.SINGLE ? issuedLifecycleCertificate()
-                : issuedRetakes(variant == IssuedExamRows.Variant.RISK).certificate();
+    private CertificateLifecycleRepository.Certificate certificateFor(Variant variant) {
+        return variant == Variant.SINGLE ? issuedLifecycleCertificate()
+                : issuedRetakes(variant == Variant.RISK).certificate();
     }
 
     @Test void rollingBackAnExamRestoreLeavesNoPartialFixtureAndAllowsRetry() {
@@ -105,7 +68,7 @@ class CertificateLifecycleMySqlIntegrationTest extends AttemptStartFixture {
         cleanup();
         setup();
         tx.executeWithoutResult(status -> {
-            single.rows.restore(sql, tx);
+            single.restoreRows();
             assertThat(count("formal_exam_certificates")).isOne();
             status.setRollbackOnly();
         });
@@ -714,9 +677,8 @@ class CertificateLifecycleMySqlIntegrationTest extends AttemptStartFixture {
                                  UUID revisionId, UUID predecessorId, UUID predecessorReleaseId, UUID retakeReleaseId) { }
 
     private IssuedRetakes issuedRetakes(boolean riskEnabled) {
-        var variant = riskEnabled ? IssuedExamRows.Variant.RISK : IssuedExamRows.Variant.RETAKE;
         var prepared = riskEnabled ? risk : ordinary;
-        var result = prepared.use(variant, () -> issueRetakes(riskEnabled));
+        var result = prepared.get();
         assertThat(certificateHistory.current(result.certificate().binding())).contains(result.certificate());
         return result;
     }
@@ -905,7 +867,7 @@ class CertificateLifecycleMySqlIntegrationTest extends AttemptStartFixture {
     }
 
     private CertificateLifecycleRepository.Certificate issuedLifecycleCertificate() {
-        var issued = single.use(IssuedExamRows.Variant.SINGLE, this::issueCertificate);
+        var issued = single.get();
         assertThat(certificateHistory.current(issued.binding())).contains(issued);
         return issued;
     }

@@ -715,6 +715,29 @@ abstract class AttemptStartFixture {
         return participant;
     }
 
+    void retainExamFromBeforeApprovalStartGate(Reference reference) {
+        // Represent a publication with an admitted participant from before the new start gate.
+        // The fixture owns its catalog and restores the production immutability trigger immediately.
+        sql.execute("DROP TRIGGER assignment_version_no_update");
+        try {
+            assertThat(sql.update("""
+                    UPDATE assignment_versions SET formal_exam=JSON_SET(formal_exam, '$.certificate.approvalRequired', CAST('true' AS JSON))
+                    WHERE id=UUID_TO_BIN(?) AND assignment_id=UUID_TO_BIN(?)
+                    """, reference.snapshotId().toString(), reference.assignmentId().toString())).isOne();
+        } finally {
+            sql.execute("""
+                    CREATE TRIGGER assignment_version_no_update BEFORE UPDATE ON assignment_versions
+                    FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Published assignment is immutable'
+                    """);
+        }
+    }
+
+    Optional<uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService.Proof> proof(
+            Reference reference, uk.gegc.quizmaker.features.attempt.application.FormalExamOpportunityService.Approval approval) {
+        return tx.execute(status -> examOpportunities.proof(assignmentStartContexts.getObject()
+                .lockPreviewPublication(reference, identity.resolveCurrent(UUID.randomUUID())), approval));
+    }
+
     UUID formalBooleanBank() {
         return phases.measure(ExamStep.BANK, () -> {
             var revision = publish(0, drafts(Collections.nCopies(40, QuestionType.TRUE_FALSE)));
