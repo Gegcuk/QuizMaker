@@ -119,7 +119,7 @@ public interface AdaptiveStrategy {
     }
 
     enum SelectionReason { FIRST, AFTER_CORRECT, AFTER_INCORRECT }
-    enum StopReason { MASTERY, ITEM_LIMIT }
+    enum StopReason { MASTERY, ITEM_LIMIT, SCORE_THRESHOLD }
 
     sealed interface Decision permits Selected, Stopped, NoEligibleItem {
         Evidence evidence();

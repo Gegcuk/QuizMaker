@@ -3,7 +3,6 @@ package uk.gegc.quizmaker.features.attempt.infra.repository;
 import java.nio.ByteBuffer;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -15,7 +14,6 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import uk.gegc.quizmaker.features.attempt.application.BranchingAttemptService.*;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.FixedForm;
 import uk.gegc.quizmaker.features.attempt.domain.model.form.BranchingException;
-import uk.gegc.quizmaker.features.attempt.domain.model.form.FormFingerprint;
 import uk.gegc.quizmaker.features.attempt.domain.model.ordering.FormOptionOrder;
 import uk.gegc.quizmaker.features.attempt.domain.repository.BranchingRepository;
 import uk.gegc.quizmaker.features.question.domain.model.contract.ContractVersion;
@@ -201,22 +199,7 @@ public class JdbcBranchingRepository implements BranchingRepository {
 
     @Override public void appendItem(FixedForm prefix, FormOptionOrder order, FixedForm.Item item, FormOptionOrder.Item options) {
         requireTransaction();
-        var items = new ArrayList<>(prefix.items()); items.add(item);
-        var orders = new ArrayList<>(order.items()); orders.add(options);
-        var fingerprint = FormFingerprint.compute(new FixedForm(prefix.id(), 1, prefix.quizRevisionId(), items),
-                new FormOptionOrder(prefix.id(), 1, order.policy(), orders));
-        var p = ids(prefix.id(), prefix.quizRevisionId()).addValue("item", bytes(item.id()))
-                .addValue("source", bytes(item.sourceItemId())).addValue("position", item.position()).addValue("hash", fingerprint.digest());
-        jdbc.update("""
-                INSERT INTO attempt_form_item(form_id,id,quiz_revision_id,source_item_id,position)
-                VALUES(:form,:item,:revision,:source,:position)
-                """, p);
-        JdbcFormOptionOrderRepository.writeItems(jdbc, prefix.id(), prefix.quizRevisionId(), List.of(options));
-        require(jdbc.update("UPDATE attempt_form SET item_count=item_count+1 WHERE id=:form AND item_count=:position", p) == 1, CORRUPT);
-        require(jdbc.update("""
-                UPDATE attempt_form_option_order SET item_count=item_count+1,form_fingerprint=:hash
-                WHERE form_id=:form AND item_count=:position AND fingerprint_version=1
-                """, p) == 1, CORRUPT);
+        require(JdbcFormOptionOrderRepository.append(jdbc, prefix, order, item, options), CORRUPT);
     }
 
     @Override public void record(UUID form, UUID revision, Head before, Saved saved, List<UUID> edges,

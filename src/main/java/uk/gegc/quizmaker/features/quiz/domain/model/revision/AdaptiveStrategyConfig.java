@@ -83,6 +83,26 @@ public record AdaptiveStrategyConfig(int version, Requirement first, Requirement
             require(passingPoints == null || best.points >= passingPoints, INVALID_CONTENT);
         }
 
+        /** A score stop must first become valid on the final accepted answer of this prefix. */
+        public boolean reachesScoreStop(List<Boolean> answers) {
+            if (stopAtPoints == null) return false;
+            var progress = progressThroughFirstStop(answers);
+            return progress.answered == answers.size() && progress.points >= stopAtPoints;
+        }
+
+        public boolean canContinue(List<Boolean> answers) {
+            return !progressThroughFirstStop(answers).stopped;
+        }
+
+        private Progress progressThroughFirstStop(List<Boolean> answers) {
+            Progress progress = Progress.START;
+            for (boolean hit : answers) {
+                if (progress.stopped) break;
+                progress = progress.advance(stages.get(progress.stage), stopAtPoints, hit);
+            }
+            return progress;
+        }
+
         private String canonical() {
             return passingPoints + "|" + stopAtPoints + "|" + stages.stream()
                     .map(Stage::canonical).collect(Collectors.joining("|"));
@@ -90,7 +110,7 @@ public record AdaptiveStrategyConfig(int version, Requirement first, Requirement
         @Override public String toString() { return "AdaptiveStaircase[redacted]"; }
     }
 
-    /** Proof state only. No stored answer or grade is written by the publication check. */
+    /** Transient progress shared by the coverage proof and decision validation. */
     record Progress(int answered, int stage, int onStage, int correct, long points, boolean lastCorrect, boolean stopped) {
         static final Progress START = new Progress(0, 0, 0, 0, 0, false, false);
 

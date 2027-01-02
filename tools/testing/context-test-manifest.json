@@ -123,6 +123,7 @@
     "uk.gegc.quizmaker.features.attempt.start.FormalExamCertificateMySqlIntegrationTest",
     "uk.gegc.quizmaker.features.attempt.start.FormalExamOpportunityMySqlIntegrationTest",
     "uk.gegc.quizmaker.features.attempt.subject.AuthenticatedSubjectResolverWiringTest",
+    "uk.gegc.quizmaker.features.attempt.submission.AdaptiveDecisionMySqlIntegrationTest",
     "uk.gegc.quizmaker.features.attempt.submission.AttemptSubmissionMySqlIntegrationTest",
     "uk.gegc.quizmaker.features.attempt.submission.AutomaticResultMySqlIntegrationTest",
     "uk.gegc.quizmaker.features.attempt.submission.BranchingAttemptMySqlIntegrationTest",

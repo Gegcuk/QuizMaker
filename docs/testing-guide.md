@@ -592,6 +592,46 @@ bounded when the quiz grows. The flag tests cover controller-compatible values a
 HTTP test verifies the same policy-version error for equivalent path spellings. The
 OpenAPI check covers the full specification and both operation groups.
 
+## Adaptive decision persistence (#571)
+
+Run [AdaptiveDecisionMySqlIntegrationTest](../src/test/java/uk/gegc/quizmaker/features/attempt/submission/AdaptiveDecisionMySqlIntegrationTest.java)
+on isolated MySQL with JDK 17 alongside `AdaptiveRulesV1Test`,
+`ProgressiveFormAppendPlannerTest` and `ExecutionTraceTest`. Include the
+four-worker gate and the packaged Flyway upgrade with historical regressions
+for V239. The internal writer has no HTTP operation. A test admission adapter
+supplies the future #1149 binding and a flat policy snapshot for option order.
+The fixture uses real subject, permission, response, form and trace storage.
+
+- ADAPTIVE-04/06 excludes Q1 at admission, restores its eligibility and verifies
+  Q2 then Q3 with the real v1 strategy. Recreate the writer, disable selection
+  and recover both receipts. Check empty, missing and changed exclusions.
+- Exercise v1 stops at four correct out of five and zero out of twenty. Compare
+  SELECT counts for fresh appends after 1, 4 and 19 answers. A v2 fixture
+  stops at the score threshold after one answer. Recover it with v1 installed
+  and verify the original version, fingerprint, reason and unchanged form.
+- At three points with a stop threshold of three, have the v2 fixture propose
+  a second item. Expect `CORRUPT` and no extra item, decision or trace event.
+  Retry the same command with the correct stop and replay it after restart.
+  Check that the form stays at version one and the stop is recorded once.
+- Keep the response ID and change a prior miss to a hit. Verify refusal before
+  the strategy can turn three correct out of five into mastery. Restore the
+  answer and expect item six. Change only normalized bytes or the response
+  contract version and check replay denial. Reject a skipped v1 tie winner,
+  a lower priority reserve and a v2 score stop after a miss worth zero.
+- Race identical and competing commands. Observe the blocked writer, check
+  visibility from a separate connection and advance an independent form.
+  Verify current access, stale versions, changed inputs and damaged history.
+- Fail the first option order insert with transaction TRACE enabled. Verify
+  that the repository interceptor logs no driver diagnostics, rollback leaves
+  no order and retry commits once. Inject failures after writing the item,
+  updated order, trace, decision and admission head. Roll back the first
+  decision with admission and a later decision with its answer. Simulate
+  lost acknowledgements on both sides of commit.
+  Check the stored path and trace before retry, then reconcile the original
+  command. Check redaction of failures and logs.
+  ADAPTIVE-05 blocks an invalid selection or shortage without issuing a grade,
+  stop or cancellation. See the [integration boundary](architecture/adaptive-execution.md#adaptive-attempt-integration).
+
 ## Adaptive mastery selection (#569)
 
 Run `python3 -B tools/agent/verify.py test AdaptiveRulesV1Test AdaptiveCoverageTest QuestionSelectionBoundaryTest`
