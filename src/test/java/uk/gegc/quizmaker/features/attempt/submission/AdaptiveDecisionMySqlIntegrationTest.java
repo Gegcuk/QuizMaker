@@ -434,6 +434,30 @@ class AdaptiveDecisionMySqlIntegrationTest {
         assertThat(path(command)).containsExactly(bank.item(reserve ? 2 : 1));
     }
 
+    @Test void v2RejectsAnotherItemAtTheScoreThresholdAndRetriesAsOneStop() {
+        var bank = publish(true);
+        var first = admit(bank, Set.of());
+        strategy.delegate = input -> new Selected(evidence(input), bank.item(1), SelectionReason.FIRST, 2, 2);
+        var next = answer(first, decide(first), true);
+        strategy.delegate = input -> new Selected(evidence(input), bank.item(2), SelectionReason.AFTER_CORRECT, 2, 2);
+        rejects(next, CORRUPT);
+        effects(first, 1, 1);
+        assertThat(path(first)).containsExactly(bank.item(1));
+
+        strategy.delegate = input -> new Stopped(evidence(input), StopReason.SCORE_THRESHOLD);
+        var stopped = decide(next);
+        assertThat(stopped.replayed()).isFalse();
+        assertThat(stopped.stop()).isEqualTo(StopReason.SCORE_THRESHOLD);
+        assertThat(stopped.formVersion()).isOne();
+        assertThat(stopped.formItemId()).isNull();
+        writer = context.getAutowireCapableBeanFactory().createBean(AdaptiveDecisionServiceImpl.class);
+        strategy.delegate = ignored -> { throw new AssertionError("Replay called selection"); };
+        var replay = decide(next);
+        assertThat(replay.replayed()).isTrue();
+        assertThat(replay).usingRecursiveComparison().ignoringFields("replayed").isEqualTo(stopped);
+        effects(first, 2, 1);
+    }
+
     @Test void v2CannotStopAtThreePointsAfterAMiss() {
         var bank = publish(true);
         var first = admit(bank, Set.of());

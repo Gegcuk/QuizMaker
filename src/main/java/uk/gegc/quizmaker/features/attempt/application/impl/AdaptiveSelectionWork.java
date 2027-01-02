@@ -105,18 +105,19 @@ final class AdaptiveSelectionWork implements ProgressiveFormAppendPort {
             require(decision instanceof Selected selected && AdaptiveRulesV1.matchesSelection(input, selected), CORRUPT);
             return;
         }
+        var correctness = input.accepted().stream().map(Accepted::correct).toList();
         if (decision instanceof Stopped stop) {
             require(count > 0 && (stop.reason() == StopReason.ITEM_LIMIT && count == AdaptiveStrategyConfig.MAX
-                    || stop.reason() == StopReason.SCORE_THRESHOLD && config.staircase().reachesScoreStop(
-                            input.accepted().stream().map(Accepted::correct).toList())), CORRUPT);
+                    || stop.reason() == StopReason.SCORE_THRESHOLD && config.staircase().reachesScoreStop(correctness)), CORRUPT);
             return;
         }
+        require(config.staircase().canContinue(correctness), CORRUPT);
         var chosen = (Selected) decision;
         var candidate = input.bank().candidates().stream().filter(i -> i.sourceItemId().equals(chosen.sourceItemId()))
                 .findFirst().orElseThrow(() -> new AdaptiveDecisionException(CORRUPT));
         var reason = count == 0 ? SelectionReason.FIRST
                 : input.accepted().get(count - 1).correct() ? SelectionReason.AFTER_CORRECT : SelectionReason.AFTER_INCORRECT;
-        require(count < AdaptiveStrategyConfig.MAX && chosen.reason() == reason && candidate.difficulty() != null
+        require(chosen.reason() == reason && candidate.difficulty() != null
                 && candidate.difficulty().grade() == chosen.selectedGrade()
                 && !input.excludedAtStart().contains(candidate.questionRevisionId())
                 && !config.excludedQuestionRevisionIds().contains(candidate.questionRevisionId()), CORRUPT);

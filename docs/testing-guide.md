@@ -609,6 +609,10 @@ The fixture uses real subject, permission, response, form and trace storage.
   SELECT counts for fresh appends after 1, 4 and 19 answers. A v2 fixture
   stops at the score threshold after one answer. Recover it with v1 installed
   and verify the original version, fingerprint, reason and unchanged form.
+- At three points with a stop threshold of three, have the v2 fixture propose
+  a second item. Expect `CORRUPT` and no extra item, decision or trace event.
+  Retry the same command with the correct stop and replay it after restart.
+  Check that the form stays at version one and the stop is recorded once.
 - Keep the response ID and change a prior miss to a hit. Verify refusal before
   the strategy can turn three correct out of five into mastery. Restore the
   answer and expect item six. Change only normalized bytes or the response

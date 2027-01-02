@@ -209,9 +209,11 @@ A mismatch blocks both replay and advancement
 with `CORRUPT`. Replay needs no scoring or strategy evaluation.
 On a fresh decision, check each earlier score against its saved selection
 reason. Verify the exact v1 candidate using the same authored order and
-reserve priorities as the strategy. A v2 score stop must cross the configured
-threshold on the last accepted answer, using the stage transitions from the
-coverage proof. Only v1 selection is wired. A test strategy supplies v2 results.
+reserve priorities as the strategy. For v2, use the stage transitions from
+the coverage proof. A score stop must cross the configured threshold on the
+last accepted answer. Reject another item once any stop applies, even if
+the strategy proposes a valid candidate. Reaching the pass mark alone still
+allows continuation. Only v1 selection is wired. A test strategy supplies v2 results.
 
 Apply V239 before using these writers. Leave old forms without admission
 evidence. An unreleased test decision bound only to a response ID cannot
